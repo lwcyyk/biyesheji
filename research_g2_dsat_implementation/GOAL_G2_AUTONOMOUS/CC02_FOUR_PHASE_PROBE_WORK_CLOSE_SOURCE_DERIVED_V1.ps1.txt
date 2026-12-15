@@ -1,0 +1,83 @@
+$closeBudget=@'
+
+function Use-CloseBudget([int] $Calls = 1, [switch] $InWork) {
+    if ($InWork -and [Diagnostics.Stopwatch]::GetTimestamp() -lt $WorkDeadlineTicks -and
+        $script:movedWorkCloses + $Calls -le $WorkCloseLimit -and
+        $script:Counts.calls + $Calls -le $PhaseCallLimit) {
+        $script:Counts.calls += $Calls
+        $script:Counts.last = 'VERIFIED_WORK_CLOSE'
+        $script:movedWorkCloses += $Calls
+        return $true
+    }
+    Use-Tail $Calls
+    # A known work close may be performed under the failure reserve, but the
+    # caller must stop at that point after accounting and closing it once.
+    return (-not [bool]$InWork)
+}
+'@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$before='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V10.ps1'
+$after='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V11.ps1'
+if((Get-FileHash -LiteralPath $before).Hash.ToLowerInvariant() -cne '376ad3dbed952bcd34565895d0d5cf360457118e51f5a5a9150ac03212d4e71e'){
+    throw 'Probe V10 source boundary'
+}
+$src=[IO.File]::ReadAllText((Join-Path $root $before),$utf8).Replace($before,$after)
+$nl=if($src.Contains("`r`n")){"`r`n"}else{"`n"}
+function Replace-Exact($src,$old,$new){
+    if(([regex]::Matches($src,[regex]::Escape($old))).Count -ne 1){throw ('Expected source shape '+$old)}
+    return $src.Replace($old,$new)
+}
+function Local-Lines([string]$s){$s.Replace("`r`n","`n").Replace("`n",$nl)}
+$phase='$PhaseTailLimit = @{ ObserverBefore=16; Writer=25; Recovery=22; ObserverAfter=22 }[$Phase]'
+$src=Replace-Exact $src $phase ($phase+$nl+'$WorkCloseLimit = @{ ObserverBefore=3; Writer=10; Recovery=6; ObserverAfter=6 }[$Phase]')
+$old=@'
+    if ($InWork) {
+        Require ($script:movedWorkCloses -lt 3) 'WORK_CLOSE_SCOPE'
+        Use-Budget 'VERIFIED_READ_CLOSE'
+        $script:movedWorkCloses++
+    } else { Use-Tail }
+'@
+$src=Replace-Exact $src (Local-Lines $old) '    $chargedAsPlanned = Use-CloseBudget -InWork:$InWork'
+$hdr='function Close-Owned([IntPtr] $Handle, [switch] $InWork) {'
+$src=Replace-Exact $src $hdr ((Local-Lines $closeBudget)+$nl+$nl+$hdr)
+$src=Replace-Exact $src '    $script:Counts.live--' ('    $script:Counts.live--'+$nl+'    Require $chargedAsPlanned ''VERIFIED_WORK_CLOSE_FALLBACK''')
+$old=@'
+                Use-Tail
+                $done.Dispose()
+'@
+$new=@'
+                $chargedAsPlanned = Use-CloseBudget -InWork:$work.collected
+                $done.Dispose()
+                Require $chargedAsPlanned 'VERIFIED_WORK_CLOSE_FALLBACK'
+'@
+$src=Replace-Exact $src (Local-Lines $old) (Local-Lines $new)
+$old=@'
+            Use-Tail 4
+            foreach ($work in $workers) { $work.driver.Dispose() }
+            $pool.Dispose()
+            $barrier.Dispose()
+'@
+$new=@'
+            $chargedAsPlanned = Use-CloseBudget 4 -InWork
+            foreach ($work in $workers) { $work.driver.Dispose() }
+            $pool.Dispose()
+            $barrier.Dispose()
+            Require $chargedAsPlanned 'VERIFIED_WORK_CLOSE_FALLBACK'
+'@
+$src=Replace-Exact $src (Local-Lines $old) (Local-Lines $new)
+foreach($call in @(
+    'Read-AdminRecord ''before'' $PhaseEvidenceSha256',
+    'Read-AdminRecord ''restart'' $PhaseEvidenceSha256',
+    'Read-AdminRecord ''before'' $rest.beforeSha',
+    'Read-AdminRecord ''writer'' $rest.writerSha'
+)){$src=Replace-Exact $src $call ($call+' -CloseInWork')}
+$t=$null
+$e=$null
+$null=[System.Management.Automation.Language.Parser]::ParseInput($src,[ref]$t,[ref]$e)
+if($e.Count){throw ($e|Out-String)}
+$f=[IO.FileStream]::new((Join-Path $root $after),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$b=$utf8.GetBytes($src);$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+[ordered]@{path=$after;bytes=$b.Length;sha256=(Get-FileHash -LiteralPath $after).Hash.ToLowerInvariant()}|ConvertTo-Json -Compress

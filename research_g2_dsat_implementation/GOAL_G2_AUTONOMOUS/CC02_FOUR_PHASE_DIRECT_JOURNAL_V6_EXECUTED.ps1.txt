@@ -1,0 +1,124 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$read={param($name) [IO.File]::ReadAllText((Join-Path $root $name))}
+$entry=& $read 'CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V18.cs'
+$provider=& $read 'CC02_FOUR_PHASE_PROTECTED_MASTER_PROVIDER_V1.cs.txt'
+$envelope=& $read 'CC02_FOUR_PHASE_ARMED_SOURCE_ENVELOPE_V2.cs.txt'
+$receiver=[regex]::Match((& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V13.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+$pairs=@(@($entry,'internal static class CC02FourPhaseEntryV18'),@($provider,'internal static class CC02ProtectedMasterProviderV1'),
+    @($envelope,'internal static class CC02ArmedSourceEnvelopeV2'),@($receiver,'public static class CC02RunReceiverV13'))
+$imports=@();$definitions=@()
+foreach($part in $pairs){
+    $at=$part[0].IndexOf($part[1],[StringComparison]::Ordinal)
+    if($at -le 0){throw 'MEMBER_NOT_FOUND'}
+    $imports+=($part[0].Substring(0,$at) -split '\r?\n' | Where-Object {$_ -match '^using '})
+    $definitions+=$part[0].Substring($at)
+}
+$fixture=@'
+public static class CC02DirectJournalV6Evidence
+{
+    const System.Reflection.BindingFlags Hidden=System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static;
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern SafeFileHandle OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,[Out]byte[] info,int width);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr h);
+    static void Need(bool c,string issue){if(!c)throw new InvalidOperationException(issue);}
+    static void Win(bool c){if(!c)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static object Invoke(System.Reflection.MethodInfo method,object receiver,params object[] args){
+        try{return method.Invoke(receiver,args);}
+        catch(System.Reflection.TargetInvocationException error) when(error.InnerException!=null){throw error.InnerException;}
+    }
+    static object Receive(string name,params object[] args)=>Invoke(typeof(CC02RunReceiverV13).GetMethod(name,Hidden),null,args);
+    static byte[] Identity(SafeFileHandle file){var id=new byte[24];Win(GetFileInformationByHandleEx(file,18,id,id.Length));return id;}
+
+    public static string Run(System.Reflection.Assembly library){
+        int rejects=0;
+        var id=new byte[24];id[0]=91;
+        var frame=new byte[48];id.CopyTo(frame,16);BitConverter.GetBytes(20).CopyTo(frame,4);
+        CC02RunReceiverV13.ValidateInitialJournal(frame,1,6,id);
+        foreach(int invalid in new[]{0,1,2,3}){
+            var wrong=(byte[])frame.Clone();
+            if(invalid==0)BitConverter.GetBytes(1).CopyTo(wrong,4);
+            if(invalid==1)wrong[16]^=1;
+            try{CC02RunReceiverV13.ValidateInitialJournal(wrong,invalid==2?2:1,invalid==3?5:6,id);}
+            catch(InvalidOperationException e) when(e.Message=="SHARED_JOURNAL_REQUEST"){rejects++;}
+        }
+        Need(rejects==4,"V6_EXACT_FIRST_REQUEST");
+        int entry=CC02FourPhaseEntryV18.RunPrepared(null,null,null,null,null,null,null,out string issue,out var costs,out var absent,
+            out _,out _,out _);
+        Need(entry==2&&issue=="PREPARED_SCOPE:EXECUTION_SCOPE_SHA"&&costs.Calls==0&&absent==null,"V18_GATE_BEFORE_NATIVE_CALL");
+
+        string tag="cc02-direct-six-"+Guid.NewGuid().ToString("N"),path=Path.Combine(Path.GetTempPath(),tag);
+        object output;
+        using(var master=new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,FileOptions.DeleteOnClose|FileOptions.WriteThrough))
+        using(var peer=OpenProcess(0x40,false,Environment.ProcessId))
+        using(var ctl=new NamedPipeServerStream(tag+"-ctl",PipeDirection.InOut,1,PipeTransmissionMode.Message,PipeOptions.Asynchronous,4096,4096))
+        using(var raw=new NamedPipeServerStream(tag+"-raw",PipeDirection.In,1,PipeTransmissionMode.Message,PipeOptions.Asynchronous))
+        using(var client=new NamedPipeClientStream(".",tag+"-ctl",PipeDirection.InOut,PipeOptions.Asynchronous))
+        using(var second=new NamedPipeClientStream(".",tag+"-raw",PipeDirection.Out,PipeOptions.Asynchronous)){
+            Win(!peer.IsInvalid);
+            master.SetLength(98304);master.Flush(true);byte[] actual=Identity(master.SafeFileHandle);
+            using var connection=new CancellationTokenSource(4000);
+            var awaitCtl=ctl.WaitForConnectionAsync(connection.Token);
+            var awaitRaw=raw.WaitForConnectionAsync(connection.Token);
+            client.Connect(3000);second.Connect(3000);
+            System.Threading.Tasks.Task.WhenAll(awaitCtl,awaitRaw).GetAwaiter().GetResult();
+            long stop=Stopwatch.GetTimestamp()+10*Stopwatch.Frequency;
+            var rx=new CC02RunReceiverV13.Meter(stop,stop);
+            var budgetType=library.GetType("CC02SyntheticRunner.Budget",true);
+            var tx=Activator.CreateInstance(budgetType,53713,false);
+            var evidenceType=library.GetType("CC02SyntheticRunner.Native+Evidence",true);
+            var evidence=Activator.CreateInstance(evidenceType,tx,client,second,Environment.ProcessId);
+            var mode=evidenceType.GetMethod("ConfigureRunControl",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance);
+            Invoke(mode,evidence,tx);
+            int before=(int)budgetType.GetField("Calls").GetValue(tx);
+            Invoke(evidenceType.GetMethod("BindApprovedJournal"),evidence,Convert.ToHexString(actual));
+            Need((int)budgetType.GetField("Calls").GetValue(tx)==before,"BOUND_ID_ZERO_CALLS");
+            long alias=0;
+            var supervisor=System.Threading.Tasks.Task.Run(()=>{
+                var packet=new byte[48];
+                int count=(int)Receive("Read",rx,ctl,packet,0,packet.Length,stop);
+                Need(count==48&&ctl.IsMessageComplete,"EXACT_V6_FIRST_MESSAGE");
+                CC02RunReceiverV13.ValidateInitialJournal(packet,BitConverter.ToInt32(packet,8),BitConverter.ToInt32(packet,12),actual);
+                alias=(long)Receive("DuplicateJournal",rx,master.SafeFileHandle,peer,stop);
+                Receive("Reply",rx,ctl,packet,20,1,true,stop,actual,alias);
+            });
+            FileStream writer=null;
+            try {
+                writer=(FileStream)Invoke(evidenceType.GetMethod("AcceptSharedJournal"),evidence,tx);
+                supervisor.GetAwaiter().GetResult();
+                int after=(int)budgetType.GetField("Calls").GetValue(tx);
+                Need(after-before==5&&rx.Work==3,"EXACT_CONSOLIDATED_REQUEST_COST");
+                bool replay=false;
+                try{Invoke(evidenceType.GetMethod("AcceptSharedJournal"),evidence,tx);}
+                catch(InvalidOperationException e){replay=e.Message=="SHARED_JOURNAL_ORDER";}
+                Need(replay&&(int)budgetType.GetField("Calls").GetValue(tx)==after,"NO_REPEATED_GRANT");
+                byte[] body={1,4,9,16,25};
+                Invoke(library.GetType("CC02SyntheticRunner.Native",true).GetMethod("WriteRecordPrefix"),null,tx,writer,body,body.Length,false);
+                var observed=new byte[body.Length];
+                Need(RandomAccess.Read(master.SafeFileHandle,observed,98304)==observed.Length&&observed.AsSpan().SequenceEqual(body)&&
+                    Identity(master.SafeFileHandle).AsSpan().SequenceEqual(actual),"ACTUAL_NARROW_FILE_APPEND");
+                output=new {firstRequestKind=20,firstRequestMode=6,firstSequence=1,workerCalls=after-before,receiverCalls=rx.Work,
+                    zeroReplayCalls=true,rejectedLegacyAndInvalidShapes=rejects,originalAppendVerified=true,entryScopeCalls=costs.Calls,
+                    fourPhaseStarts=0,credentialReads=0,protectedWrites=0};
+            } finally {
+                if(writer!=null)writer.Dispose();
+                else if(alias!=0)Win(CloseHandle(new IntPtr(alias)));
+            }
+        }
+        Need(!File.Exists(path),"PUBLIC_FIXTURE_LEAF_CLOSED");
+        return JsonSerializer.Serialize(output);
+    }
+}
+'@
+$source=(($imports|Sort-Object -Unique) -join "`n")+"`n"+($definitions -join "`n")+"`n"+$fixture
+Add-Type -CompilerOptions '/unsafe' -TypeDefinition $source
+$bin=[IO.File]::ReadAllBytes((Join-Path $root 'CC02_RUNNER_V21_NATIVE.dll'))
+if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bin)).ToLowerInvariant() -cne
+    'a8792995e68e7ed6bd80d2b8858dedd45c9c869d7f49bdb0ce6649514512007d'){throw 'PROTOCOL6_FROZEN_NATIVE_SHA'}
+$result=[CC02DirectJournalV6Evidence]::Run([Reflection.Assembly]::Load($bin))
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_DIRECT_JOURNAL_V6_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$out.Write([Text.UTF8Encoding]::new($false).GetBytes($result+"`n"));$out.Flush($true)}finally{$out.Dispose()}
+$result

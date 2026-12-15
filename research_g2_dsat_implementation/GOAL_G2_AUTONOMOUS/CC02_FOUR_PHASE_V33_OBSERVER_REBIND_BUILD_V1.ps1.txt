@@ -1,0 +1,131 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function PathFor([string]$leaf){[IO.Path]::Combine($root,$leaf)}
+function ReadText([string]$leaf){[IO.File]::ReadAllText((PathFor $leaf),$utf8)}
+function Sha([byte[]]$bytes){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))}
+function Save([string]$leaf,[byte[]]$bytes){
+    $file=[IO.FileStream]::new((PathFor $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$file.Write($bytes);$file.Flush($true)}finally{$file.Dispose()}
+}
+function ReplaceOne([string]$value,[string]$before,[string]$after){
+    $at=$value.IndexOf($before,[StringComparison]::Ordinal)
+    if($at -lt 0 -or $at -ne $value.LastIndexOf($before,[StringComparison]::Ordinal)){throw "Unique rebind anchor: $before"}
+    return $value.Remove($at,$before.Length).Insert($at,$after)
+}
+$outerBuild=ReadText 'CC02_FOUR_PHASE_RAW_ACCOUNTING_BUILD_ACTUAL_V1.json'|ConvertFrom-Json -AsHashtable
+$previous=ReadText 'CC02_FOUR_PHASE_POST_FAILURE_OBSERVER_BUILD_V1.json'|ConvertFrom-Json -AsHashtable
+$approval=ReadText 'CC02_FOUR_PHASE_ATTEMPT2_DECISION_PACKAGE_V1.json'|ConvertFrom-Json -AsHashtable
+$sourceLeaf='CC02_FOUR_PHASE_ADMIN_OBSERVER_V9.cs.txt'
+$observerLeaf='CC02_FOUR_PHASE_ADMIN_OBSERVER_V9.dll'
+$loaderLeaf='CC02_FOUR_PHASE_ADMIN_OBSERVER_LOADER_V8.ps1'
+$resultLeaf='CC02_FOUR_PHASE_V33_OBSERVER_REBIND_ACTUAL_V1.json'
+$package='CC02_FOUR_PHASE_FORMAL_PREDISPATCH_EVIDENCE_V2.json'
+foreach($leaf in @($sourceLeaf,$observerLeaf,$loaderLeaf,$resultLeaf,$package)){
+    if([IO.File]::Exists((PathFor $leaf))){throw "Existing artifact: $leaf"}
+}
+if($approval.decision -cne 'UNDECIDED' -or $approval.executionAuthorized -or $approval.additionalRunsApproved -ne 0){
+    throw 'Recorded authorization changed'
+}
+$frozenSource=ReadText $previous.source
+$frozenLoader=ReadText $previous.loader
+$oldImage=[IO.File]::ReadAllBytes((PathFor $previous.build))
+if((Sha ($utf8.GetBytes($frozenSource))) -cne $previous.sourceSha -or
+    (Sha ($utf8.GetBytes($frozenLoader))) -cne $previous.loaderSha -or (Sha $oldImage) -cne $previous.sha256){
+    throw 'Previous observer provenance mismatch'
+}
+$candidate=[IO.File]::ReadAllBytes((PathFor $outerBuild.outer.build))
+if($candidate.Length -ne $outerBuild.outer.bytes -or (Sha $candidate) -cne $outerBuild.outer.sha256){throw 'V33 image provenance mismatch'}
+$assembly=[Reflection.Assembly]::Load($candidate)
+if($assembly.ManifestModule.ModuleVersionId.ToString('D') -cne $outerBuild.outer.mvid){throw 'V33 MVID mismatch'}
+$flags=[Reflection.BindingFlags]'Static,NonPublic,Public'
+$physical=$assembly.GetType('CC02OuterPhysicalPredispatchV1',$true)
+$getId=$physical.GetMethod('GetFileInformationByHandleEx',$flags)
+function FileId([string]$leaf,[int]$expectedBytes,[string]$expectedSha){
+    $file=[IO.FileStream]::new((PathFor $leaf),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try{
+        $id=[byte[]]::new(24)
+        if(-not $getId.Invoke($null,[object[]]@($file.SafeFileHandle,18,$id,24))){throw 'Input file ID query failed'}
+        $buffer=[byte[]]::new($expectedBytes+1)
+        if($file.Read($buffer,0,$buffer.Length) -ne $expectedBytes){throw 'Input width changed'}
+        $hash=[Security.Cryptography.SHA256]::Create()
+        try{$actual=[Convert]::ToHexStringLower($hash.ComputeHash($buffer,0,$expectedBytes))}finally{$hash.Dispose()}
+        if($actual -cne $expectedSha){throw 'Input source digest changed'}
+        return [Convert]::ToHexStringLower($id)
+    }finally{$file.Dispose()}
+}
+$outerId=FileId $outerBuild.outer.build $outerBuild.outer.bytes $outerBuild.outer.sha256
+$config='CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V2.runtimeconfig.json'
+$configSha='abd4d8c25d11ba9bb1b7eb4f4a38183db6171c9928579291485cd94eab3ad543'
+$configId=FileId $config 124 $configSha
+if($configId -cne $previous.configFileId){throw 'Frozen runtime configuration file ID changed'}
+$edits=@(
+    @('CC02FourPhaseAdminObserverV8','CC02FourPhaseAdminObserverV9'),
+    @('CC02_FOUR_PHASE_ADMIN_OBSERVER_PUBLIC_ACTUAL_V8.bin','CC02_FOUR_PHASE_ADMIN_OBSERVER_PUBLIC_ACTUAL_V9.bin'),
+    @('CC02_FOUR_PHASE_ADMIN_OBSERVER_PENDING_PUBLIC_ACTUAL_V8.bin','CC02_FOUR_PHASE_ADMIN_OBSERVER_PENDING_PUBLIC_ACTUAL_V9.bin'),
+    @($previous.outer.build,$outerBuild.outer.build),
+    @($previous.outer.sha256,$outerBuild.outer.sha256),
+    @((','+$previous.outer.bytes+',OuterSha,'),(','+$outerBuild.outer.bytes+',OuterSha,'))
+)
+$source=$frozenSource
+foreach($edit in $edits){$source=ReplaceOne $source $edit[0] $edit[1]}
+$reversed=$source
+foreach($edit in $edits){$reversed=ReplaceOne $reversed $edit[1] $edit[0]}
+if($reversed -cne $frozenSource){throw 'Observer change exceeds data binding'}
+Save $sourceLeaf ($utf8.GetBytes($source))
+$csc='C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+& $csc /nologo /target:library /optimize+ ('/out:'+(PathFor $observerLeaf)) (PathFor $sourceLeaf)
+if($LASTEXITCODE -ne 0){throw 'Windows Framework compilation failed'}
+$observer=[IO.File]::ReadAllBytes((PathFor $observerLeaf))
+if($observer.Length -ne $previous.bytes){throw 'Observer loader read and memory widths changed'}
+$observerSha=Sha $observer
+$observerAssembly=[Reflection.Assembly]::Load($observer)
+$observerMvid=$observerAssembly.ManifestModule.ModuleVersionId.ToString('D')
+$loader=$frozenLoader
+foreach($edit in @(
+    @($previous.build,$observerLeaf),
+    @('CC02FourPhaseAdminObserverV8','CC02FourPhaseAdminObserverV9'),
+    @($previous.sha256,$observerSha),
+    @($previous.mvid,$observerMvid),
+    @($previous.outerFileId,$outerId)
+)){
+    $loader=ReplaceOne $loader $edit[0] $edit[1]
+}
+$tokens=$null;$errors=$null
+$null=[Management.Automation.Language.Parser]::ParseInput($loader,[ref]$tokens,[ref]$errors)
+if($errors.Count -or $utf8.GetByteCount($loader) -ne $previous.loaderBytes){throw 'Loader syntax or width changed'}
+Save $loaderLeaf ($utf8.GetBytes($loader))
+$observerType=$observerAssembly.GetType('CC02FourPhaseAdminObserverV9',$true)
+if($null -eq $observerType.GetProperty('LastResult') -or $null -eq $observerType.GetMethod('RunApproved')){
+    throw 'Published observer entry metadata changed'
+}
+$result=[ordered]@{
+    schema='cc02-v33-observer-data-rebind-static-v1'
+    recordedAt=[DateTimeOffset]::Now.ToString('o')
+    outer=$outerBuild.outer
+    outerFileId=$outerId
+    configFileId=$configId
+    source=$sourceLeaf
+    sourceBytes=$utf8.GetByteCount($source)
+    sourceSha=Sha ($utf8.GetBytes($source))
+    build=$observerLeaf
+    bytes=$observer.Length
+    sha256=$observerSha
+    mvid=$observerMvid
+    loader=$loaderLeaf
+    loaderBytes=$utf8.GetByteCount($loader)
+    loaderSha=Sha ($utf8.GetBytes($loader))
+    previousSourceByteExactAfterReversingBindings=$true
+    loaderSyntaxErrors=0
+    sourceIdAndDigestReadOnSameHandle=$true
+    receiptLeaf=$previous.receiptLeaf
+    outerValidationReadBytesDelta=$outerBuild.outer.bytes-$previous.outer.bytes
+    observerAndLoaderReadBytesDelta=0
+    addedCallCount=0
+    newFormalPackagePresent=$false
+    formalEntryCalls=0
+    formalAttemptsAlreadyUsed=1
+    remainingApprovedFormalAttempts=0
+}
+Save $resultLeaf ($utf8.GetBytes(($result|ConvertTo-Json -Depth 15 -Compress)+[char]10))
+[ordered]@{build=$observerLeaf;sha256=$observerSha;outerId=$outerId;outerValidationReadBytesDelta=$result.outerValidationReadBytesDelta;entryCalls=0}|ConvertTo-Json -Compress

@@ -1,0 +1,136 @@
+"""Offline acceptance of the actual frozen CC02 cases; starts no process."""
+import ast,base64,hashlib,json,struct
+from pathlib import Path
+R=Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+CHECKS=[]
+def check(name,condition,evidence=None):
+ CHECKS.append({"check":name,"state":"PASS" if condition else "FAIL","evidence":evidence})
+def sha(raw):return hashlib.sha256(raw).hexdigest()
+def load(path):return json.loads(Path(path).read_bytes())
+def canonical(value):return (json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False)+chr(10)).encode()
+def unpack_record(raw):
+ if raw[:1] not in (b"{",b"["):
+  size=struct.unpack_from("<I",raw)[0]
+  if size!=len(raw)-4:raise ValueError("DURABLE_FRAME_SIZE")
+  return json.loads(raw[4:])
+ return json.loads(raw)
+def measured(actor,original,report):
+ c=dict(report["counter_before_final_stdout"]);d=report["final_stdout_delta"]
+ c["tail_calls"]+=d["calls"];c["tail_write_requests"]+=d["write_bytes"]
+ check(actor+" original terminal, EOF, closed",all(original[k] for k in ("terminal","handles_closed","stdout_eof","stderr_eof")) and not original["owner_terminated"])
+ check(actor+" zero live owned handles",c["live_handles"]==0)
+ check(actor+" original PID and birth",original["original_identity"]["pid"]==original["pid"] and str(original["original_identity"]["created"])==str(original["created"]) and original["original_identity"]["same_original_handle"])
+ return {"actor":actor,"pid":original["pid"],"created":str(original["created"]),**original["peak"],**c}
+def audit(x,p):
+ check("actual export complete",x["state"]=="EXPORT_COMPLETE")
+ check("offline reader has no runtime effects",x["reader_starts_formal_processes"]==x["reader_reads_seed_or_approval"]==x["credentials_read"]==0)
+ files={v["path"]:v for v in x["files"]}
+ for path,v in files.items():
+  raw=base64.b64decode(v["base64"],validate=True)
+  check("artifact exact "+path,len(raw)==v["bytes"] and sha(raw)==v["sha256"],v["identity"])
+ manifest=x["manifest"];con=x["console_receipt"];o=x["observer"];e=x["manager"]
+ check("frozen manifest bytes",sha(base64.b64decode(files[p["manifest"]]["base64"]))==p["manifest_sha256"])
+ check("actual contract digest",sha(canonical(manifest["contract"]))==p["contract_sha256"]==manifest["contract_sha256"])
+ check("production source scope",e["sources"]["host_path"]==p["host"] and e["sources"]["host_sha256"]==p["host_sha256"] and e["sources"]["contract_sha256"]==p["contract_sha256"])
+ cfile=files[p["receipt"]];raw=base64.b64decode(cfile["base64"])
+ check("protected console seal and exclusive reopen",cfile["exclusive_reopen"] and raw[:16]==b"CC02-CONSOLE-V1\0" and sha(raw[:-32])==raw[-32:].hex())
+ check("console source and manifest bindings",raw[160:192].hex()==p["host_sha256"] and raw[192:224].hex()==p["manifest_sha256"])
+ check("independent observer zero terminal and EOF",con["version"]==1 and con["state"]==1 and con["exit"]==0 and con["flags"]==31 and not x["observer_stderr"])
+ check("actual parent console",con["console_pid"]==p["console"]["pid"] and con["console_created"]==p["console"]["created_filetime"] and not o["console"]["in_job"])
+ check("actual qualified observer",not o["observer"]["process"]["in_job"] and o["observer"]["token"]["elevated"]==1 and o["observer"]["token"]["type"]==1 and str(o["observer"]["process"]["created"])==con["created"] and o["observer"]["process"]["pid"]==con["pid"])
+ check("both actual cases complete",e["state"]=="CASES_COMPLETE" and not e["issues"] and not e["failed_services"] and [c["case"] for c in e["cases"]]==["CASE_A","CASE_B"])
+ epochs=x["durable_epochs"];epoch=epochs["observer.consumed"];consumed=epochs["session.consumed"]
+ check("durable session and observer consumption",epoch["manifest_sha256"]==consumed["manifest_sha256"]==p["manifest_sha256"] and epoch["observer"]["pid"]==con["pid"] and str(epoch["observer"]["created"])==con["created"] and consumed["automatic_reruns"]==0)
+ check("independent manager identity",e["sources"]["authority_pid"]==o["manager"]["pid"]==consumed["manager"]["process"]["pid"] and str(e["sources"]["authority_created"])==str(o["manager"]["created"])==str(consumed["manager"]["process"]["created"]) and not consumed["manager"]["process"]["in_job"])
+ expected_bindings=[manifest["contract"]["driver_sha256"],manifest["contract"]["supervisor_sha256"],p["host_sha256"],e["sources"]["interpreter_identity"],"S-1-5-21-3999791725-3004789629-844009965-1001",e["sources"]["authority_pid"],str(e["sources"]["authority_created"])]
+ census={row["path"].casefold():row for row in (dict(zip(e["source_census"]["columns"],r)) for r in e["source_census"]["rows"])}
+ for source in manifest["sources"]+manifest["interpreter_sources"]:
+  pin=census[source["path"].casefold()]
+  check("immutable runtime/source "+source["path"],all(pin[k]==source[k] for k in ("identity","bytes","sha256")) and pin["ordinary_maximum_access"]&0xd0116==0)
+ source_path=Path(r"D:\毕业设计\auth-lifecycle\scripts\run_cc02_pre_writer_recovery.py")
+ source_raw=source_path.read_bytes();check("frozen original S",sha(source_raw)==manifest["contract"]["supervisor_sha256"])
+ cases_node=next(n for n in ast.parse(source_raw).body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="CASES" for t in n.targets))
+ expected_cases={ast.literal_eval(k):[ast.literal_eval(v) for v in call.args] for k,call in zip(cases_node.value.keys,cases_node.value.values)}
+ usage=[];leaf_peaks=[];all_times=[];case_evidence={};names=("source_bindings","grant","manifest","commit","launch_approval","launch_handoff","launch_ack","bootstrap","read_ack_wire","allow_parse")
+ expected_stages=["policy_captured","staging_closed","published","manifest","commit","launch_handoff","launch_ack","bootstrap","p_resumed","read_ack_wire","allow_parse","p_result_confirmed","independent_recovery_confirmed"]
+ for c in e["cases"]:
+  name=c["case"];attempt=c["attempt_id"];result=c["result"];frames=c["authority_frames"];rows=x["durable_case_records"][name]
+  rb={k:base64.b64decode(rows[k],validate=True) for k in names};rv={k:unpack_record(rb[k]) for k in names};grant=rv["grant"];mf=rv["manifest"];commit=rv["commit"];L=rv["launch_approval"];handoff=rv["launch_handoff"];ack=rv["launch_ack"];boot=rv["bootstrap"];ra=rv["read_ack_wire"];permit=rv["allow_parse"]
+  check(name+" actual original source bindings",rv["source_bindings"]==expected_bindings and mf["source_file_identity"]==expected_cases[name][2] and mf["exact_sha256"]==expected_cases[name][3])
+  check(name+" real Grant and Policy-only scope",grant["attempt_id"]==attempt and grant["policy_path"]==expected_cases[name][1] and grant["approval_path"] is None and grant["launch_authority"] is False and grant["raw_limit"]==7 and grant["metadata_limit"]==4096 and grant["profile_sha256"]==manifest["contract"]["profile_sha256"] and grant["directory_file_identity"]==manifest["archive_identity"]==e["sources"]["archive_identity"])
+  check(name+" complete canonical Commit chain",commit["attempt_id"]==attempt and commit["grant_sha256"]==sha(rb["grant"]) and commit["manifest_sha256"]==sha(rb["manifest"]))
+  by_action={row["request"]["action"]:row for row in frames if row["request"]["action"]!="persist"};persist={row["request"]["value"]["name"]:row for row in frames if row["request"]["action"]=="persist"}
+  check(name+" authenticated ordered RPC",[f["request"]["sequence"] for f in frames]==list(range(1,len(frames)+1)) and all(f["response"]["status"]=="CONFIRMED" and f["request"]["sequence"]==f["response"]["sequence"] and f["request"]["action"]==f["response"]["action"] for f in frames))
+  for k,f in persist.items():check(name+" actual durable receipt "+k,bytes.fromhex(f["response"]["value"]["readback_hex"])==rb[k]==bytes.fromhex(f["request"]["value"]["raw_hex"]) and f["response"]["value"]["exclusive"] and f["response"]["value"]["synced"])
+  check(name+" L after actual Commit",int(L["received_ns"])>int(L["commit_ns"])==int(persist["commit"]["response"]["value"]["confirmed_ns"]) and L["runs"]==1 and L["automatic_reruns"]==0 and by_action["post_commit_launch"]["response"]["value"]["raw_hex"]==rb["launch_approval"].hex())
+  scope=by_action["post_commit_launch"]["request"]["value"]["scope_hex"]
+  check(name+" bound exact launch scope",sha(bytes.fromhex(scope))==L["scope_sha256"]==boot["scope_sha256"])
+  check(name+" durable one-use consumption",handoff["one_use_consumed"] is True and handoff["launch_approval_sha256"]==sha(rb["launch_approval"]) and handoff["grant_sha256"]==sha(rb["grant"]) and handoff["policy_commit_sha256"]==sha(rb["commit"]) and ack["handoff_sha256"]==sha(rb["launch_handoff"]) and boot["launch_ack_sha256"]==sha(rb["launch_ack"]))
+  check(name+" same actual read and permit",ra["pid"]==ack["pid"]==boot["pid"] and ra["created_filetime"]==int(ack["creation_ticks"])==boot["created_filetime"] and permit["decision"]=="ALLOW_PARSE" and permit["read_frame_sha256"]==sha(rb["read_ack_wire"]) and ra["policy_commit_sha256"]==sha(rb["commit"]))
+  artifact=next(a for a in result["artifacts"] if a["path"].endswith("s.case_evidence.json"));ce=json.loads(base64.b64decode(files[artifact["path"]]["base64"]));case_evidence[name]=ce
+  ref=ce["refusal"];inp=ref["input_state"];pb=ce["p_before_resume"];pt=ce["p_identity_and_terminal"]
+  check(name+" exact early resource refusal",ref["derived_line"]==316 and ref["baseline_line"]==191 and ref["refusal"]=="RESOURCE_LIMIT_NOT_APPROVED" and inp["approval_raw"]=="UNREAD" and inp["approval_observed_bytes"] is None and inp["writer_received"] is False)
+  check(name+" actual P zero capabilities and Job-free",pb["token"]["type"]==1 and pb["token"]["elevated"]==0 and pb["token"]["capability_count"]==0 and pb["token"]["appcontainer"] and pb["token"]["package_sid"]=="S-1-15-2-550381917-1337115431-2536847776-2253184265-2406605242-3556862236-3625130306" and pb["token"]["user_sid"]==expected_bindings[4] and not pb["fingerprint"]["in_job"] and pb["fingerprint"]["pid"]==ack["pid"] and pb["fingerprint"]["created"]==boot["created_filetime"])
+  loader=pb["loader_configuration"];threads=ce["p_waiting_threads"]
+  check(name+" version-bound owned loader before resume",loader["before_first_resume"] and loader["before"]==0 and loader["after"]==1 and loader["write_calls"]==1 and loader["write_bytes"]==4 and loader["same_parameter_pointer_and_header"] and loader["native_os_build"]==26300 and loader["ntdll"]["sha256"]=="a0f81bf5c610c0ff0a550adc020a58446f214790c748057bb575042e972e6a34" and loader["pid"]==ack["pid"] and loader["created_filetime"]==str(boot["created_filetime"]))
+  check(name+" retained private initial thread",len(threads)==1 and threads[0]["original_main"] and threads[0]["protected"] and threads[0]["ordinary_maximum_access"]&0x000d0a6b==0 and threads[0]["package_maximum_access"]==0 and threads[0]["descriptor_sha256"]==pb["main_thread_descriptor_sha256"])
+  check(name+" same P original terminal and EOF",pt["fingerprint"]["pid"]==ack["pid"] and pt["fingerprint"]["created"]==boot["created_filetime"] and pt["fingerprint"]["same_original_handle"] and pt["fingerprint"]["exited"]>pt["fingerprint"]["created"] and pt["exit_code"]!=0 and pt["stdout_eof"] and pt["stderr_eof"])
+  check(name+" full actual stage sequence",result["state"]=="PASS" and result["stages"]==ce["stages"]==expected_stages)
+  actions=dict((row[0],int(row[2])) for row in ce["admission_actions"]["rows"]);all_times.extend(actions.values())
+  check(name+" consumed before resume and parse",int(L["received_ns"])<int(persist["launch_handoff"]["response"]["value"]["confirmed_ns"])<int(persist["launch_ack"]["response"]["value"]["confirmed_ns"])<int(persist["bootstrap"]["response"]["value"]["confirmed_ns"])<actions["resume_p_once"] and int(persist["read_ack_wire"]["response"]["value"]["confirmed_ns"])<int(persist["allow_parse"]["response"]["value"]["confirmed_ns"])<=actions["send_allow_parse_and_close"])
+  check(name+" read ACK before parse",actions["receive_read_ack_and_eof"]<actions["read_ack_wire"]<actions["allow_parse"]<=actions["send_allow_parse_and_close"]<actions["collect_p_result"]<actions["independent_recovery"])
+  recovery=next(q for q in e["p_and_recovery_processes"] if q["case"]==name);recproc=recovery["recovery_process"]
+  expected_raw=bytes.fromhex(result["original_hex"])
+  check(name+" independent fresh recovery exact bytes",recproc["pid"]!=ack["pid"] and recovery["durable_records_verified"]==10 and recovery["reader_closed"] and recovery["file_identity"]==result["archive_identity"]==mf["archive_file_identity"] and recovery["raw_hex"]==ra["raw_hex"]==result["original_hex"] and len(expected_raw)==7 and sha(expected_raw)==mf["exact_sha256"] and ra["raw_sha256"]==sha(expected_raw))
+  check(name+" M actual and pre-admission cap",sum(map(len,rb.values()))==e["metadata_bytes"][name]<=4096 and e["metadata_envelopes"][name]["bytes"]<=4096)
+  pub=by_action["publish"]["response"]["value"];staged=by_action["stage"]["response"]["value"]
+  check(name+" no-replace same-file publication after writer close",all(pub[k] for k in ("directories_synced","not_replaced","retention_protected","source_absent")) and pub["file_identity"]==staged["file_identity"]==mf["archive_file_identity"] and all(staged[k] for k in ("writer_terminal","writer_stdout_eof","writer_stderr_eof","writer_handles_closed")) and staged["writer_exit"]==0)
+  modules=e["actual_p_module_sources"][name]
+  check(name+" mapped source closure",bool(modules) and all((q["path"].casefold() in census and q["identity"]==census[q["path"].casefold()]["identity"] and q.get("sha256")==census[q["path"].casefold()].get("sha256")) or (q["basis"]=="TRUSTED_OS_METADATA_PIN" and q["path"].lower().startswith("c:"+chr(92)+"windows"+chr(92))) for q in modules))
+  usage.append(measured("case:"+name,c["service"],result));leaf_peaks.append(recovery["p_peak"])
+  p_read=len(rb["bootstrap"])+len(rb["allow_parse"])+9+2048
+  usage.append({"actor":"P:"+name,"pid":ack["pid"],"created":str(boot["created_filetime"]),"calls":24,"tail_calls":0,"read_requests":p_read,"tail_read_requests":0,"write_requests":len(rb["read_ack_wire"]),"tail_write_requests":next(a["bytes"] for a in result["artifacts"] if a["path"].endswith("p.stderr.raw")),"process_starts":0,"created_files":0,"created_directories":0,"peak_handles":5,"clock_reads":0,"counter_basis":"Frozen-path conservative tariff; exact control and captured output bytes; interpreter implicit I/O follows frozen R5 metric"})
+  usage.append(measured("recovery:"+name,recproc,json.loads(bytes.fromhex(recproc["stdout_hex"]))));leaf_peaks.append(recproc["peak"])
+ for i,writer in enumerate(e["writer_processes"]):usage.append(measured("writer:"+str(i),writer,json.loads(bytes.fromhex(writer["stdout_hex"]))));leaf_peaks.append(writer["peak"])
+ manager=o["manager"];ms=o["manager_summary"]
+ if ms is None:raise ValueError("MANAGER_FINAL_COUNTER_MISSING_AFTER_RECORDED_R2_CLOSE_GUARD")
+ usage.append(measured("manager",manager,ms))
+ obs=dict(x["observer_result"]["counter_before_final_stdout"]);obs["tail_calls"]+=x["observer_result"]["final_stdout_delta"]["calls"];obs["tail_write_requests"]+=x["observer_result"]["final_stdout_delta"]["write_bytes"];usage.append({"actor":"observer",**obs})
+ usage.append({"actor":"console",**{k:con[k] for k in ("calls","tail_calls","read_requests","tail_read_requests","write_requests","tail_write_requests")},"process_starts":1,"created_files":1})
+ totals={k:sum(v.get(k,0) for v in usage) for k in ("calls","tail_calls","read_requests","tail_read_requests","write_requests","tail_write_requests","process_starts","created_files","created_directories","clock_reads")}
+ limits=manifest["resources"]
+ check("R1 ten starts and zero automatic reruns",totals["process_starts"]==10<=limits["R1"]["process_starts"] and ms["automatic_reruns"]==0 and ms["native_job_calls"]==0)
+ check("R1 observed clock tariff",totals["clock_reads"]+32<=limits["R1"]["clock_reads_total"])
+ for observed,limit in (("calls","work_calls"),("tail_calls","tail_calls"),("read_requests","work_read_bytes"),("tail_read_requests","tail_read_bytes")):check("R2 joint "+observed,totals[observed]<=limits["R2"][limit],{"used":totals[observed],"limit":limits["R2"][limit]})
+ for row in usage:
+  role=row["actor"].split(":")[0]
+  if role=="console":cap=p["R2"]["console_within_observer_reservation"]
+  else:cap=dict(limits["R2"]["owners"][role])
+  if role=="observer":
+   for k,v in p["R2"]["console_within_observer_reservation"].items():cap[k]-=v
+  check("R2 owner "+row["actor"],row["calls"]<=cap["work_calls"] and row["tail_calls"]<=cap["tail_calls"] and row["read_requests"]<=cap["work_read_bytes"] and row["tail_read_requests"]<=cap["tail_read_bytes"] and row["write_requests"]+row["tail_write_requests"]<=cap["write_bytes"])
+ check("R3 named concurrent envelope",o["reservation_proof"]["named_data_concurrent_envelope"]==3932160<=limits["R3"]["named_bytes"])
+ handle_bound=32+obs["peak_handles"]+max(q["result"]["counter_before_final_stdout"]["peak_handles"] for q in e["cases"])+ms["counter_before_final_stdout"]["peak_handles"]+5
+ check("R3 conservative owned handle envelope",handle_bound<=limits["R3"]["handles"],handle_bound)
+ check("R4 created files and directories",totals["created_files"]<=limits["R4"]["files"] and totals["created_directories"]<=limits["R4"]["directories"])
+ ordered=e["cases"]
+ check("R5 two case roles do not overlap",int(ordered[0]["service"]["exited"])<=int(ordered[1]["service"]["created"]))
+ for index,c in enumerate(ordered):
+  writer=e["writer_processes"][index];q=next(q for q in e["p_and_recovery_processes"] if q["case"]==c["case"])
+  check(c["case"]+" R5 leaf roles do not overlap",int(writer["exited"])<=int(q["p_original_terminal"]["created"])<int(q["p_original_terminal"]["exited"])<=int(q["recovery_process"]["created"])<int(q["recovery_process"]["exited"])<=int(c["service"]["exited"]))
+ r5={k:x["final_console"]["peak"][k]+con[k]+manager["peak"][k]+max(q["service"]["peak"][k] for q in ordered)+max(q[k] for q in leaf_peaks) for k in ("working_set","private_commit")}
+ for k,v in r5.items():check("R5 actual conservative simultaneous "+k,v<=limits["R5"][k],{"upper_bound":v,"limit":limits["R5"][k]})
+ check("R6 all payload write requests",totals["write_requests"]+totals["tail_write_requests"]<=limits["R6"]["write_bytes"])
+ check("R7 complete physical evidence root",x["archive_after"]["bytes"]<=limits["R7"]["retained_bytes"],x["archive_after"])
+ check("R8 shared fixed epoch",int(epoch["tail_until_ns"])-int(epoch["work_until_ns"])==30000000000 and max(all_times)<int(epoch["work_until_ns"]) and 0<int(con["exited"])-int(con["created"])<=1500000000)
+ return {"joint_totals":totals,"usage":usage,"R5_concurrent_upper_bound":r5,"R3_owned_handle_upper_bound":handle_bound,"formal_cases":[{"case":c["case"],"attempt_id":c["attempt_id"],"state":c["result"]["state"],"archive_identity":c["result"]["archive_identity"]} for c in e["cases"]]}
+def main():
+ p=load(R/"CC02_FORMAL_FINAL_DISPATCH_PACKAGE_V2.json");x=load(R/"CC02_FORMAL_ACTUAL_SESSION_EXPORT_V5.json");out={"schema":"cc02-actual-formal-two-case-final-acceptance-v1","state":"UNKNOWN","goal_complete":False,"source_export":"CC02_FORMAL_ACTUAL_SESSION_EXPORT_V5.json","public_results_used_as_formal":False}
+ try:out.update(audit(x,p));out["state"]="PASS" if CHECKS and all(c["state"]=="PASS" for c in CHECKS) else "FAIL";out["goal_complete"]=out["state"]=="PASS"
+ except (KeyError,ValueError,TypeError,StopIteration,IndexError) as error:out["missing_or_invalid_evidence"]={"kind":type(error).__name__,"message":str(error)[:1024]}
+ out["checks"]=CHECKS
+ if any(c["state"]=="FAIL" for c in CHECKS):out["state"]="FAIL";out["goal_complete"]=False
+ out["case_predicates"]={name:{"checked":sum(c["check"].startswith(name) for c in CHECKS),"all_pass":all(c["state"]=="PASS" for c in CHECKS if c["check"].startswith(name))} for name in ("CASE_A","CASE_B")}
+ with (R/"CC02_FORMAL_ACTUAL_CASES_AND_FINALIZATION_AUDIT_V1.json").open("xb") as f:f.write((json.dumps(out,ensure_ascii=False,separators=(",",":"))+chr(10)).encode())
+ print(json.dumps({"state":out["state"],"goal_complete":out["goal_complete"],"checks":len(CHECKS),"failures":[q["check"] for q in CHECKS if q["state"]!="PASS"]},ensure_ascii=False))
+if __name__=="__main__":main()

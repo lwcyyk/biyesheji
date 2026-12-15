@@ -1,0 +1,172 @@
+$ErrorActionPreference='Stop'
+$s=[IO.File]::ReadAllText((Join-Path $PWD 'CC02_FOUR_PHASE_V28_APPROVAL_REGISTRATION_V1.ps1.txt'))
+. ([ScriptBlock]::Create($s.Substring(0,$s.IndexOf('$request=Get-Lock',[StringComparison]::Ordinal))))
+function Need([bool]$ok,[string]$tag){if(!$ok){throw $tag}}
+function Image([string]$leaf,[string]$sha,[int]$count){
+    $b=[IO.File]::ReadAllBytes((Join-Path $root $leaf))
+    Need ($b.Length -eq $count -and (Get-Digest $b) -ceq $sha) ('Frozen image '+$leaf)
+    [Reflection.Assembly]::Load($b)
+}
+function Literals($method){
+    $il=$method.GetMethodBody().GetILAsByteArray()
+    for($ix=0;$ix+4 -lt $il.Length;$ix++){
+        if($il[$ix] -ne 0x72){continue}
+        $token=[BitConverter]::ToInt32($il,$ix+1)
+        if(($token-band 0xff000000) -eq 0x70000000){try{$method.Module.ResolveString($token)}catch{}}
+    }
+}
+$c=Read-Record 'CC02_FOUR_PHASE_ATTEMPT10_CHAIN_BUILD_ACTUAL_V1.json'
+$old=Read-Record 'CC02_FOUR_PHASE_ATTEMPT9_CHAIN_BUILD_ACTUAL_V1.json'
+$last=Read-Record 'CC02_FOUR_PHASE_ATTEMPT9_TERMINAL_POSTSEAL_FAILURE_V1.json'
+$previous=Read-Record 'CC02_FOUR_PHASE_ATTEMPT9_V40_CANDIDATE_AUDIT_ACTUAL_V1.json'
+$published=Read-Record 'CC02_PROBE_V22_PROTECTED_PUBLICATION_ORDINARY_ACTUAL_V1.json'
+$flags=[Reflection.BindingFlags]'Public,NonPublic,Static,Instance'
+$outer=Image $c.outer.build $c.outer.sha256 $c.outer.bytes
+$supervisor=Image $c.supervisor.build $c.supervisor.sha256 $c.supervisor.bytes
+$worker=Image $c.host.dll $c.host.dllSha $c.host.dllBytes
+$native=Image $c.binding.native.leaf $c.binding.native.sha256 $c.binding.native.bytes
+$hostType=$worker.GetType('CC02HostedRunnerFixedEntryV1',$true)
+foreach($row in @(
+    @('ProbeLength',$c.binding.probeBytes),@('ProbeSha',$c.binding.probeSha),@('ProbeId',$c.binding.probeFileId),
+    @('NativeSha',$c.binding.native.sha256),@('RunnerSha',$c.binding.sha256)
+)){
+    Need ($hostType.GetField($row[0],$flags).GetRawConstantValue() -ceq $row[1]) ('Worker constant '+$row[0])
+}
+$method=$native.GetType('CC02SyntheticRunner.Native',$true).GetMethod('CreateSuspendedPhase',$flags)
+$environment=@(Literals $method|Where-Object {$_.StartsWith('PATH=')})
+$oldNative=Image $old.binding.native.leaf $old.binding.native.sha256 $old.binding.native.bytes
+$oldEnvironment=@(Literals ($oldNative.GetType('CC02SyntheticRunner.Native',$true).GetMethod('CreateSuspendedPhase',$flags))|Where-Object {$_.StartsWith('PATH=')})
+Need ($environment.Count -eq 1 -and $environment[0] -ceq $oldEnvironment[0]) 'Validated temporary environment preserved'
+$oldNativeText=[IO.File]::ReadAllText((Join-Path $root 'CC02_RUNNER_V35_NATIVE.cs.txt'))
+$nativeText=[IO.File]::ReadAllText((Join-Path $root 'CC02_RUNNER_V36_NATIVE.cs.txt'))
+Need ($nativeText -ceq $oldNativeText.Replace('\published\SYN_A.attempt9.raw','\published\SYN_A.attempt10.raw')) 'Single native mutation leaf change'
+Need ($native.GetType('CC02SyntheticRunner.Native',$true).GetField('Published',$flags).GetRawConstantValue() -ceq
+    'C:\ProgramData\G2-CC02-SlotQualification-V1\published\SYN_A.attempt10.raw') 'Compiled Native mutation target'
+$actualDescriptor=Read-Record 'CC02_FOUR_PHASE_ATTEMPT8_DESCRIPTOR_READONLY_ACTUAL_V2.json'
+$stageRow=$actualDescriptor.rows[1];$claimRow=$actualDescriptor.rows[2]
+Need ($hostType.GetField('StageSd',$flags).GetRawConstantValue() -ceq $stageRow.sha256 -and
+    $hostType.GetField('ClaimSd',$flags).GetRawConstantValue() -ceq $claimRow.sha256 -and
+    $hostType.GetField('PublishedSd',$flags).GetRawConstantValue() -ceq '5c5f297ac0013f45b17a821f7a2b6d5eb956836a440ccbf99dabb803a728e01d') 'Actual full descriptor pins'
+$historicName='CC02_DESCRIPTOR_ADMISSION_V2_e8f79fe7e5c14e968fd6831225cb3eea.stdout.bin'
+$legacyBytes=[IO.File]::ReadAllBytes((Join-Path $root $historicName))
+Need ((Get-Digest $legacyBytes) -ceq '61bd90d7f8562a5ccdc783d8c4a130653b23c483f9452df1b5f6d1460e637ee9') 'Historical descriptor source'
+$at=[Text.Encoding]::Latin1.GetString($legacyBytes).IndexOf('{"schema":')
+$legacy=$utf8.GetString($legacyBytes,$at,$legacyBytes.Length-$at)|ConvertFrom-Json -AsHashtable
+foreach($row in @(@('Staging',$stageRow),@('Claim',$claimRow))){
+    $before=[Security.AccessControl.RawSecurityDescriptor]::new($legacy.candidates[$row[0]].Sddl)
+    $now=[Security.AccessControl.RawSecurityDescriptor]::new([Convert]::FromBase64String($row[1].descriptorBase64),0)
+    Need ($before.Owner -eq $now.Owner -and $before.Group -eq $now.Group -and
+        $before.DiscretionaryAcl.Count -eq $now.DiscretionaryAcl.Count -and
+        $before.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclPresent) 'Exact descriptor subjects and form'
+    for($ix=0;$ix -lt $now.DiscretionaryAcl.Count;$ix++){
+        $original=$before.DiscretionaryAcl[$ix];$actual=$now.DiscretionaryAcl[$ix]
+        Need ($original.SecurityIdentifier -eq $actual.SecurityIdentifier -and $original.AccessMask -eq $actual.AccessMask -and
+            $original.AceQualifier -eq $actual.AceQualifier -and [int]$original.AceFlags -eq 16 -and [int]$actual.AceFlags -eq 0) 'Every file ACE permission and order preserved'
+    }
+    $data=[Convert]::FromBase64String($row[1].descriptorBase64)
+    Need ((Get-Digest $data) -ceq $row[1].sha256) 'Full descriptor raw binding'
+    $mutated=[byte[]]$data.Clone();$mutated[-8]=$mutated[-8]-bxor 1
+    Need ((Get-Digest $mutated) -cne $row[1].sha256) 'Changed principal rejected by exact raw pin'
+}
+$newProbe=Get-Lock 'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V22.ps1'
+Need ($published.pass -and $published.originalProcess.exitCode -eq 0 -and $newProbe.sha256 -ceq $c.binding.probeSha -and
+    $published.ordinaryReadback.targetObjectId -ceq $c.binding.probeFileId -and $published.ordinaryReadback.targetSdSha -ceq $c.binding.probeDaclSha) 'Probe physical source'
+$runner=[IO.File]::ReadAllText((Join-Path $root $c.binding.source))
+$probe=[IO.File]::ReadAllText($newProbe.path)
+$master='C:\ProgramData\G2-CC02-SlotQualification-V1\verifier\'+$c.newMaster
+$consensus=@(foreach($assembly in @($outer,$supervisor)){
+    $r=$assembly.GetType('CC02RunReceiverV18',$true)
+    $p=$assembly.GetType('CC02ProtectedMasterProviderV1',$true)
+    $e=$assembly.GetType('CC02FourPhaseEntryV32',$true)
+    Need ($r.GetField('Journal',$flags).GetRawConstantValue() -ceq $master -and
+        ($p.GetField('Verifier',$flags).GetRawConstantValue()+'\'+$p.GetField('Leaf',$flags).GetRawConstantValue()) -ceq $master -and
+        $e.GetField('ProbeScriptSha',$flags).GetRawConstantValue() -ceq $c.binding.probeSha -and
+        $e.GetField('ProbeFileId',$flags).GetRawConstantValue() -ceq $c.binding.probeFileId) 'Compiled Master and Probe agreement'
+    [ordered]@{assembly=$assembly.GetName().Name;master=$master;probe=$c.binding.probeSha}
+})
+$physical=$outer.GetType('CC02OuterPhysicalPredispatchV1',$true)
+Need ($master -cin @(Literals ($physical.GetMethod('InspectProtectedDirectory',$flags)))) 'Compiled preflight path'
+foreach($name in @('initial','ordinary-before','writer','restart','after')){
+    $literal="'verifier\"+$name+".attempt10.json'"
+    Need ($runner.Contains($literal) -and $probe.Contains($literal)) 'Cross-language fresh leaf'
+}
+$mt=$physical.GetNestedType('Meter',[Reflection.BindingFlags]'NonPublic')
+$meter=[Activator]::CreateInstance($mt,$true)
+$pins=@(foreach($pin in $physical.GetMethod('ExactPins',$flags).Invoke($null,$null)){
+    $f=[IO.FileStream]::new($pin.Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try{$physical.GetMethod('InspectPinned',$flags).Invoke($null,[object[]]@($meter,$pin,$f))}
+    finally{$null=$mt.GetMethod('Close',$flags).Invoke($meter,[object[]]@($f))}
+})
+$read=$mt.GetField('ReadRequests',$flags).GetValue($meter)
+Need ($pins.Count -eq 6 -and $read -eq 432527) 'Current real six source Pins'
+$b=[Activator]::CreateInstance($native.GetType('CC02SyntheticRunner.Budget',$true),[object[]]@([int]$c.binding.probeBytes,$false))
+$b.Deadline=[Diagnostics.Stopwatch]::GetTimestamp()+20*[Diagnostics.Stopwatch]::Frequency
+$b.TailDeadline=$b.Deadline+5*[Diagnostics.Stopwatch]::Frequency
+$missing=$native.GetType('CC02SyntheticRunner.Native',$true).GetMethod('RequireMissing')
+$fresh=@(foreach($path in @(
+    'verifier\initial.attempt10.json','verifier\ordinary-before.attempt10.json','verifier\writer.attempt10.json',
+    'verifier\restart.attempt10.json','verifier\after.attempt10.json','staging\SYN_A.attempt10.raw','published\SYN_A.attempt10.raw','authority\SYN_A.attempt10.claim','authority\SYN_B.claim'
+)){
+    $full=[IO.Path]::Combine('C:\ProgramData\G2-CC02-SlotQualification-V1',$path)
+    $null=$missing.Invoke($null,[object[]]@($b,$full));$full
+})
+$assemblyFiles=@($c.names.Values|Where-Object {$_ -match '\.ps1$|\.ps1\.txt$'})
+foreach($file in $assemblyFiles){
+    $tokens=$null;$errors=$null
+    $null=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$tokens,[ref]$errors)
+    Need ($errors.Count -eq 0) ('Syntax '+$file)
+}
+function Payload([string]$leaf){
+    $text=[IO.File]::ReadAllText((Join-Path $root $leaf))
+    $tokens=$null;$errors=$null
+    $ast=[Management.Automation.Language.Parser]::ParseInput($text,[ref]$tokens,[ref]$errors)
+    Need ($errors.Count -eq 0) 'Source census syntax'
+    $sum=($ast.FindAll({param($node)
+        ($node -is [Management.Automation.Language.StringConstantExpressionAst] -or
+         $node -is [Management.Automation.Language.ExpandableStringExpressionAst]) -and
+        $node.StringConstantType -ne 'BareWord'},$true)|ForEach-Object {2*$_.Value.Length}|Measure-Object -Sum).Sum
+    2*$text.Length+$sum
+}
+$probePayloadDelta=(Payload 'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V22.ps1')-(Payload 'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V21.ps1')
+$runnerPayloadDelta=(Payload $c.binding.source)-(Payload $old.binding.source)
+$nativePublished=$native.GetType('CC02SyntheticRunner.Native',$true).GetField('Published',$flags).GetRawConstantValue()
+$oldPublished=$oldNative.GetType('CC02SyntheticRunner.Native',$true).GetField('Published',$flags).GetRawConstantValue()
+$nativePathDelta=8*($nativePublished.Length-$oldPublished.Length)
+$masterPayloadDelta=0
+foreach($pair in @(@($outer,$old.outer),@($supervisor,$old.supervisor))){
+    $oldAssembly=Image $pair[1].build $pair[1].sha256 $pair[1].bytes
+    foreach($field in @(@('CC02RunReceiverV18','Journal'),@('CC02ProtectedMasterProviderV1','Leaf'))){
+        $current=$pair[0].GetType($field[0],$true).GetField($field[1],$flags).GetRawConstantValue()
+        $prior=$oldAssembly.GetType($field[0],$true).GetField($field[1],$flags).GetRawConstantValue()
+        $masterPayloadDelta+=2*($current.Length-$prior.Length)
+    }
+}
+Need ($probePayloadDelta -eq 68 -and $runnerPayloadDelta -eq 68 -and $nativePathDelta -eq 8 -and
+    $masterPayloadDelta -eq 8) 'Measured source and compiled path growth'
+Need ($last.descriptorContrast.allOtherBytesEqual -and $last.descriptorContrast.protectedDacl -and
+    $last.descriptorContrast.xor -eq 4 -and $last.published.descriptor.sha256 -ceq
+    $hostType.GetField('PublishedSd',$flags).GetRawConstantValue()) 'Actual postseal binding'
+$encodedIncrease=4*[Math]::Max(0,$c.delta.packedNativeBytes)+4*[Math]::Max(0,$c.delta.packedRunnerBytes)
+$r2=$previous.R2.workRead+$encodedIncrease+6*$c.delta.probeScriptBytes
+$r3=$previous.R3.modeledMaximum+$encodedIncrease+$probePayloadDelta+$runnerPayloadDelta+$nativePathDelta+$masterPayloadDelta
+Need ($r3 -le 393216 -and $r2 -lt 3670016 -and $c.pendingCaps.R4 -eq 38 -and
+    $c.pendingCaps.R7 -eq $old.pendingCaps.R7+$last.newRetainedBytes+$c.delta.probeScriptBytes -and $c.historyBytes -eq 1211389) 'Actual candidate resource sums'
+$p=[ordered]@{
+    schema='cc02-attempt10-v41-observed-postseal-descriptor-audit-v1';at=[DateTimeOffset]::Now.ToString('o')
+    build=Get-Lock 'CC02_FOUR_PHASE_ATTEMPT10_CHAIN_BUILD_ACTUAL_V1.json';previousActual=Get-Lock 'CC02_FOUR_PHASE_ATTEMPT9_TERMINAL_POSTSEAL_FAILURE_V1.json'
+    environmentContrast=Get-Lock 'CC02_FOUR_PHASE_WRITER_TEMP_ENVIRONMENT_CONTRAST_ACTUAL_V1.json';newEnvironmentUtf16=2*$environment[0].Length
+    environmentIncreaseUtf16=0;sourceChangesOnlyMutationLeaf=$true;actualDescriptors=Get-Lock 'CC02_FOUR_PHASE_ATTEMPT8_DESCRIPTOR_READONLY_ACTUAL_V2.json';postsealSource=Get-Lock 'CC02_FOUR_PHASE_ATTEMPT9_TERMINAL_POSTSEAL_FAILURE_V1.json';permissionsPreserved=$true;policyChanges=0;aclChanges=0
+    compiledWorkerProbeAndNativeAgreement=$true;actualCompiledPathConcordance=$consensus;preflightIlUsesSamePath=$true
+    protectedPublication=Get-Lock 'CC02_PROBE_V22_PROTECTED_PUBLICATION_ORDINARY_ACTUAL_V1.json';freshLeaves=$fresh;physicalPins=$pins;readRequests=$read
+    R1=[ordered]@{used=9;remainingBeforeNewBind=0;newFixedAttempt=1;automaticReruns=0}
+    R2=[ordered]@{callsWork=929;callsTail=144;workRead=$r2;tailRead=$previous.R2.tailRead;additionalRead=$encodedIncrease+6*$c.delta.probeScriptBytes}
+    R3=[ordered]@{modeledMaximum=$r3;cap=393216;handles=48;roles=4;probePayloadDelta=$probePayloadDelta;runnerPayloadDelta=$runnerPayloadDelta;packedAllowance=$encodedIncrease;nativePathAllowance=$nativePathDelta;masterPathAllowance=$masterPayloadDelta;remaining=393216-$r3}
+    R4=[ordered]@{historical=29;active=9;wanted=38}
+    R5=$previous.R5
+    R6=[ordered]@{workWrite=$previous.R6.workWrite+$encodedIncrease;tailWrite=$previous.R6.tailWrite;capWork=393216;capTail=131072}
+    R7=[ordered]@{wanted=$c.pendingCaps.R7;history=$c.historyBytes;active=$c.activeBytes;newOriginalBytes=$last.newRetainedBytes}
+    R8=$previous.R8;formalEntryInvocations=0;credentialReads=0;protectedStageWrites=0;actualStagePeaks='NOT_RUN'
+}
+$leaf='CC02_FOUR_PHASE_ATTEMPT10_V41_CANDIDATE_AUDIT_ACTUAL_V1.json'
+Write-NewRecord $leaf $p
+[ordered]@{proof=Get-Lock $leaf;R2=$p.R2;R3=$p.R3;R7=$p.R7}|ConvertTo-Json -Depth 5 -Compress

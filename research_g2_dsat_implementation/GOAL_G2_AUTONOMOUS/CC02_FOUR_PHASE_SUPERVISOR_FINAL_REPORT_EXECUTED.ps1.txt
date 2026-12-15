@@ -1,0 +1,122 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$read={param($leaf) [IO.File]::ReadAllText((Join-Path $root $leaf),$utf8)}
+function Write-New([string]$p,[byte[]]$b){
+    $f=[IO.FileStream]::new($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+$ancestor=& $read 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$i=$ancestor.IndexOf('$runtime=')
+$j=$ancestor.IndexOf('$test=Build ')
+if($i -lt 0 -or $j -le $i){throw 'Compiler extraction'}
+$compiler=$ancestor.Substring($i,$j-$i).Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([scriptblock]::Create($compiler))
+$fixtureCompiler=$compiler.Substring($compiler.IndexOf('function Build(')).Replace('function Build(','function Build-Fixture(').
+    Replace('WithDeterministic($true)','WithDeterministic($true).WithMainTypeName("CC02FinalReportFixture")')
+. ([scriptblock]::Create($fixtureCompiler))
+$receiver=[regex]::Match((& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$receiver){throw 'Receiver extraction'}
+$frozen=(& $read 'CC02_FOUR_PHASE_PROTECTED_SOURCE_CANDIDATE_ACTUAL_V1.json')|ConvertFrom-Json -AsHashtable
+$core=@(foreach($leaf in $frozen.linkedSources){
+    if($leaf -eq 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1'){continue}
+    switch($leaf){
+        'CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V39.cs' {'CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V40.cs'}
+        'CC02_FOUR_PHASE_OUTER_ADMISSION_WIRE_V4.cs.txt' {'CC02_FOUR_PHASE_OUTER_ADMISSION_WIRE_V5.cs.txt'}
+        'CC02_FOUR_PHASE_PROTECTED_SUPERVISOR_PROGRAM_V3.cs' {'CC02_FOUR_PHASE_PROTECTED_SUPERVISOR_PROGRAM_V4.cs'}
+        default {$leaf}
+    }
+})
+$parts=@($receiver)+@(foreach($leaf in $core){& $read $leaf})
+$fixture=& $read 'CC02_FOUR_PHASE_SUPERVISOR_FINAL_REPORT_PUBLIC_FIXTURE_V1.cs.txt'
+$fixtureBytes=Build-Fixture 'CC02FinalReportFixtureV1' ($parts+@($fixture))
+$programBytes=Build 'CC02FourPhaseFinalReportCandidateV1' $parts
+$types=[Reflection.Assembly]::Load($programBytes)
+if($null -eq $types.EntryPoint){throw 'Final report program entry absent'}
+
+function Invoke-Public([string]$name,[string]$image,[string[]]$arguments){
+    $plan=[Diagnostics.ProcessStartInfo]::new('C:\Program Files\dotnet\dotnet.exe')
+    foreach($arg in @('exec','--runtimeconfig',$config,$image)+$arguments){$plan.ArgumentList.Add($arg)}
+    $plan.UseShellExecute=$false
+    $plan.CreateNoWindow=$true
+    $plan.RedirectStandardInput=$true
+    $plan.RedirectStandardOutput=$true
+    $plan.RedirectStandardError=$true
+    $p=[Diagnostics.Process]::Start($plan)
+    $stdout=[IO.MemoryStream]::new()
+    $stderr=[IO.MemoryStream]::new()
+    try {
+        $p.StandardInput.Close()
+        $o=$p.StandardOutput.BaseStream.CopyToAsync($stdout)
+        $e=$p.StandardError.BaseStream.CopyToAsync($stderr)
+        if(!$p.WaitForExit(8000)){
+            $p.Kill()
+            if(!$p.WaitForExit(3000)){throw 'Public original terminal unknown'}
+            throw 'Public report timed out'
+        }
+        if(![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($o,$e),3000)){throw 'Public capture EOF unknown'}
+        return [ordered]@{name=$name;pid=$p.Id;exitCode=$p.ExitCode;stdout=$stdout.ToArray();stderr=$stderr.ToArray();
+            originalTerminal=$true;stdoutEof=$true;stderrEof=$true}
+    }finally{$p.Dispose();$stdout.Dispose();$stderr.Dispose()}
+}
+$temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$public=Join-Path $temp ('cc02-public-final-report-'+[Guid]::NewGuid().ToString('N'))
+if(Test-Path -LiteralPath $public){throw 'Public fixture namespace already occupied'}
+$null=New-Item -ItemType Directory -Path $public
+$dll=Join-Path $public 'fixture.dll'
+$app=Join-Path $public 'candidate.dll'
+$config=Join-Path $public 'app.runtimeconfig.json'
+$rows=[Collections.Generic.List[object]]::new()
+try{
+    Write-New $dll $fixtureBytes
+    Write-New $app $programBytes
+    Write-New $config ($utf8.GetBytes('{"runtimeOptions":{"tfm":"net9.0","framework":{"name":"Microsoft.NETCore.App","version":"9.0.10"}}}'))
+    $rules=[ordered]@{
+        borrowed=@(1,468,$true);startup=@(2,468,$true);expired=@(0,0,$false);
+        oversize=@(0,0,$false);broken=@(1,468,$false)
+    }
+    foreach($case in $rules.GetEnumerator()){
+        $row=Invoke-Public $case.Key $dll @($case.Key)
+        $detail=ConvertFrom-Json -InputObject ($utf8.GetString($row.stderr)) -AsHashtable
+        $expected=$case.Value
+        if($row.exitCode -ne 0 -or $detail.Calls -ne $expected[0] -or $detail.WriteRequests -ne $expected[1] -or
+            $detail.Accepted -ne $expected[2] -or $row.stdout.Length -ne $(if($expected[2]){468}else{0})){
+            throw ('Report witness mismatch '+$case.Key)
+        }
+        if($expected[2]){
+            $payload=ConvertFrom-Json -InputObject ($utf8.GetString($row.stdout)) -AsHashtable
+            if($payload.issue -cne ('A'*160) -or !$utf8.GetString($row.stdout).EndsWith("`r`n")){throw 'Exact report bytes'}
+        }
+        $rows.Add([ordered]@{name=$row.name;pid=$row.pid;exitCode=$row.exitCode;calls=$detail.Calls;requested=$detail.WriteRequests;
+            accepted=$detail.Accepted;stdoutBytes=$row.stdout.Length;stdoutBase64=[Convert]::ToBase64String($row.stdout);
+            stdoutEof=$row.stdoutEof;stderrEof=$row.stderrEof;originalTerminal=$row.originalTerminal})
+    }
+    $right=[Diagnostics.Stopwatch]::GetTimestamp()+10*[Diagnostics.Stopwatch]::Frequency
+    $wrong=[Diagnostics.Stopwatch]::GetTimestamp()-1
+    foreach($shape in @(@('anonymous-stdin',$right,$true),@('expired-arguments',$wrong,$false))){
+        $row=Invoke-Public $shape[0] $app @('run-bound',[string]$PID,[string]$shape[1])
+        if($row.exitCode -ne 2 -or $row.stderr.Length -ne 0 -or ($row.stdout.Length -gt 0) -ne $shape[2] -or $row.stdout.Length -gt 468){
+            throw ('Main startup witness mismatch '+$shape[0])
+        }
+        $payload=if($shape[2]){ConvertFrom-Json -InputObject ($utf8.GetString($row.stdout)) -AsHashtable}else{$null}
+        $rows.Add([ordered]@{name=$row.name;pid=$row.pid;exitCode=$row.exitCode;actualReport=$payload;
+            stdoutBytes=$row.stdout.Length;stdoutBase64=[Convert]::ToBase64String($row.stdout);
+            stdoutEof=$row.stdoutEof;stderrEof=$row.stderrEof;originalTerminal=$row.originalTerminal})
+    }
+}finally{
+    foreach($owned in @($dll,$app,$config)){[IO.File]::Delete($owned)}
+    [IO.Directory]::Delete($public,$false)
+}
+$artifact='CC02_FOUR_PHASE_SUPERVISOR_FINAL_REPORT_CANDIDATE_V1.dll'
+Write-New (Join-Path $root $artifact) $programBytes
+$record=[ordered]@{schema='cc02-supervisor-final-report-actual-v1';recordedAt=(Get-Date).ToString('o');
+    fixtures=$rows.ToArray();build=$artifact;buildBytes=$programBytes.Length;buildSha=Sha $programBytes;
+    buildMvid=$types.ManifestModule.ModuleVersionId.ToString('D');components=@('CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1')+$core;
+    maximumUtf8WithCrLf=468;verifiedOutputWorkCost=0;verifiedOutputTailCalls=1;
+    knownStartupMaxCalls=2;outerCustodyAdmission='INCOMPLETE';actualJointR2Tail='INCOMPLETE';
+    formalStarts=0;credentialsRead=0;protectedWrites=0;candidateStartupNegativeStarts=2}
+Write-New (Join-Path $root 'CC02_FOUR_PHASE_SUPERVISOR_FINAL_REPORT_ACTUAL_V1.json') (
+    $utf8.GetBytes(($record|ConvertTo-Json -Depth 10 -Compress)+[char]10))
+foreach($row in $rows){[pscustomobject]@{name=$row.name;exit=$row.exitCode;calls=$row.calls;requested=$row.requested;bytes=$row.stdoutBytes;EOF=($row.stdoutEof -and $row.stderrEof)}}

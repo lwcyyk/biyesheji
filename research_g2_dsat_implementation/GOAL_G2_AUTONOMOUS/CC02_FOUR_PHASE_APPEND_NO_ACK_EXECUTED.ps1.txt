@@ -1,0 +1,199 @@
+$ErrorActionPreference='Stop'
+$path=[IO.Path]::GetFullPath('CC02_FOUR_PHASE_APPEND_NO_ACK_ACTUAL_V1.json')
+if([IO.File]::Exists($path)){throw 'PUBLIC_ASSERTION_ALREADY_RECORDED'}
+$dll=[IO.Path]::GetFullPath('CC02_RUNNER_V16_NATIVE.dll')
+$nativeSha='d66006e948214067f844314265af36749f1ead5fc3a7cad6233f3ed1fe323903'
+if((Get-FileHash -LiteralPath $dll).Hash.ToLowerInvariant() -cne $nativeSha){throw 'NATIVE_SCOPE_DRIFT'}
+$api=@'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02PublicManagedNoAck
+{
+    const uint Scope=0x00100084;
+    [StructLayout(LayoutKind.Sequential,Size=56)]
+    struct Info{public uint Characteristics,Access,Handles,Refs;}
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool DuplicateHandle(IntPtr self,SafeFileHandle source,SafeProcessHandle process,
+        out IntPtr newHandle,uint mask,bool inherited,uint options);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,[Out] byte[] data,uint capacity);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryObject(SafeFileHandle file,int kind,out Info details,int width,out int used);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern uint WaitForSingleObject(SafeProcessHandle process,uint milliseconds);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool GetProcessTimes(SafeProcessHandle process,out long birth,out long end,out long kernel,out long user);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool GetExitCodeProcess(SafeProcessHandle process,out uint exit);
+    static void Need(bool valid,string label){if(!valid)throw new InvalidDataException(label);}
+    static void Win(bool valid){if(!valid)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    public static byte[] Bytes(int size,int seed){
+        byte[] value=new byte[size];
+        for(int i=0;i<value.Length;i++)value[i]=(byte)(seed+i*103);
+        return value;
+    }
+    public static byte[] Identity(SafeFileHandle file){
+        byte[] id=new byte[24];Win(GetFileInformationByHandleEx(file,18,id,24));return id;
+    }
+    public static byte[] ScopeFrame(SafeFileHandle file,SafeProcessHandle actualChild)
+    {
+        byte[] id=Identity(file);
+        IntPtr alias;
+        Win(DuplicateHandle(GetCurrentProcess(),file,actualChild,out alias,Scope,false,0));
+        var frame=new byte[48];
+        BitConverter.GetBytes(0x43325234).CopyTo(frame,0);
+        BitConverter.GetBytes(1).CopyTo(frame,4);
+        BitConverter.GetBytes(77).CopyTo(frame,8);
+        BitConverter.GetBytes(1).CopyTo(frame,12);
+        BitConverter.GetBytes(alias.ToInt64()).CopyTo(frame,16);
+        id.CopyTo(frame,24);
+        return frame;
+    }
+    public static SafeFileHandle Accept(Stream channel)
+    {
+        var frame=new byte[48];
+        int used=0;
+        while(used<frame.Length){
+            int r=channel.Read(frame,used,frame.Length-used);
+            Need(r>0,"PUBLIC_FRAME_SHORT");
+            used+=r;
+        }
+        Need(BitConverter.ToInt32(frame,0)==0x43325234&&BitConverter.ToInt32(frame,4)==1&&
+            BitConverter.ToInt32(frame,8)==77&&BitConverter.ToInt32(frame,12)==1,"PUBLIC_FRAME_SCOPE");
+        long bits=BitConverter.ToInt64(frame,16);
+        Need(bits>0,"PUBLIC_ALIAS_INVALID");
+        var handle=new SafeFileHandle(new IntPtr(bits),true);
+        try{
+            Info details;int usedInfo;
+            Need(NtQueryObject(handle,0,out details,56,out usedInfo)==0&&usedInfo==56&&details.Access==Scope,"EXACT_APPEND_SCOPE");
+            byte[] id=Identity(handle);
+            for(int i=0;i<id.Length;i++)Need(id[i]==frame[24+i],"SINGLE_FILE_ID");
+            return handle;
+        }catch{handle.Dispose();throw;}
+    }
+}
+'@
+Add-Type -TypeDefinition $api
+$lf=[string][char]10
+$body='$ErrorActionPreference=''Stop'';$ProgressPreference=''SilentlyContinue'''+$lf+
+    'Add-Type -TypeDefinition @'+[char]39+$lf+$api+$lf+[char]39+'@'+$lf+@'
+$payload=[IO.File]::ReadAllBytes($env:CC02_PUBLIC_V16)
+$actual=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($payload)).ToLowerInvariant()
+if($actual -cne 'd66006e948214067f844314265af36749f1ead5fc3a7cad6233f3ed1fe323903'){exit 81}
+$assembly=[Reflection.Assembly]::Load($payload)
+$budgetType=$assembly.GetType('CC02SyntheticRunner.Budget',$true)
+$budget=[Activator]::CreateInstance($budgetType,([object[]]@([int]53713,$false)))
+$budget.StartWork([Diagnostics.Stopwatch]::GetTimestamp())
+$write=$assembly.GetType('CC02SyntheticRunner.Native',$true).GetMethod('WriteRecordPrefix')
+$nativeOut=[Console]::OpenStandardOutput()
+$ready=[Text.Encoding]::ASCII.GetBytes("READY"+[char]10)
+$nativeOut.Write($ready,0,$ready.Length)
+$nativeOut.Flush()
+$handle=[CC02PublicManagedNoAck]::Accept([Console]::OpenStandardInput())
+$stream=$null
+try{
+    $stream=[IO.FileStream]::new($handle,[IO.FileAccess]::Write,1,$false)
+    $bytes=[CC02PublicManagedNoAck]::Bytes(23,87)
+    $null=$write.Invoke($null,([object[]]@($budget,$stream,$bytes,$bytes.Length,$false)))
+}finally{if($null -ne $stream){$stream.Dispose()}else{$handle.Dispose()}}
+exit 77
+'@
+$root=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+if([IO.Path]::GetPathRoot($root) -ine 'C:\'){throw 'C_VOLUME_PASSIVE_FIXTURE'}
+$leaf=[IO.Path]::Combine($root,'CC02_PUBLIC_APPEND_EXIT_'+[Guid]::NewGuid().ToString('N')+'.tmp')
+function Read-Exact($source,[int]$count) {
+    $data=[byte[]]::new($count);$used=0
+    while($used -lt $count){
+        $wait=$source.ReadAsync($data,$used,$count-$used)
+        if(-not $wait.Wait(7000) -or $wait.Result -le 0){throw 'PUBLIC_HANDOFF_READY_UNKNOWN'}
+        $used+=$wait.Result
+    }
+    return ,$data
+}
+function Read-ToEof($source){
+    $seen=[byte[]]::new(1024);$used=0
+    while($used -lt $seen.Length){
+        $task=$source.ReadAsync($seen,$used,$seen.Length-$used)
+        if(-not $task.Wait(2500)){throw 'PUBLIC_EOF_UNKNOWN'}
+        if($task.Result -eq 0){return [ordered]@{eof=$true;bytes=$used;base64=[Convert]::ToBase64String($seen,0,$used)}}
+        $used+=$task.Result
+    }
+    throw 'PUBLIC_OUTPUT_CAP'
+}
+function Times($child){
+    [long]$b=0;[long]$e=0;[long]$k=0;[long]$u=0
+    if(-not [CC02PublicManagedNoAck]::GetProcessTimes($child,[ref]$b,[ref]$e,[ref]$k,[ref]$u) -or $b -le 0){
+        throw 'PUBLIC_PROCESS_TIMES'
+    }
+    [ordered]@{birth=[string]$b;terminal=[string]$e}
+}
+function Hex([byte[]]$raw){[Convert]::ToHexString($raw)}
+$f=$null;$p=$null;$initial=$false
+$note=[ordered]@{schema='cc02-public-managed-append-no-ack-v1';nativeSha=$nativeSha;physicalFileNames=1;
+    publicStarts=0;handoffCount=0;actualFourPhaseStarts=0;credentialReads=0;protectedWrites=0;
+    stageAck=$false;classification='UNKNOWN';retry=0;pass=$false;issue=$null}
+try{
+    $f=[IO.FileStream]::new($leaf,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::Read,1,
+       [IO.FileOptions]'WriteThrough,DeleteOnClose')
+    $initial=$true
+    $master=$f.SafeFileHandle
+    $f.SetLength(16384);$f.Flush($true)
+    $id=[CC02PublicManagedNoAck]::Identity($master)
+    $hostExe=[Environment]::ProcessPath
+    if([IO.Path]::GetFileName($hostExe) -ine 'pwsh.exe'){throw 'OWNS_PUBLIC_PWSH'}
+    $psi=[Diagnostics.ProcessStartInfo]::new($hostExe)
+    $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+    $psi.RedirectStandardInput=$true;$psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true
+    $psi.Environment['CC02_PUBLIC_V16']=$dll
+    foreach($a in '-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))){
+        $psi.ArgumentList.Add($a)
+    }
+    $p=[Diagnostics.Process]::Start($psi)
+    $note.publicStarts=1;$note.pid=$p.Id
+    $original=$p.SafeHandle
+    $note.created=Times $original
+    $o=$p.StandardOutput.BaseStream;$e=$p.StandardError.BaseStream
+    if((Hex (Read-Exact $o 6)) -cne (Hex ([Text.Encoding]::ASCII.GetBytes("READY"+[char]10)))){throw 'PUBLIC_READY_MISMATCH'}
+    $note.handoffCount++
+    $packet=[CC02PublicManagedNoAck]::ScopeFrame($master,$original)
+    $sender=$p.StandardInput.BaseStream
+    $sender.Write($packet,0,$packet.Length)
+    $p.StandardInput.Close()
+    $note.waited=[CC02PublicManagedNoAck]::WaitForSingleObject($original,8000) -eq 0
+    if(-not $note.waited){throw 'ORIGINAL_CHILD_STILL_UNKNOWN'}
+    $note.terminal=Times $original
+    [uint32]$exit=0
+    if(-not [CC02PublicManagedNoAck]::GetExitCodeProcess($original,[ref]$exit)){throw 'PUBLIC_EXIT_UNKNOWN'}
+    $note.exit=$exit
+    $note.stdoutAfterReady=Read-ToEof $o;$note.stderr=Read-ToEof $e
+    if($note.exit -ne 77 -or $note.stdoutAfterReady.bytes -ne 0 -or $note.stderr.bytes -ne 0){throw 'PUBLIC_EXPECTED_NO_ACK'}
+    $note.lengthAfterUnacknowledged=([IO.RandomAccess]::GetLength($master))
+    $capsule=[CC02PublicManagedNoAck]::Bytes(192,55)
+    [IO.RandomAccess]::Write($master,$capsule,15360)
+    $f.Flush($true)
+    $bodyOut=[byte[]]::new(24);$outerOut=[byte[]]::new(192)
+    $readBody=[IO.RandomAccess]::Read($master,$bodyOut,16384)
+    $readSlot=[IO.RandomAccess]::Read($master,$outerOut,15360)
+    $note.originalBodyReadback=$readBody -eq 23 -and (Hex $bodyOut[0..22]) -ceq (Hex ([CC02PublicManagedNoAck]::Bytes(23,87)))
+    $note.outerReservedReadback=$readSlot -eq 192 -and (Hex $outerOut) -ceq (Hex $capsule)
+    $note.originalFileIdHeld=(Hex ([CC02PublicManagedNoAck]::Identity($master))) -ceq (Hex $id)
+    $note.exactLogicalEnd=[IO.RandomAccess]::GetLength($master) -eq 16407
+    $note.pass=$note.originalBodyReadback -and $note.outerReservedReadback -and $note.exactLogicalEnd -and $note.originalFileIdHeld -and
+       $note.created.birth -ceq $note.terminal.birth -and [long]$note.terminal.terminal -ge [long]$note.created.birth -and
+       $note.handoffCount -eq 1 -and $note.stdoutAfterReady.eof -and $note.stderr.eof
+}catch{$note.issue=$_.Exception.GetBaseException().Message}
+finally{
+    if($null -ne $p){$p.StandardInput.Close();if($note.waited){$p.Dispose()}}
+    if($null -ne $f){$f.Dispose()}
+    $note.ownedTempRemoved=$initial -and -not [IO.File]::Exists($leaf)
+}
+$j=$note|ConvertTo-Json -Depth 11 -Compress
+$data=[Text.UTF8Encoding]::new($false).GetBytes($j+$lf)
+$out=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew)
+try{$out.Write($data,0,$data.Length);$out.Flush($true)}finally{$out.Dispose()}
+$j

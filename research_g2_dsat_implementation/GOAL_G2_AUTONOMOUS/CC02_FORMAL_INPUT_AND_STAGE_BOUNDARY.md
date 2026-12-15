@@ -1,0 +1,29 @@
+# CC02 正式输入、读取阶段与早拒绝验证范围
+
+## 裁决
+
+V3 已验证单件合成物的限权写入、同对象发布、读回与条件清理，单次额度已用完。正式 CC02 继续使用现有「受信保管方 + 密封原件 + 分阶段只读句柄 + 解析前回执」作为通用工程基线。下一项优先验证两个已准备的早拒绝案例，每案只需要 P 和 Policy。此轮冻结静态验证范围，当前没有正式 Grant、Attempt、原件读取、驱动变更、测试或 Job 运行。 [V3 实际裁决](D:/毕业设计/research_g2_dsat_implementation/GOAL_G2_AUTONOMOUS/CC02_SCOPED_WRITER_V3_ACTUAL_DECISION.md) · [两案例只读交接的既有合成证据](D:/毕业设计/research_g2_dsat_implementation/GOAL_G2_AUTONOMOUS/OBSERVED_CC02_TWO_FIXTURES_COMPOSED_HANDOFF.json)
+
+## 冻结的四角色路径
+
+每个角色先调用 `admit`，依次读取 Policy、检查八类资源及角色 bootstrap 额度、检查 Policy 授权及 Approval 参数，然后才读取 Approval。H_s、L_s、W_s 在 `admit` 完成后进入 `child_role`，读取 P 的锁记录并验证第一条 `BOOTSTRAP`。父进程可以更早发送该消息，但子角色接收和校验仍在 Approval 读取之后。若把已验证的旧 `BOOTSTRAP` 定义为同一角色取得 Approval 的必要前置条件，成功条件会要求「读 Approval → 验证 BOOTSTRAP → 获得 Approval → 读 Approval」。冻结的角色入口无法按该顺序完成准入。成功路径需要旧门之前可用的独立、对象绑定权源，或经批准移动子角色的控制入口。 [原准入与读取](D:/毕业设计/auth-lifecycle/tests/test_job_membership_native_qualification.py:182) · [发包顺序](D:/毕业设计/auth-lifecycle/tests/test_job_membership_native_qualification.py:852) · [收包顺序](D:/毕业设计/auth-lifecycle/tests/test_job_membership_native_qualification.py:884) · [角色分派](D:/毕业设计/auth-lifecycle/tests/test_job_membership_native_qualification.py:1276)
+
+另有第二份可恢复表示。P 在成功路径上把原字节转换成 `original_approval_hex`，完整写入、同步并关闭 `SOURCE_AND_PLATFORM_LOCK.json`，随后才创建 H_s。后续各子角色读取同一个锁文件。若要求 OS 层在各子角色过门前约束其获取正文的能力，仅限制 Approval 原件路径不足以证明该性质。须同时核对各角色实际令牌在过门前对原件、锁文件及已有句柄的权限，并保留锁记录原有无损字段。冻结驱动的正常源码只在过门后按该路径读锁文件。本轮发现的是权限合同的附加证明责任，未观察到提前读取。 [锁写入的关闭和同步](D:/毕业设计/auth-lifecycle/tests/test_job_membership_native_qualification.py:427) · [写入原文字段与创建 H_s 的先后](D:/毕业设计/auth-lifecycle/tests/test_job_membership_native_qualification.py:1141)
+
+V3 所用受限 AppContainer 对其特定新对象的拒绝，不能赋给默认 `CreateProcessW` 创建的角色。已有试验中的 write-restricted 令牌允许部分名称空间删除操作，不能作为完整保全的隔离依据。曾试的全限制启动配置在该试验中退出 `0xc0000142`。另有已准备 D 盘运行时上的成功 AppContainer 测试，完整 Native 分支仍检查固定 C 盘解释器。对多角色复用同一原件，须分别核对每次交付的真实对象和读位置。Windows 文件句柄的复制共享当前位置，单纯复制多份不能建立独立从零开始的读。 [默认创建边](D:/毕业设计/auth-lifecycle/tests/test_job_membership_native_qualification.py:803) · [既有受限访问结果](D:/毕业设计/research_g2_dsat_implementation/GOAL_G2_AUTONOMOUS/OBSERVED_CC02_ISOLATION.json) · [既有启动结果](D:/毕业设计/research_g2_dsat_implementation/GOAL_G2_AUTONOMOUS/OBSERVED_CC02_LAUNCH_DIAGNOSTICS.json) · [Microsoft DuplicateHandle](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle)
+
+## 先验证独立的 P 早拒绝合同
+
+1. **输入及拒绝谓词。** 从已封存清单选 CASE_A 或 CASE_B。每案为独立一次，Policy 原字节 7 字节，解析对象都缺少 `resources`。保留原 R62 顺序时，原读取、长度检查和解析成功后，在八类资源行数处得到 `RESOURCE_LIMIT_NOT_APPROVED`。该分支先于 Approval 读取、解释器路径准入、控制器分派、Writer 和子角色出生。实际受限早拒绝可规划使用准备的 D 盘运行时，但要核定派生早拒绝入口和实际来源，结论只覆盖早拒绝。任何意外超越该分支的轨迹在进入 Approval 之前停止。此处未读取种子正文，推导依据为现有 R63 见证和封存清单。 [原谓词顺序](D:/毕业设计/auth-lifecycle/tests/test_job_membership_native_qualification.py:182) · [见证与独立绑定](D:/毕业设计/research_g2_dsat_implementation/2026-11-18_r63/R63_CC02_QUALIFICATION_AND_RECOVERY_PROOF.json:333)
+2. **一个发布槽。** 当前未审签候选槽结尾为 `policy.raw`，而 `plain_path(..., "control")` 仅接受 `.json`。选择在未来申请中把新 Attempt 的唯一发布槽定为 `published/<attempt_id>/policy.json`，沿用 R63 的 `policy.json` 纸面槽和原路径守卫。文件后缀改变名称，保管的原编码、BOM、空白和正文逐字节保持。该命名在新槽冻结前完成，无须移动旧对象、建立硬链接或全量投影。目录及直接路径访问仍由受信保管方控制。若未来格式把该后缀额外编码进元数据，按实际序列化计费。 [原路径守卫](D:/毕业设计/auth-lifecycle/tests/test_job_membership_native_qualification.py:76) · [两个未审签候选槽](D:/毕业设计/research_g2_dsat_implementation/GOAL_G2_AUTONOMOUS/HUMAN_APPROVAL_BUNDLE.json:777)
+3. **交付及恢复。** 先以独立权源绑定唯一 Attempt、发布授权和精确种子。限定写端确认结束后，受信保管方发布同一对象并回读，提交 Manifest、Commit，再在消费执行名额后绑定实际 P。P 仅获已核从零读取的 Policy 只读句柄，实际读取对象、字节和 P 身份的确认先于解析。冻结 `read_input` 的关闭位置使旧入口无法提供这种回执，既有同对象交接需要独立的最小接线。恢复者依据同一 Attempt 的 Commit 和读回证据取得原字节。只有保管 Commit 时可以查到保管原件，P 的实际使用仍为 INCOMPLETE 或 UNKNOWN。两案均无可交付 Approval 对象，保管与 P 两边的 Approval 正文读取均为零。失效或撤销在下一次受控交付前复核，已交付的句柄与已读字节须按既有关闭和留存责任处理。 [现有读取与关闭](D:/毕业设计/auth-lifecycle/tests/test_job_membership_native_qualification.py:130) · [解析前真实交接证据](D:/毕业设计/research_g2_dsat_implementation/GOAL_G2_AUTONOMOUS/OBSERVED_CC02_READ_HANDLE_HANDOFF.json) · [R63 恢复条件](D:/毕业设计/research_g2_dsat_implementation/2026-11-18_r63/R63_CC02_QUALIFICATION_AND_RECOVERY_PROOF.json:319)
+
+**早拒绝运行时证据。** 先前临时 AppContainer 已执行 R62 `runtime()` 中的相同导入清单，并验证隔离标志、SHA-256 及 JSON 异常格式化。实际保留的 profile 后续验证了准备包的启动、退出 37 和双 EOF。这两条分别支持导入能力和真实保留 profile 的启动，尚缺同一正式 P 在派生入口中的实际来源绑定。早拒绝发生在角色分派之前，所需 Win32 句柄身份检查可由既有可信外层承担，避免把当前准备包缺少的 `_ctypes` 扩展误当成必需的 P 启动依赖。按留存 profile 的现有准备包清点，一次显式正文请求为 10,234,341 字节。若两案各完整重验一次，该项为 20,468,682 字节，尚须另计解释器实际加载、外层脚本、证据读取和收尾。V3 的批准额度没有转作此用途。 [冻结导入清单](D:/毕业设计/auth-lifecycle/tests/test_job_membership_native_qualification.py:60) · [临时 AppContainer 实测](D:/毕业设计/research_g2_dsat_implementation/GOAL_G2_AUTONOMOUS/OBSERVED_CC02_EARLY_PATH_APPCONTAINER.json) · [实际保留 profile 的启动、读取和终点](D:/毕业设计/research_g2_dsat_implementation/GOAL_G2_AUTONOMOUS/CC02_EARLY_RUNTIME_TOKEN_ACCESS_RETEST_RESULT.json)
+
+**两案共同验收。** 每案保留各自的 Attempt、实际 P 身份、已发布对象 ID 和解析前读取回证。审计方必须能恢复各案精确的 7 个原字节，且在同一拒绝类别下仍能区分两案。保管与 P 的 Approval 状态均为 UNREAD，Writer 和子角色出生数为零，完整收集拒绝及退出证据。同内容不同 File ID 不能通过交接检验。有 Commit 而无已核 P 回证、部分读、身份错配、实际退出未知均不能登记录得闭环。上述为独立可判定断言，均待正式执行核验。
+
+## 计费和实施前置
+
+选同一发布对象交付，新增全量磁盘投影为零。读口、只读句柄、交接帧、启动和权源仍须逐项计费。沿用早拒绝单案定长元数据 2,832 字节及交接三帧 1,599 字节的独立既有上界。两者直接相加得 4,431，大于 M 的 4,096，因此这两个上界不能直接证明同一 M 装得下。外置完整交接记录须在 R2/R6/R7 和全局证据账保留份额。全域四角色若将每个新增角色的两张读取回证按原 286 字节模板整槽预留，单是这六槽就需 1,716 字节。和 R63 已预留 M=3,969 一起为 5,685，尚未计额外角色的启动回执。这个算式排除直接沿用原最大宽度作全角色容量证书，不主张所有实值会同时取最大宽度，也不新增原合同的回执条数。 [现有早拒绝数值](D:/毕业设计/research_g2_dsat_implementation/GOAL_G2_AUTONOMOUS/EXECUTION_LOG.md:594) · [R63 元数据与原回执模板](D:/毕业设计/research_g2_dsat_implementation/2026-11-18_r63/R63_CC02_QUALIFICATION_AND_RECOVERY_PROOF.json:618)
+
+下一项把现有单 P 同对象交接基线编译为 CASE_A、CASE_B 的独立审签范围，精确锁定拟用源码、运行时、每案对象槽、独立权源和上述费用，并保留可判定的早拒绝出口。正式 Grant 事件、受保护目录写入、源码实施与动态执行仍按真实决定分别登记。该路线复用成熟工程基线，当前无严格分离结果，无候选机制代码。本结论限定于所列源码、已验证合成边和纸面因果顺序。完整 Windows Job 资格与 G2 回归仍待证。 [正式 Grant 字段](D:/毕业设计/research_g2_dsat_implementation/2026-11-18_r64/R64_CC02_BOOTSTRAP_GRANT_DRAFT.md)

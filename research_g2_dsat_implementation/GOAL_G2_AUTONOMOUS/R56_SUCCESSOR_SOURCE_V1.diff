@@ -1,0 +1,561 @@
+--- D:\毕业设计\auth-lifecycle\tests\test_r51_driver_main_fault_contract.py
++++ D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS\R56_ROOT_QUALIFICATION_V1_SOURCE\targeted_validator.py
+@@ -7,9 +7,13 @@
+ """
+ 
+ PROJECT = r"D:\毕业设计\auth-lifecycle"
++R56_ROOT = r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS\R56_ROOT_QUALIFICATION_V1"
++ROOT_PROVIDER_PATH = R56_ROOT + r"\root_provider.py"
++PROTECTION_SDK = r"D:\G2-CC02-FormalHostCode-V1\cc02_windows_host_1a8397bec67994ad.py"
++
+ RESEARCH = r"D:\毕业设计\research_g2_dsat_implementation"
+ R52 = RESEARCH + r"\2026-11-17_r52"
+-SELF = PROJECT + r"\tests\test_r51_driver_main_fault_contract.py"
++SELF = R56_ROOT + r"\targeted_validator.py"
+ DRIVER = PROJECT + r"\tests\test_dsat_runner_poison_classification.py"
+ RUNNER = PROJECT + r"\scripts\run_dsat_current_build_regressions.py"
+ SUPERVISOR = PROJECT + r"\scripts\run_dsat_poison28_supervisor.py"
+@@ -168,7 +172,7 @@
+             if path.is_relative_to(candidate):
+                 anchor = candidate
+                 break
+-        fixed = str(path) in (SELF, DRIVER, RUNNER, SUPERVISOR, PYTHON)
++        fixed = str(path) in (SELF, DRIVER, RUNNER, SUPERVISOR, PYTHON, PROTECTION_SDK)
+         system = Path(r"C:\Windows\System32")
+         if anchor is None and path.is_relative_to(system) and path.suffix.lower() == ".dll":
+             anchor = system
+@@ -432,6 +436,9 @@
+         require(os.name == "nt" and ctypes.sizeof(ctypes.c_void_p) == 8, "WINDOWS_AMD64_REQUIRED")
+         self.budget, self.policy, self.handles = budget, policy, set()
+         self.close_attempted = set()
++        self.stream_eof, self.stream_requests = {}, {}
++        self.cleanup_reserve = policy["_capacity"]["successor_native_cleanup_reserve"]
++        require(type(self.cleanup_reserve) is int and self.cleanup_reserve >= 88, "SUCCESSOR_TAIL_RESERVE")
+         H, D, Q = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64
+         S, L = ctypes.c_size_t, ctypes.c_int64
+         class SA(ctypes.Structure):
+@@ -497,18 +504,23 @@
+             function.argtypes, function.restype = args, returns
+             self.functions[name] = function
+         self.calls = {}
++        self.pending_api, self.pending_args = {}, {}
+ 
+     def call(self, name, *args, cleanup=False):
+         require(time.monotonic() < self.budget.hard_deadline, "NATIVE_HARD_CUTOFF_UNCONFIRMED")
+         if not cleanup:
+             self.budget.admit()
+-            require(self.budget.used["win32"] + 64 < self.budget.limits["win32"], "CLEANUP_RESERVE")
++            require(self.budget.used["win32"] + self.cleanup_reserve < self.budget.limits["win32"], "CLEANUP_RESERVE")
+         self.budget.take("win32", 1)
++        sequence = self.budget.used["win32"]
++        self.pending_api[sequence], self.pending_args[sequence] = name, args
+         ctypes.set_last_error(0)
+         result = self.functions[name](*args)
+         code = ctypes.get_last_error()
+         key = name + "/" + str(code) + ("/cleanup" if cleanup else "/work")
+         self.calls[key] = self.calls.get(key, 0) + 1
++        self.pending_api.pop(sequence)
++        self.pending_args.pop(sequence)
+         return result, code
+ 
+     def good(self, name, *args, cleanup=False):
+@@ -519,9 +531,14 @@
+ 
+     def own(self, handle):
+         require(handle and handle != ctypes.c_void_p(-1).value, "INVALID_OWNED_HANDLE")
+-        self.handles.add(int(handle))
+-        require(len(self.handles) <= 16, "OWNED_HANDLE_LIMIT")
+-        return int(handle)
++        value = int(handle)
++        require(value not in self.handles, "DUPLICATE_LIVE_OWNERSHIP")
++        self.handles.add(value)
++        self.close_attempted.discard(value)
++        self.stream_eof.pop(value, None)
++        self.stream_requests.pop(value, None)
++        require(len(self.handles) <= self.budget.limits.get("handles", 16), "OWNED_HANDLE_LIMIT")
++        return value
+ 
+     def close(self, handle):
+         require(handle in self.handles, "HANDLE_NOT_OWNED")
+@@ -563,19 +580,27 @@
+         require(answer.value == 1, "JOB_MEMBERSHIP_UNCONFIRMED")
+ 
+ 
+-    def drain(self, handle, target):
++    def drain(self, handle, target, cleanup=False):
++        if self.stream_eof.get(handle):
++            return False
++        require(time.monotonic() < self.budget.read_deadline, "RAW_READ_CUTOFF")
+         available = ctypes.c_uint32()
+-        ok, error = self.call("PeekNamedPipe", handle, None, 0, None, ctypes.byref(available), None)
++        ok, error = self.call("PeekNamedPipe", handle, None, 0, None, ctypes.byref(available), None, cleanup=cleanup)
+         if not ok:
+             require(error == 109, "PIPE_OBSERVATION_FAILED")
++            self.stream_eof[handle] = True
+             return False
+         if available.value:
+             amount = min(4096, available.value)
++            require(len(target) + amount <= 65536, "RAW_PIPE_CAP_EXCEEDED")
++            self.stream_requests[handle] = self.stream_requests.get(handle, 0) + amount
++            PRE_IO["read_bytes"] += amount
++            require(PRE_IO["read_bytes"] <= 33554432, "RAW_READ_GUARD")
+             data, count = ctypes.create_string_buffer(amount), ctypes.c_uint32()
+-            self.good("ReadFile", handle, data, amount, ctypes.byref(count), None)
+-            require(count.value <= amount and len(target) + count.value <= 65536, "RAW_PIPE_CAP_EXCEEDED")
++            self.good("ReadFile", handle, data, amount, ctypes.byref(count), None, cleanup=cleanup)
++            require(count.value <= amount, "RAW_PIPE_COUNT")
+             target.extend(data.raw[:count.value])
+-        return bool(available.value)
++        return True
+ 
+ 
+ class RefusingRow(dict):
+@@ -1240,7 +1265,8 @@
+     stdin_r, stdin_w = native.pipe(4096, child_read=True)
+     stdout_r, stdout_w = native.pipe(32768)
+     stderr_r, stderr_w = native.pipe(32768)
+-    state.update(stdin_w=stdin_w, stdout_r=stdout_r, stderr_r=stderr_r)
++    state.update(stdin_w=stdin_w, stdout_r=stdout_r, stderr_r=stderr_r,
++                 unused_child_ends=(stdin_r, stdin_w, stdout_w, stderr_w))
+     inherited = (ctypes.c_void_p * 3)(stdin_r, stdout_w, stderr_w)
+     size = ctypes.c_size_t()
+     ok, error = native.call("InitializeProcThreadAttributeList", None, 1, 0, ctypes.byref(size))
+@@ -1266,11 +1292,11 @@
+         require(Path(windows) == Path(r"C:\Windows"), "WINDOWS_DIRECTORY_REQUIRED")
+         environment = ctypes.create_unicode_buffer("SystemRoot=" + windows + "\0WINDIR=" + windows + "\0\0")
+         native.good("CreateProcessW", PYTHON, command, None, None, True,
+-                    0x4 | 0x80000 | 0x400 | 0x08000000, environment, PROJECT,
++                    0x4 | 0x80000 | 0x400 | 0x8, environment, PROJECT,
+                     ctypes.byref(startup), ctypes.byref(process))
+         state.update(created=True, process=int(process.process), thread=int(process.thread), pid=int(process.pid))
+         # Record both handles before a subsequent limit/identity assertion can fail.
+-        native.handles.update((state["process"], state["thread"]))
++        native.own(state["process"]); native.own(state["thread"])
+         require(len(native.handles) <= 16, "OWNED_HANDLE_LIMIT")
+         state["child"] = native.identity(state["process"])
+         native.good("AssignProcessToJobObject", job, state["process"])
+@@ -1284,7 +1310,7 @@
+             native.call("DeleteProcThreadAttributeList", storage, cleanup=True)
+ 
+ 
+-def launcher_cleanup(native, state):
++def launcher_cleanup(native, state, streams):
+     failures = []
+     process = state.get("process")
+     if process and not state.get("exit_confirmed"):
+@@ -1302,6 +1328,17 @@
+             state.update(exit_confirmed=True, exit_code=exit_code.value)
+         except BaseException as error:
+             failures.append(full_failure(error, "OWNED_WORKER_TERMINATION"))
++    for handle in state.get("unused_child_ends", ()):
++        if handle in native.handles and handle not in native.close_attempted:
++            try:
++                native.close(handle)
++            except BaseException as error:
++                failures.append(full_failure(error, "UNUSED_PIPE_END_CLOSE"))
++    try:
++        native.policy["_successor_helper"].final_tail(native, state, streams,
++            (("stdout.raw", "stdout_r"), ("stderr.raw", "stderr_r")))
++    except BaseException as error:
++        failures.append(full_failure(error, "WORKER_STREAM_TAIL"))
+     # One close attempt per owned handle. Failed closes remain explicitly owned/unknown.
+     for handle in tuple(native.handles):
+         if handle in native.close_attempted:
+@@ -1312,8 +1349,20 @@
+             native.close(handle)
+         except BaseException as error:
+             failures.append(full_failure(error, "OWNED_HANDLE_CLOSE"))
+-    state["cleanup_confirmed"] = not failures and not native.handles and (not process or state.get("exit_confirmed"))
++    state["cleanup_confirmed"] = not failures and not native.handles and not native.pending_api and (not process or state.get("exit_confirmed"))
+     return failures
++
++
++def successor_provider(policy):
++    reference = policy["_host"]["ROOT_provider"]
++    require(reference["path"] == ROOT_PROVIDER_PATH, "ROOT_PROVIDER_SCOPE")
++    raw = read_pin(reference)
++    module = types.ModuleType("_r56_leaf_protection")
++    module.__file__ = reference["path"]
++    sys.modules[module.__name__] = module
++    exec(compile(raw, reference["path"], "exec"), module.__dict__)
++    module.runtime()
++    return module
+ 
+ 
+ def run_launcher(policy):
+@@ -1328,9 +1377,14 @@
+     root = checked_path(OUTPUT, exists=False)
+     require(not io_call("run.parent.exists", root.parent.exists)
+             and not io_call("run.root.exists", root.exists), "RUN_NAMESPACE_ALREADY_CLAIMED")
+-    budget.take("directories", 2)
+-    io_call("run.parent.mkdir", root.parent.mkdir, exist_ok=False)
+-    io_call("run.root.mkdir", root.mkdir, exist_ok=False)
++    helper = successor_provider(policy)
++    protection = helper.Protection(read_bytes, budget, PRE_IO, native, policy["_host"]["authority"],
++                                   recipient=policy["_host"]["ROOT_identity"])
++    policy["_successor_helper"] = helper
++    protection.ancestors(root.parent)
++    protection.mkdir(root.parent)
++    protection.mkdir(root)
++    verify_loaded_origins(policy["_runtime"])
+     store, state, failure = OwnedStore(root, budget), {}, None
+     streams = {"stdout.raw": bytearray(), "stderr.raw": bytearray()}
+     try:
+@@ -1371,12 +1425,7 @@
+                 state.update(exit_code=code.value, exit_confirmed=True)
+                 break
+         require(state.get("exit_confirmed") is True, "POLL_OR_WORK_DEADLINE_EXCEEDED")
+-        for name, handle in (("stdout.raw", state["stdout_r"]), ("stderr.raw", state["stderr_r"])):
+-            for _ in range(17):
+-                if not native.drain(handle, streams[name]):
+-                    break
+-            else:
+-                raise AdmissionError("PIPE_DRAIN_UNCONFIRMED")
++        helper.final_tail(native, state, streams, (("stdout.raw", "stdout_r"), ("stderr.raw", "stderr_r")))
+         require(state["exit_code"] == 0, "WORKER_NATIVE_EXIT_FAILURE")
+         result = json.loads(read_bytes(root / "LOCAL_RESULTS.json", SUITE_CAPS["LOCAL_RESULTS.json"]))
+         require(result["variant_ids"] == variant_ids() and result["passed"] is True
+@@ -1386,18 +1435,24 @@
+     except BaseException as error:
+         failure = full_failure(error, "LAUNCHER_OR_WORKER_ACCEPTANCE")
+     finally:
+-        cleanup_errors = launcher_cleanup(native, state)
++        cleanup_errors = launcher_cleanup(native, state, streams)
+     store.emit("stdout.raw", bytes(streams["stdout.raw"]), raw=True)
+     store.emit("stderr.raw", bytes(streams["stderr.raw"]), raw=True)
+     store.emit("PROCESS_EXIT.json", {"child": state.get("child"), "exit_confirmed": state.get("exit_confirmed", False),
+                                     "actual_exit": state.get("exit_code"), "resumed": state.get("resumed", False)})
+     store.emit("CLEANUP_STATUS.json", {"confirmed": state.get("cleanup_confirmed", False),
+-        "errors": cleanup_errors, "native_calls": native.calls, "launcher_usage": budget.used,
+-        "strict_30s_proved": False, "whole_process_IO_proved": False})
++        "errors": cleanup_errors, "native_calls": native.calls,
++        "pending_native_acknowledgements": native.pending_api, "launcher_usage": budget.used,
++        "strict_30s_proved": False, "whole_process_IO_proved": False,
++        "stream_eof": native.stream_eof, "stream_read_requests": native.stream_requests,
++        "tail_attempted": state.get("tail_attempted", False), "streams_complete": state.get("streams_complete", False),
++        "protection_requests_before_final_close": protection.ledger.events})
+     if failure is not None or cleanup_errors:
+         store.emit("FAILURE_RECEIPT.json", {"status": "ERROR", "failure": failure,
+                                          "cleanup_errors": cleanup_errors, "automatic_reruns": 0})
+-    return 0 if failure is None and state.get("cleanup_confirmed") else 1
++    protection.close()
++    helper.final_account("L", budget, protection, io_call)
++    return 0 if failure is None and state.get("cleanup_confirmed") and state.get("streams_complete") else 1
+ 
+ 
+ def parser():
+--- D:\毕业设计\auth-lifecycle\scripts\run_r53_local_main_host.py
++++ D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS\R56_ROOT_QUALIFICATION_V1_SOURCE\trusted_h.py
+@@ -6,16 +6,20 @@
+ """
+ 
+ PROJECT = r"D:\毕业设计\auth-lifecycle"
++R56_ROOT = r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS\R56_ROOT_QUALIFICATION_V1"
++ROOT_PROVIDER_PATH = R56_ROOT + r"\root_provider.py"
++PROTECTION_SDK = r"D:\G2-CC02-FormalHostCode-V1\cc02_windows_host_1a8397bec67994ad.py"
++
+ BASE = r"D:\毕业设计\research_g2_dsat_implementation"
+-SELF = PROJECT + r"\scripts\run_r53_local_main_host.py"
+-VALIDATOR = PROJECT + r"\tests\test_r51_driver_main_fault_contract.py"
++SELF = R56_ROOT + r"\trusted_h.py"
++VALIDATOR = R56_ROOT + r"\targeted_validator.py"
+ DRIVER = PROJECT + r"\tests\test_dsat_runner_poison_classification.py"
+ RUNNER = PROJECT + r"\scripts\run_dsat_current_build_regressions.py"
+ SUPERVISOR = PROJECT + r"\scripts\run_dsat_poison28_supervisor.py"
+ PYTHON = r"C:\Users\a1887\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
+ HOST_OUTPUT = BASE + r"\2026-11-17_r54\host_runs\local_main_001"
+ INNER_OUTPUT = BASE + r"\2026-11-17_r52\verification_runs\main_fault_001"
+-VALIDATOR_SHA = "40debfdd5369359c0ca724e9466866b74f89ef5228b4cd6ffd0020eb3d102178"
++VALIDATOR_SHA = "d4351564ed72d207e70122173996f464fd174d237e096cc4d5b29905e7d44d77"
+ OLD_VALIDATOR_SHA = "1ddb3a34cc845950ed1dfc481039bad25c439af9a7706ffdd5d8daa60ada3a45"
+ DRIVER_SHA = "d578403369d3e65e8b0dec0748975f14cac9815cb4a80c856097fba269fbb238"
+ RUNNER_SHA = "245a35d4786fdf4e43b532d11a70a9db1b9be1d5d81d1f6a3f78e1ecfd96646f"
+@@ -130,7 +134,7 @@
+             anchor = Path(PYTHON).parent
+         elif path.is_relative_to(Path(r"C:\Windows\System32")) and path.suffix.lower() == ".dll":
+             anchor = Path(r"C:\Windows\System32")
+-        require(anchor is not None or str(path) in (SELF, VALIDATOR, DRIVER, RUNNER, SUPERVISOR, PYTHON),
++        require(anchor is not None or str(path) in (SELF, VALIDATOR, DRIVER, RUNNER, SUPERVISOR, PYTHON, PROTECTION_SDK),
+                 "SOURCE_SCOPE")
+     for item in reversed((path, *path.parents)):
+         if not io_call("exists", item.exists):
+@@ -398,6 +402,7 @@
+         self.take("io", IO_STATE["calls"])
+         self.take("read_bytes", IO_STATE["read_bytes"])
+         self.take("clocks", IO_STATE.get("clock_queries", 0))
++        self.take("win32", IO_STATE.get("bootstrap_native_calls", 0))
+         start = master["_ticket"]["outer_start_monotonic"]
+         self.deadline, self.read_deadline, self.hard_deadline = start + 90, start + 115, start + 120
+ 
+@@ -515,7 +520,10 @@
+         require(os.name == "nt" and ctypes.sizeof(ctypes.c_void_p) == 8, "WINDOWS_AMD64_REQUIRED")
+         self.budget, self.policy, self.handles = budget, policy, set()
+         self.close_attempted = set()
+-        self.pending_api = {}
++        self.stream_eof, self.stream_requests = {}, {}
++        self.cleanup_reserve = policy["_capacity"]["successor_native_cleanup_reserve"]
++        require(type(self.cleanup_reserve) is int and self.cleanup_reserve >= 96, "SUCCESSOR_TAIL_RESERVE")
++        self.pending_api, self.pending_args = {}, {}
+         self.ownership_unknown = False
+         H, D, Q = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64
+         S, L = ctypes.c_size_t, ctypes.c_int64
+@@ -594,16 +602,17 @@
+         require(tick() < self.budget.hard_deadline, "NATIVE_HARD_CUTOFF_UNCONFIRMED")
+         if not cleanup:
+             self.budget.admit()
+-            require(self.budget.used["win32"] + 64 < self.budget.limits["win32"], "CLEANUP_RESERVE")
++            require(self.budget.used["win32"] + self.cleanup_reserve < self.budget.limits["win32"], "CLEANUP_RESERVE")
+         self.budget.take("win32", 1)
+         sequence = self.budget.used["win32"]
+-        self.pending_api[sequence] = name
++        self.pending_api[sequence], self.pending_args[sequence] = name, args
+         ctypes.set_last_error(0)
+         result = self.functions[name](*args)
+         code = ctypes.get_last_error()
+         key = name + "/" + str(code) + ("/cleanup" if cleanup else "/work")
+         self.calls[key] = self.calls.get(key, 0) + 1
+         self.pending_api.pop(sequence)
++        self.pending_args.pop(sequence)
+         return result, code
+ 
+     def good(self, name, *args, cleanup=False):
+@@ -614,13 +623,14 @@
+ 
+     def own(self, handle):
+         require(handle and handle != ctypes.c_void_p(-1).value, "INVALID_OWNED_HANDLE")
+-        try:
+-            self.handles.add(int(handle))
+-            require(len(self.handles) <= self.budget.limits["handles"], "OWNED_HANDLE_LIMIT")
+-        except BaseException:
+-            self.ownership_unknown = True
+-            raise
+-        return int(handle)
++        value = int(handle)
++        require(value not in self.handles, "DUPLICATE_LIVE_OWNERSHIP")
++        self.handles.add(value)
++        self.close_attempted.discard(value)
++        self.stream_eof.pop(value, None)
++        self.stream_requests.pop(value, None)
++        require(len(self.handles) <= self.budget.limits.get("handles", 16), "OWNED_HANDLE_LIMIT")
++        return value
+ 
+     def close(self, handle):
+         require(handle in self.handles, "HANDLE_NOT_OWNED")
+@@ -663,18 +673,26 @@
+ 
+ 
+     def drain(self, handle, target, cleanup=False):
++        if self.stream_eof.get(handle):
++            return False
++        require(time.monotonic() < self.budget.read_deadline, "RAW_READ_CUTOFF")
+         available = ctypes.c_uint32()
+         ok, error = self.call("PeekNamedPipe", handle, None, 0, None, ctypes.byref(available), None, cleanup=cleanup)
+         if not ok:
+             require(error == 109, "PIPE_OBSERVATION_FAILED")
++            self.stream_eof[handle] = True
+             return False
+         if available.value:
+             amount = min(4096, available.value)
++            require(len(target) + amount <= self.budget.limits["raw_stream_bytes"], "RAW_PIPE_CAP_EXCEEDED")
++            self.stream_requests[handle] = self.stream_requests.get(handle, 0) + amount
++            IO_STATE["read_bytes"] += amount
++            self.budget.take("read_bytes", amount)
+             data, count = ctypes.create_string_buffer(amount), ctypes.c_uint32()
+             self.good("ReadFile", handle, data, amount, ctypes.byref(count), None, cleanup=cleanup)
+-            require(count.value <= amount and len(target) + count.value <= self.budget.limits["raw_stream_bytes"], "RAW_PIPE_CAP_EXCEEDED")
++            require(count.value <= amount, "RAW_PIPE_COUNT")
+             target.extend(data.raw[:count.value])
+-        return bool(available.value)
++        return True
+ 
+     def job_snapshot(self, job, cleanup=False):
+         account, returned = self.ACCOUNT(), ctypes.c_uint32()
+@@ -693,7 +711,8 @@
+     stdin_r, stdin_w = native.pipe(4096, child_read=True)
+     stdout_r, stdout_w = native.pipe(32768)
+     stderr_r, stderr_w = native.pipe(32768)
+-    state.update(stdout_r=stdout_r, stderr_r=stderr_r)
++    state.update(stdout_r=stdout_r, stderr_r=stderr_r,
++                 unused_child_ends=(stdin_r, stdin_w, stdout_w, stderr_w))
+     inherited = (ctypes.c_void_p * 3)(stdin_r, stdout_w, stderr_w)
+     jobs = (ctypes.c_void_p * 1)(state["job"])
+     amount = ctypes.c_size_t()
+@@ -720,12 +739,12 @@
+         state["inner_start_monotonic"] = tick()
+         require(state["inner_start_monotonic"] + 30 <= native.budget.deadline, "LOCAL_WINDOW_NOT_AVAILABLE")
+         native.good("CreateProcessW", PYTHON, command, None, None, True,
+-                    0x4 | 0x80000 | 0x400 | 0x08000000, environment, PROJECT,
++                    0x4 | 0x80000 | 0x400 | 0x8, environment, PROJECT,
+                     ctypes.byref(startup), ctypes.byref(process))
+         # Retain both newly created handles before subsequent assertions.
+         try:
+             state.update(created=True, process=int(process.process), thread=int(process.thread), pid=int(process.pid))
+-            native.handles.update((state["process"], state["thread"]))
++            native.own(state["process"]); native.own(state["thread"])
+         except BaseException:
+             native.ownership_unknown = True
+             raise
+@@ -760,7 +779,10 @@
+         "windows_build": sys.getwindowsversion().build, "hard_seconds": 30,
+         "start_monotonic": state["inner_start_monotonic"],
+         "deadline_monotonic": state["inner_start_monotonic"] + 30,
+-        "launcher_identity": state["launcher_identity"], "host_identity": host_identity}
++        "launcher_identity": state["launcher_identity"], "host_identity": host_identity,
++        "ROOT_provider": master["ROOT_provider"], "authority": ticket["authority"],
++        "ROOT_identity": ticket["ROOT_identity"],
++        "windows_directory": ticket["windows_directory"]}
+     policy = copy.deepcopy(master["_inner"])
+     policy["host_guard"] = writer.write_once("HOST_GUARD.json", guard)
+     body = {key: value for key, value in policy.items() if key != "approval_record"}
+@@ -819,13 +841,8 @@
+     require(state.get("EXIT_CONFIRMED") is True and state["launcher_exit"] == 0
+             and state["job_accounting"]["active"] == 0 and state["job_accounting"]["total"] == 2,
+             "LAUNCHER_OR_WORKER_EXIT_UNCONFIRMED")
+-    for name, handle in (("H_STDOUT.raw", state["stdout_r"]), ("H_STDERR.raw", state["stderr_r"])):
+-        for _ in range(17):
+-            require(tick() < native.budget.read_deadline, "RAW_DRAIN_CUTOFF")
+-            if not native.drain(handle, streams[name], cleanup=True):
+-                break
+-        else:
+-            raise AdmissionError("RAW_DRAIN_UNKNOWN")
++    master["_successor_helper"].final_tail(native, state, streams,
++        (("H_STDOUT.raw", "stdout_r"), ("H_STDERR.raw", "stderr_r")))
+     base = Path(INNER_OUTPUT)
+     scope = json.loads(bounded_read(base / "LOCAL_SCOPE.json", 8192, "inner-output"))
+     results = json.loads(bounded_read(base / "LOCAL_RESULTS.json", 32768, "inner-output"))
+@@ -848,7 +865,7 @@
+     state["execution"] = "LOCAL_EXPECTATIONS_OBSERVED"
+ 
+ 
+-def reap_and_close(native, state):
++def reap_and_close(native, state, streams):
+     errors = []
+     if state.get("job"):
+         try:
+@@ -866,6 +883,17 @@
+             state["job_accounting"] = snapshot
+         except BaseException as error:
+             errors.append(failure(error, "STOP_AND_REAP"))
++    for handle in state.get("unused_child_ends", ()):
++        if handle in native.handles and handle not in native.close_attempted:
++            try:
++                native.close(handle)
++            except BaseException as error:
++                errors.append(failure(error, "UNUSED_PIPE_END_CLOSE"))
++    try:
++        native.policy["_successor_helper"].final_tail(native, state, streams,
++            (("H_STDOUT.raw", "stdout_r"), ("H_STDERR.raw", "stderr_r")))
++    except BaseException as error:
++        errors.append(failure(error, "LAUNCHER_STREAM_TAIL"))
+     for handle in tuple(native.handles):
+         if handle in native.close_attempted:
+             errors.append({"status": "ERROR", "stage": "CLOSE", "availability": "PRIOR_CLOSE_UNKNOWN_NO_RETRY"})
+@@ -889,6 +917,13 @@
+     require(identity == master["_ticket"]["H_identity"] and os.getppid() == master["_ticket"]["ROOT_pid"],
+             "ROOT_HOST_IDENTITY_MISMATCH")
+     native.in_job(native.good("GetCurrentProcess"), None)
++    bootstrap = IO_STATE.get("bootstrap")
++    require(type(bootstrap) is dict and bootstrap["read_requests"] == 65 and bootstrap["eof"] is True,
++            "ROOT_BOOTSTRAP_UNPROVEN")
++    expected_object = master["_ticket"]["bootstrap_file_identity"]
++    require(bootstrap["volume"] == int(expected_object[:16], 16)
++            and bootstrap["file_id"] == int.from_bytes(bytes.fromhex(expected_object)[8:], "little"),
++            "ROOT_BOOTSTRAP_PHYSICAL_BINDING")
+     root_limits, returned = native.EXT(), ctypes.c_uint32()
+     native.good("QueryInformationJobObject", None, 9, ctypes.byref(root_limits),
+                 ctypes.sizeof(root_limits), ctypes.byref(returned))
+@@ -900,9 +935,22 @@
+     base = safe_path(HOST_OUTPUT, "host-output", exists=False)
+     require(not io_call("exists", base.parent.exists) and not io_call("exists", base.exists), "HOST_RUN_ALREADY_CLAIMED")
+     require(not io_call("exists", Path(INNER_OUTPUT).parent.exists), "INNER_RUN_ALREADY_CLAIMED")
+-    budget.take("directories", 2)
+-    io_call("mkdir", base.parent.mkdir, exist_ok=False)
+-    io_call("mkdir", base.mkdir, exist_ok=False)
++    import types
++    reference = master["ROOT_provider"]
++    require(reference["path"] == ROOT_PROVIDER_PATH, "ROOT_PROVIDER_SCOPE")
++    raw = pinned(reference)
++    helper = types.ModuleType("_r56_h_protection")
++    helper.__file__ = reference["path"]
++    sys.modules[helper.__name__] = helper
++    exec(compile(raw, reference["path"], "exec"), helper.__dict__)
++    helper.runtime()
++    protection = helper.Protection(bounded_read, budget, IO_STATE, native, master["_ticket"]["authority"],
++                                   recipient=master["_ticket"]["ROOT_identity"])
++    master["_successor_helper"] = helper
++    protection.ancestors(base.parent)
++    protection.mkdir(base.parent)
++    protection.mkdir(base)
++    module_origins(master["_runtime"])
+     writer = Evidence(master, budget)
+     state = {"execution": "NOT_RUN", "resource": "ADMITTED_COUNTER_MODEL",
+              "evidence": "UNKNOWN", "exit": "UNKNOWN", "TERMINATION_REQUESTED": False,
+@@ -933,7 +981,7 @@
+         state["evidence"] = "INCOMPLETE"
+         error_record = failure(error, "TRUSTED_H")
+     finally:
+-        cleanup_errors = reap_and_close(native, state)
++        cleanup_errors = reap_and_close(native, state, streams)
+     try:
+         writer.append("STOPPED", {"state": state, "error": error_record,
+             "cleanup_errors": cleanup_errors, "Native_counts": native.calls, "usage": dict(budget.used)}, final=True)
+@@ -957,9 +1005,13 @@
+         "counter_snapshot_before_receipt": dict(budget.used), "Native_counts": native.calls,
+         "pending_native_acknowledgements": native.pending_api, "ownership_unknown": native.ownership_unknown,
+         "H_native_exit": "UNKNOWN_UNTIL_ROOT", "receipt_own_write_close": "UNKNOWN_WITHIN_RECEIPT",
++        "stream_eof": native.stream_eof, "stream_read_requests": native.stream_requests,
++        "bootstrap": IO_STATE.get("bootstrap"), "protection_requests_before_final_close": protection.ledger.events,
+         "ROOT_tail_required": True, "complete_success": False, "physical_object_identity_proved": False,
+         "TOCTOU_resistance_proved": False, "strict120_proved": False, "original28_and54": "NOT_RUN"}
+     writer.write_once("H_RECEIPT.json", receipt)
++    protection.close()
++    helper.final_account("H", budget, protection, io_call)
+     local_ok = state["execution"] == "LOCAL_EXPECTATIONS_OBSERVED" and state["CLEANUP_CONFIRMED"] and not cleanup_errors
+     return 0 if local_ok else 1
+ 
+@@ -968,14 +1020,43 @@
+     result = argparse.ArgumentParser(add_help=False)
+     result.add_argument("--master-policy", required=True)
+     result.add_argument("--root-ticket", required=True)
+-    result.add_argument("--root-ticket-sha256", required=True)
++    result.add_argument("--root-digest-stdin", action="store_true", required=True)
+     return result
++
++
++def read_root_digest():
++    import msvcrt
++    handle = io_call("bootstrap.os_handle", msvcrt.get_osfhandle, 0)
++    facts = io_call("bootstrap.fstat", os.fstat, 0)
++    require(handle > 0 and stat.S_ISREG(facts.st_mode) and facts.st_size == 64, "ROOT_DIGEST_REGULAR64")
++    # Query actual granted access before consuming; reject writable inherited handles.
++    query = ctypes.WinDLL("ntdll.dll", use_last_error=True).NtQueryObject
++    query.argtypes, query.restype = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p,
++                                     ctypes.c_uint32, ctypes.c_void_p], ctypes.c_int32
++    details, returned = ctypes.create_string_buffer(56), ctypes.c_uint32()
++    IO_STATE["bootstrap_native_calls"] = 1
++    IO_STATE["read_bytes"] += 56
++    status = io_call("bootstrap.NtQueryObject", query, handle, 0, details, 56, ctypes.byref(returned))
++    granted = int.from_bytes(details.raw[4:8], "little")
++    require(status == 0 and returned.value == 56 and granted & 1 and not (granted & 0xD0156),
++            "ROOT_DIGEST_ACCESS")
++    IO_STATE["read_bytes"] += 64
++    raw = io_call("bootstrap.read64", os.read, 0, 64)
++    require(len(raw) == 64 and all(c in b"0123456789abcdef" for c in raw), "ROOT_DIGEST_SHORT_OR_HEX")
++    IO_STATE["read_bytes"] += 1
++    tail = io_call("bootstrap.read1", os.read, 0, 1)
++    require(tail == b"", "ROOT_DIGEST_TRAILING_BYTES")
++    io_call("bootstrap.close", sys.stdin.close)
++    IO_STATE["bootstrap"] = {"read_requests": 65, "metadata_requests": 56, "eof": True,
++                             "volume": facts.st_dev, "file_id": facts.st_ino, "granted_access": granted}
++    return raw.decode("ascii")
+ 
+ 
+ def main(argv=None):
+     runtime()
+     args = parser().parse_args(argv)
+-    master = admit(args.master_policy, args.root_ticket, args.root_ticket_sha256)
++    digest = read_root_digest()
++    master = admit(args.master_policy, args.root_ticket, digest)
+     return run(master)
+ 
+ 

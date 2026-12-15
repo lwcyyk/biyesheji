@@ -1,0 +1,163 @@
+--- V1207/targeted_validator.py
++++ V1211/targeted_validator.py
+@@ -847,6 +847,107 @@
+             "call": call_line, "operations": ops}
+ 
+ 
++class DriverSourceWindow:
++    """Keep only verified immutable source bytes, never a module, frame or callable."""
++    def __init__(self, native):
++        self.native = native
++        self.handle = self.original = self.stamp = self.body = None
++        self.started = self.finished = False
++        self.body_requests = self.identity_requests = self.uses = self.peak_driver_handles = 0
++
++    def _bill(self, width, body=False):
++        require(PRE_IO["read_bytes"] + width <= 33554432, "DRIVER_SOURCE_READ_CEILING")
++        PRE_IO["read_bytes"] += width
++        if body:
++            self.body_requests += width
++        else:
++            self.identity_requests += width
++
++    def _open(self, path):
++        n = self.native
++        require(not n.ownership_unknown and len(n.handles) < n.budget.limits.get("handles", 16),
++                "DRIVER_SOURCE_HANDLE_RESERVE")
++        return n.own(n.good("CreateFileW", str(path), 0x80020080, 1, None, 3, 0x00200000, None))
++
++    def _identity(self, h):
++        n = self.native
++        require(h in n.handles and h not in n.close_attempted and not n.ownership_unknown,
++                "DRIVER_SOURCE_HANDLE_REQUIRED")
++        ident, info = bytearray(24), bytearray(24)
++        for which, data in ((18, ident), (1, info)):
++            self._bill(len(data))
++            n.good("GetFileInformationByHandleEx", h, which, data, len(data))
++        require(int.from_bytes(info[8:16], "little", signed=True) == 59734
++                and int.from_bytes(info[16:20], "little") == 1 and not any(info[20:22]),
++                "DRIVER_SOURCE_FILE_SHAPE")
++        return bytes(ident)
++
++    def _stat(self, path):
++        fact = io_call("stat", path.stat)
++        require(stat.S_ISREG(fact.st_mode) and fact.st_nlink == 1 and fact.st_size == 59734
++                and not (getattr(fact, "st_file_attributes", 0) & 0x400), "DRIVER_SOURCE_STAT")
++        return (fact.st_dev, fact.st_ino, fact.st_size, fact.st_mtime_ns)
++
++    def begin(self):
++        require(not self.started and not self.finished, "DRIVER_SOURCE_START_ONCE")
++        self.started = True
++        path = checked_path(DRIVER, access="input")
++        self.handle = self._open(path)
++        self.peak_driver_handles = 1
++        self.stamp = self._stat(path)
++        self.original = self._identity(self.handle)
++        size = self.stamp[2]
++        buf, count = ctypes.create_string_buffer(size + 1), ctypes.c_uint32()
++        self._bill(size + 1, body=True)
++        self.native.good("ReadFile", self.handle, buf, size + 1, ctypes.byref(count), None)
++        require(count.value == size, "DRIVER_SOURCE_REQUEST_WIDTH")
++        data = buf.raw[:size]
++        require(hashlib.sha256(data).hexdigest() == DRIVER_SHA and
++                self._identity(self.handle) == self.original and self._stat(path) == self.stamp,
++                "DRIVER_SOURCE_INITIAL_BINDING")
++        self.body = data
++
++    def for_module(self):
++        require(self.started and not self.finished and type(self.body) is bytes
++                and self.uses < 20, "DRIVER_SOURCE_WINDOW_REQUIRED")
++        path = checked_path(DRIVER, access="input")
++        require(self._stat(path) == self.stamp, "DRIVER_SOURCE_NAME_CHANGED")
++        require(self._identity(self.handle) == self.original, "DRIVER_SOURCE_ORIGINAL_CHANGED")
++        h = self._open(path)
++        try:
++            self.peak_driver_handles = 2
++            require(self._identity(h) == self.original and self._stat(path) == self.stamp,
++                    "DRIVER_SOURCE_OBJECT_CHANGED")
++        finally:
++            if not self.native.ownership_unknown:
++                self.native.close(h)
++        require(h not in self.native.handles and not self.native.ownership_unknown, "DRIVER_SOURCE_PROBE_CLOSE")
++        self.uses += 1
++        return self.body
++
++    def finish(self):
++        require(not self.finished, "DRIVER_SOURCE_FINISH_ONCE")
++        self.finished = True
++        self.body = None
++        h = self.handle
++        if h is not None:
++            try:
++                require(self.original is not None and self._identity(h) == self.original,
++                        "DRIVER_SOURCE_TERMINAL_IDENTITY")
++            finally:
++                if not self.native.ownership_unknown and h in self.native.handles and h not in self.native.close_attempted:
++                    self.native.close(h)
++            require(not self.native.ownership_unknown and h not in self.native.handles,
++                    "DRIVER_SOURCE_TERMINAL_CLOSE")
++
++    def receipt(self):
++        return dict(body_requests=self.body_requests, identity_requests=self.identity_requests,
++                    original=(self.original.hex() if self.original is not None else None),
++                    uses=self.uses, peak_driver_handles=self.peak_driver_handles, finished=self.finished,
++                    body_released=self.body is None, original_closed=self.handle is not None
++                    and self.handle not in self.native.handles and not self.native.ownership_unknown)
++
++
+ class Subject:
+     def __init__(self, policy, budget, test_id, suffix):
+         self.policy, self.budget, self.test_id, self.suffix = policy, budget, test_id, suffix
+@@ -1033,7 +1134,7 @@
+             raise
+ 
+     def assemble(self):
+-        raw = read_bytes(DRIVER, 59734)
++        raw = self.budget.driver_source.for_module()
+         require(len(raw) == 59734 and hashlib.sha256(raw).hexdigest() == DRIVER_SHA, "DRIVER_BYTES_CHANGED")
+         self.lines = positions(raw)
+         self.module = types.ModuleType("r53_real_driver_subject")
+@@ -1496,7 +1597,9 @@
+                 "driver_main_entry_observed": False, "original28_and54": "NOT_RUN"} for value in variant_ids()]
+     budget.attempt_witnesses = []
+     current, infrastructure = None, None
++    budget.driver_source = DriverSourceWindow(native)
+     try:
++        budget.driver_source.begin()
+         for test_id, suffixes in CASE_VARIANTS:
+             function = globals()["case_T" + test_id[-2:]]
+             for suffix in suffixes:
+@@ -1522,6 +1625,8 @@
+                 current.update(result)
+         check(len(results) == 20 and budget.used["faults"] == 37 and budget.used["callbacks"] == 66,
+               "COMPLETE_VARIANT_OR_FAULT_COUNT")
++        check(budget.driver_source.uses == 20, "DRIVER_SOURCE_USE_COUNT")
++        budget.driver_source.finish()
+         shared = _DIRECT_COMPONENTS.get("shared_runtime_catalogue")
+         if shared is not None:
+             shared.before_success_receipt()
+@@ -1529,6 +1634,16 @@
+         if current is not None and current["executed"]:
+             current["status"] = "ERROR"
+         infrastructure = full_failure(error, "WORKER_EXECUTION_OR_ORACLE")
++    finally:
++        if not budget.driver_source.finished:
++            try:
++                budget.driver_source.finish()
++            except BaseException as error:
++                cleanup = full_failure(error, "DRIVER_SOURCE_CLOSE")
++                if infrastructure is None:
++                    infrastructure = cleanup
++                else:
++                    infrastructure["source_cleanup_issue"] = cleanup
+     witnesses = budget.attempt_witnesses
+     native_custody = worker_native_custody(native)
+     passed = (infrastructure is None and len(results) == 20
+@@ -1536,6 +1651,7 @@
+               and native_custody["state"] == "RELEASE_CONFIRMED")
+     store.emit("CONTROL_FLOW_WITNESS.json", {"variants": witnesses, "infrastructure_failure": infrastructure})
+     store.emit("LOCAL_RESOURCE_LEDGER.json", {"owner": "worker", "used_before_ledger": dict(budget.used),
++        "driver_source_window": budget.driver_source.receipt(),
+         "source_read_requests_before_ledger": PRE_IO["read_bytes"],
+         "source_counter_scope": "explicit calls/source operations; implicit I/O requires independent certificate",
+         "native_calls": native.calls, "native_custody": native_custody,

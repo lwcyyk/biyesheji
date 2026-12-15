@@ -1,0 +1,79 @@
+"""One exact successor of C2; preserve all previous sources and publications."""
+from pathlib import Path
+from _sha2 import sha256
+import json
+
+BASE=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+PROJECT=Path(r'D:\毕业设计\auth-lifecycle')
+old=PROJECT/'native/g2_native_supervisor_v2.c'
+raw=old.read_bytes()
+assert sha256(raw).hexdigest()=='f5ca5a295c5d6dc1e0c656197bbf2e66069e409f67e6a532b6778f3b13044358'
+s=raw.decode().replace('\r\n','\n')
+def replace(a,b):
+ global s
+ assert a in s,a[:100]
+ s=s.replace(a,b)
+replace('uint64_t work_calls,tail_calls,read_requests,','uint64_t native_work,native_tail,native_work_cap,native_tail_cap,status_calls,freq_calls,last_qpc,start_qpc;DWORD clock_cap,handle_cap,last_token_type,last_token_elevation;\n uint64_t work_calls,tail_calls,read_requests,')
+replace('PROCESS_INFORMATION pi;ProcessIdentity child;','PROCESS_INFORMATION pi;ProcessIdentity child,self;DWORD self_type,self_elevation,self_integrity,child_type,child_elevation;BOOL self_role_verified;\n BYTE guard_submitted[144],guard_observed[144],guard_account[48];BOOL guard_verified;SIZE_T self_peak_working,self_peak_commit;')
+start=s.index('static double now(void)');end=s.index('static HANDLE hold(',start)
+s=s[:start]+r'''
+static BOOL native_room(uint64_t n){uint64_t used=C.tail?C.native_tail:C.native_work,cap=C.tail?C.native_tail_cap:C.native_work_cap;return n<=cap&&used<=cap-n;}
+static BOOL native_take(uint64_t n){if(!native_room(n))return fail("NATIVE_ENTRY_LIMIT",ERROR_NOT_ENOUGH_QUOTA);if(C.tail)C.native_tail+=n;else C.native_work+=n;return TRUE;}
+static BOOL tick(LARGE_INTEGER*q){if(C.clocks+C.freq_calls>=C.clock_cap)return fail("CLOCK_VECTOR_LIMIT",ERROR_NOT_ENOUGH_QUOTA);if(!native_take(1))return FALSE;C.clocks++;if(!QueryPerformanceCounter(q))return fail("CLOCK_QUERY",0);C.last_qpc=(uint64_t)q->QuadPart;return TRUE;}
+static double now(void){LARGE_INTEGER q;if(!tick(&q))return 1e100;return(double)q.QuadPart/(double)C.frequency.QuadPart;}
+static Trace *start_call(Op op,DWORD read,DWORD write){Trace*t;LARGE_INTEGER q;uint64_t count=C.tail?C.tail_calls:C.work_calls;DWORD cap=C.tail?C.tail_cap:C.work_cap;
+ if(C.issue[0]&&!C.tail){C.last_error=ERROR_OPERATION_ABORTED;return NULL;}
+ if(!native_room(6)){C.last_error=ERROR_NOT_ENOUGH_QUOTA;fail("NATIVE_ENTRY_OPERATION_RESERVE",C.last_error);return NULL;}
+ if(C.trace_count==TRACE_CAP||count>=cap||C.read_requests+read>C.read_cap||(C.tail?C.tail_read+read>C.tail_read_cap:C.work_read+read>C.work_read_cap)||C.write_requests+write+C.raw_reservation>C.write_cap){C.last_error=ERROR_NOT_ENOUGH_QUOTA;fail("ADMISSION_RESOURCE_LIMIT",C.last_error);return NULL;}
+ if(now()>C.deadline){C.last_error=WAIT_TIMEOUT;fail("ADMISSION_DEADLINE",WAIT_TIMEOUT);return NULL;}
+ t=&C.trace[C.trace_count++];ZeroMemory(t,sizeof(*t));t->op=(uint16_t)op;t->tail=(uint8_t)C.tail;t->stage=1;t->read=read;t->write=write;
+ if(!tick(&q)){C.uncertain=TRUE;return NULL;}t->before=(uint64_t)q.QuadPart;
+ if(C.tail){C.tail_calls++;C.tail_read+=read;}else{C.work_calls++;C.work_read+=read;}C.read_requests+=read;C.write_requests+=write;C.active=t;return t;
+}
+static BOOL primary_charge(void){if(!native_take(2)){C.uncertain=TRUE;return FALSE;}C.status_calls++;return TRUE;}
+static DWORD capture_error(void){if(!native_take(1)){C.uncertain=TRUE;return ERROR_NOT_ENOUGH_QUOTA;}C.status_calls++;return GetLastError();}
+static uint64_t end_call(uint64_t returned,DWORD error,DWORD transferred){Trace*t=C.active;LARGE_INTEGER q;t->returned=returned;t->error=error;t->transferred=transferred;t->stage=2;C.last_return=returned;C.last_error=error;if(tick(&q))t->after=(uint64_t)q.QuadPart;else C.uncertain=TRUE;return returned;}
+#define CALL(OP,RD,WR,EXPR) (start_call((OP),(DWORD)(RD),(DWORD)(WR))&&primary_charge()?(SetLastError(0),C.last_return=(uint64_t)(ULONG_PTR)(EXPR),C.last_error=capture_error(),end_call(C.last_return,C.last_error,0)):0)
+#define CALL_IO(OP,RD,WR,EXPR,N) (start_call((OP),(DWORD)(RD),(DWORD)(WR))&&primary_charge()?(SetLastError(0),C.last_return=(uint64_t)(ULONG_PTR)(EXPR),C.last_error=capture_error(),end_call(C.last_return,C.last_error,(N))):0)
+#define CALL_IO_H(OP,RD,WR,H,EXPR,N) (start_call((OP),(DWORD)(RD),(DWORD)(WR))&&primary_charge()?(C.active->object=(uint64_t)(ULONG_PTR)(H),SetLastError(0),C.last_return=(uint64_t)(ULONG_PTR)(EXPR),C.last_error=capture_error(),end_call(C.last_return,C.last_error,(N))):0)
+'''+s[end:]
+replace('C.live++;if(C.live>C.peak)C.peak=C.live;return h;','C.live++;if(C.live>C.peak)C.peak=C.live;if(C.live>C.handle_cap){C.uncertain=TRUE;fail("DECLARED_HANDLE_PEAK",0);}return h;')
+replace('p->issued=1;SetLastError(0);','p->issued=1;if(!primary_charge())return FALSE;SetLastError(0);')
+replace('DWORD error=GetLastError();end_call','DWORD error=capture_error();end_call')
+replace('if(!start_call(O_FREE,0,0))return FALSE;SetLastError(0);result=LocalFree(p);error=GetLastError();','if(!start_call(O_FREE,0,0)||!primary_charge())return FALSE;SetLastError(0);result=LocalFree(p);error=capture_error();')
+replace('return TRUE;\n}\nstatic BOOL prepare_authority(void)', 'C.last_token_type=type;C.last_token_elevation=elevation;return TRUE;\n}\nstatic BOOL prepare_authority(void)')
+replace('if(!token_identity(original,TRUE,&integrity)||integrity<SECURITY_MANDATORY_HIGH_RID)goto end;', 'if(!token_identity(original,TRUE,&integrity)||integrity<SECURITY_MANDATORY_HIGH_RID)goto end;C.self_type=C.last_token_type;C.self_elevation=C.last_token_elevation;C.self_integrity=integrity;C.self_role_verified=TRUE;\n {FILETIME born={0},gone={0},kernel={0},user={0};DWORD count=PATH_CAP;C.self.pid=(DWORD)CALL(O_PID,4,0,GetProcessId((HANDLE)(LONG_PTR)-1));if(!C.self.pid||!CALL(O_TIMES,32,0,GetProcessTimes((HANDLE)(LONG_PTR)-1,&born,&gone,&kernel,&user))||!CALL(O_IMAGE,sizeof(C.self.image),0,QueryFullProcessImageNameW((HANDLE)(LONG_PTR)-1,0,C.self.image,&count))||count>=PATH_CAP||_wcsicmp(C.self.image,C.self_path))goto end;C.self.created=((uint64_t)born.dwHighDateTime<<32)|born.dwLowDateTime;}')
+replace('info.JobMemoryLimit=C.commit_tree;','info.JobMemoryLimit=C.commit_tree;memcpy(C.guard_submitted,&info,sizeof(info));')
+replace('if(returned!=sizeof(actual)||actual.BasicLimitInformation.', 'memcpy(C.guard_observed,&actual,sizeof(actual));if(returned!=sizeof(actual)||actual.BasicLimitInformation.')
+replace('goto end;ok=TRUE;\nend:\n if(changed)', 'goto end;C.guard_verified=TRUE;ok=TRUE;\nend:\n if(changed)')
+replace('C.guardian_total=a.TotalProcesses;C.guardian_active=a.ActiveProcesses;', 'memcpy(C.guard_account,&a,sizeof(a));C.guardian_total=a.TotalProcesses;C.guardian_active=a.ActiveProcesses;')
+replace('{wchar_t environment[]=L"SystemRoot=C:\\\\Windows\\0WINDIR=C:\\\\Windows\\0\\0";C.create_issued=TRUE;', '{wchar_t environment[]=L"SystemRoot=C:\\\\Windows\\0WINDIR=C:\\\\Windows\\0\\0";')
+replace('CALL(O_CREATE,0,0,CreateProcessAsUserW(', 'CALL(O_CREATE,0,0,(C.create_issued=TRUE,CreateProcessAsUserW(')
+replace('&si.StartupInfo,&C.pi))){','&si.StartupInfo,&C.pi)))){')
+replace('}}if(!close_held(token))return FALSE;', '}}C.child_type=C.last_token_type;C.child_elevation=C.last_token_elevation;if(!close_held(token))return FALSE;')
+needle='if(C.work_calls>C.work_cap||C.read_requests>C.read_cap||C.write_requests>C.write_cap)return fail("BOOTSTRAP_IMPORT_EXCEEDS_EXTERNAL_LIMIT",0);'
+replace(needle,needle+r'''
+ if(!number_member(&C.mj,r2,"work_native_calls",&n)||!n||n>1000000||C.native_work>n)return fail("NATIVE_WORK_ALLOCATION",0);C.native_work_cap=n;
+ if(!number_member(&C.mj,r2,"tail_native_calls",&n)||!n||n>1000000||C.native_tail>n)return fail("NATIVE_TAIL_ALLOCATION",0);C.native_tail_cap=n;
+ {int r1=member(&C.mj,limits,"R1"),r3=member(&C.mj,limits,"R3");if(!number_member(&C.mj,r1,"clock_reads_per_process",&n)||!n||n>40000||C.clocks+C.freq_calls>n)return fail("CLOCK_ALLOCATION",0);C.clock_cap=(DWORD)n;if(!number_member(&C.mj,r3,"handles",&n)||!n||n>HANDLE_CAP||C.live>n)return fail("HANDLE_ALLOCATION",0);C.handle_cap=(DWORD)n;if(!number_member(&C.mj,r3,"named_bytes",&n)||n<NATIVE_STORAGE_BYTES+1048576)return fail("STATIC_STORAGE_AND_STACK_ALLOCATION",0);}
+''')
+replace('n<C.work_cap+C.tail_cap||!number_member(&C.mj,reserve,"read_bytes"', 'n<C.native_work_cap+C.native_tail_cap||!number_member(&C.mj,reserve,"read_bytes"')
+# Insert new records before the old counter object; the original body remains.
+needle=' appendf("\\"work_calls\\":'
+pos=s.index(needle)
+s=s[:pos]+r'''
+ {char submitted[289],observed[289],account[97];hex(C.guard_submitted,144,submitted);hex(C.guard_observed,144,observed);hex(C.guard_account,48,account);appendf("\"native_work\":%llu,\"native_tail\":%llu,\"status_capture_calls\":%llu,\"frequency_queries\":%llu,",(unsigned long long)C.native_work,(unsigned long long)C.native_tail,(unsigned long long)C.status_calls,(unsigned long long)C.freq_calls);
+  appendf("\"self\":{\"pid\":%lu,\"created\":\"%llu\",\"image\":",C.self.pid,(unsigned long long)C.self.created);wide_json(C.self.image);appendf(",\"type\":%lu,\"elevation\":%lu,\"integrity\":%lu,\"role_verified\":%s,\"pre_report_peak_working\":%llu,\"pre_report_peak_commit\":%llu,\"lifecycle_peak_source\":\"REQUIRES_OUTER_ORIGINAL_HANDLE\"},\"child_primary_type\":%lu,\"child_primary_elevation\":%lu,\"child_image\":",C.self_type,C.self_elevation,C.self_integrity,C.self_role_verified?"true":"false",(unsigned long long)C.self_peak_working,(unsigned long long)C.self_peak_commit,C.child_type,C.child_elevation);wide_json(C.child.image);
+  appendf(",\"clock\":{\"frequency\":\"%llu\",\"epoch_qpc\":\"%llu\",\"last_qpc\":\"%llu\",\"epoch_seconds\":%.17g},\"guardian_raw\":{\"verified_enabled_fields\":%s,\"submitted_hex\":\"%s\",\"observed_hex\":\"%s\",\"accounting_hex\":\"%s\"},",(unsigned long long)C.frequency.QuadPart,(unsigned long long)C.start_qpc,(unsigned long long)C.last_qpc,C.epoch,C.guard_verified?"true":"false",submitted,observed,account);}
+'''+s[pos:]
+replace('\\"post_snapshot_native_calls\\":%llu,', '\\"post_snapshot_selected_calls\\":%llu,\\"post_snapshot_native_calls\\":%llu,')
+replace('(unsigned long long)post_calls,(unsigned long long)post_read,','(unsigned long long)post_calls,(unsigned long long)(6*post_calls),(unsigned long long)post_read,')
+replace('ZeroMemory(&C,sizeof(C));if(!QueryPerformanceFrequency(&C.frequency)||C.frequency.QuadPart<=0)return 2;', 'ZeroMemory(&C,sizeof(C));C.native_work_cap=7500;C.native_tail_cap=2500;C.clock_cap=8192;C.handle_cap=HANDLE_CAP;if(!native_take(1))return 2;C.freq_calls=1;if(!QueryPerformanceFrequency(&C.frequency)||C.frequency.QuadPart<=0)return 2;')
+replace('C.epoch=now();C.deadline=C.epoch+120;', 'C.epoch=now();C.start_qpc=C.last_qpc;C.deadline=C.epoch+120;')
+replace('cleanup_ok=cleanup_subject();if(!cleanup_ok)ok=FALSE;', 'cleanup_ok=cleanup_subject();if(!cleanup_ok)ok=FALSE;\n {PROCESS_MEMORY_COUNTERS_EX memory;ZeroMemory(&memory,sizeof(memory));memory.cb=sizeof(memory);if(CALL(O_MEMORY,sizeof(memory),0,K32GetProcessMemoryInfo((HANDLE)(LONG_PTR)-1,(PROCESS_MEMORY_COUNTERS*)&memory,sizeof(memory)))){C.self_peak_working=memory.PeakWorkingSetSize;C.self_peak_commit=memory.PeakPagefileUsage;}else ok=FALSE;}')
+new=PROJECT/'native/g2_native_supervisor_v3.c'
+with new.open('xb')as f:f.write(s.encode())
+recipe=(PROJECT/'scripts/build_g2_native_supervisor_v2.ps1').read_text(encoding='utf-8-sig').replace('native\\g2_native_supervisor_v2.c','native\\g2_native_supervisor_v3.c').replace('G2_NATIVE_SUPERVISOR_BUILD_V2','G2_NATIVE_SUPERVISOR_BUILD_V3')
+with (PROJECT/'scripts/build_g2_native_supervisor_v3.ps1').open('xb')as f:f.write(b'\xef\xbb\xbf'+recipe.encode())
+assert old.read_bytes()==raw
+print(json.dumps({'source':str(new),'bytes':len(s.encode()),'sha256':sha256(s.encode()).hexdigest(),'old_bytes_preserved':True}))

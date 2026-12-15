@@ -1,0 +1,185 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02DeferredWireWitness
+{
+    const long JournalStart=98304;
+    const BindingFlags Any=BindingFlags.Public|BindingFlags.NonPublic|BindingFlags.Instance;
+    static readonly byte[] Phase="{\"phase\":\"Writer\",\"verdict\":\"UNKNOWN\"}\n"u8.ToArray();
+    static readonly byte[] Final="{\"verdict\":\"UNKNOWN\",\"issue\":\"PIPE_OWNERSHIP_UNKNOWN\"}\n"u8.ToArray();
+
+    static void Need(bool yes,string issue){if(!yes)throw new InvalidOperationException(issue);}
+    static object Call(object target,string name,params object[] args) {
+        try {return target.GetType().GetMethod(name,Any).Invoke(target,args);}
+        catch(TargetInvocationException e) {ExceptionDispatchInfo.Capture(e.InnerException).Throw();throw;}
+    }
+    static object Read(object target,string name) {
+        var type=target.GetType();
+        var field=type.GetField(name,Any);
+        return field!=null?field.GetValue(target):type.GetProperty(name,Any).GetValue(target);
+    }
+    static object Budget(Assembly assembly) {
+        var budget=Activator.CreateInstance(assembly.GetType("CC02SyntheticRunner.Budget",true),63886,false);
+        Call(budget,"StartWork",Stopwatch.GetTimestamp());
+        return budget;
+    }
+    static byte[] Pattern(int n,int factor) {
+        var body=new byte[n];
+        for(int i=0;i<n;i++)body[i]=(byte)(factor*i+19);
+        return body;
+    }
+
+    sealed class Lane : IDisposable {
+        readonly NamedPipeServerStream server;
+        readonly NamedPipeClientStream client;
+        internal Lane() {
+            string key="cc02-public-deferred-wire-"+Guid.NewGuid().ToString("N");
+            server=new NamedPipeServerStream(key,PipeDirection.In,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,4096,4096);
+            client=new NamedPipeClientStream(".",key,PipeDirection.Out,PipeOptions.Asynchronous);
+            try {
+                var connected=server.WaitForConnectionAsync();
+                client.Connect(5000);
+                connected.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            }catch{Dispose();throw;}
+        }
+        internal Task Capture(object frame,object budget,bool stdout) =>
+            Task.Run(()=>Call(frame,"ReadConnected",budget,server,stdout,stdout?4:5,stdout?8193:16384));
+        internal void Send(byte[] bytes) {
+            if(bytes.Length==0)return;
+            using var deadline=new CancellationTokenSource(5000);
+            client.WriteAsync(bytes,deadline.Token).AsTask().GetAwaiter().GetResult();
+        }
+        internal void Finish()=>client.Dispose();
+        public void Dispose(){client.Dispose();server.Dispose();}
+    }
+    static void Wait(Task a,Task b)=>Task.WhenAll(a,b).WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+    static object Frame(Assembly assembly) {
+        var frame=Activator.CreateInstance(assembly.GetType("CC02SyntheticRunner.Native+Frame",true));
+        Call(frame,"Begin");
+        return frame;
+    }
+    static object Terminal(Assembly assembly,int stdout,int stderr,bool revised) {
+        using var a=new Lane();
+        using var b=new Lane();
+        object frame=Frame(assembly),budget=Budget(assembly);
+        if(revised)Need(Read(frame,"Wire")==null,"EAGER_WIRE_ALLOCATION");
+        Task left=a.Capture(frame,budget,true),right=b.Capture(frame,budget,false);
+        a.Send(Pattern(stdout,163));b.Send(Pattern(stderr,113));
+        a.Finish();b.Finish();
+        Wait(left,right);
+        Need((bool)Read(frame,"OutEof")&&(bool)Read(frame,"ErrEof"),"ACTUAL_DOUBLE_EOF");
+        if(revised)Call(frame,"Freeze",true);else Call(frame,"Freeze");
+        int inline=(int)Call(frame,"Render",Phase,null);
+        byte[] compact=((byte[])Read(frame,"Wire")).AsSpan(0,inline).ToArray();
+        int wrapped=(int)Call(frame,"Render",Phase,Final);
+        byte[] full=((byte[])Read(frame,"Wire")).AsSpan(0,wrapped).ToArray();
+        if(revised) {
+            var receipt=Activator.CreateInstance(assembly.GetType("CC02SyntheticRunner.Native+PhaseReceipt",true));
+            foreach(var field in new[]{"Terminal","OutEof","ErrEof"})receipt.GetType().GetField(field).SetValue(receipt,true);
+            receipt.GetType().GetField("Capture").SetValue(receipt,frame);
+            Call(frame,"Release",receipt);
+            Call(frame,"Begin");
+            Need(Read(frame,"Wire")==null,"PREVIOUS_WIRE_RETAINED");
+        }
+        return new byte[][]{compact,full};
+    }
+
+    static bool Ready(object frame,int stdout,int stderr) {
+        lock(Read(frame,"ownership")){
+            var a=Read(frame,"stdout");
+            var b=Read(frame,"stderr");
+            return (int)Read(a,"Count")==stdout && (bool)Read(a,"Borrowed") &&
+                   (int)Read(b,"Count")==stderr && (bool)Read(b,"Borrowed");
+        }
+    }
+
+    static object Unknown(Assembly assembly,bool failBudget) {
+        using var a=new Lane();
+        using var b=new Lane();
+        object frame=Frame(assembly),budget=Budget(assembly);
+        var stdout=Pattern(8191,163);
+        var stderr=Pattern(65512,113);
+        Task left=a.Capture(frame,budget,true),right=b.Capture(frame,budget,false);
+        a.Send(stdout);b.Send(stderr);
+        Need(SpinWait.SpinUntil(()=>Ready(frame,stdout.Length,stderr.Length),TimeSpan.FromSeconds(5)),"ACTUAL_PENDING_READS");
+        Call(frame,"Freeze",false);
+        Call(frame,"Freeze",true);
+        Need(!(bool)Read(frame,"OriginalTerminal")&&Read(frame,"Wire")==null,"FROZEN_UNKNOWN_PROMOTION");
+        try{Call(frame,"Render",Phase,Final);throw new InvalidOperationException("UNEXPECTED_RENDER");}
+        catch(InvalidOperationException error) when(error.Message=="FRAME_TERMINAL_REQUIRED"){}
+        string path=Path.Combine(Path.GetTempPath(),"cc02-deferred-raw-"+Guid.NewGuid().ToString("N"));
+        int requested=0,written=0,calls=0;
+        bool independentlyRead=false,continuedPrefixPreserved=false,readWasPending=false,duplicateRejected=false;
+        string failure=null;
+        using(var file=new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,FileOptions.DeleteOnClose|FileOptions.WriteThrough)){
+            file.SetLength(JournalStart); file.Position=JournalStart;
+            SafeFileHandle original=file.SafeFileHandle;
+            var tail=budget.GetType().GetField("TailCalls");
+            int initial=failBudget?28:0;
+            tail.SetValue(budget,initial);
+            object locator=null;
+            try {locator=Call(frame,"StoreUnknown",budget,file,JournalStart,Phase,Final);}
+            catch(InvalidOperationException error) when(error.Message=="OUTER_TAIL_BUDGET"){failure=error.Message;}
+            calls=(int)Read(budget,"TailCalls")-initial;
+            written=(int)Read(budget,"TailWrites");
+            readWasPending=!left.IsCompleted&&!right.IsCompleted&&Ready(frame,stdout.Length,stderr.Length);
+            Need(readWasPending,"APPEND_DID_NOT_OVERLAP_PENDING");
+            a.Send(new byte[]{201});b.Send(new byte[]{202});
+            a.Finish();b.Finish();
+            Wait(left,right);
+            continuedPrefixPreserved=(int)Read(frame,"StdoutLength")==stdout.Length &&
+                (int)Read(frame,"StderrLength")==stderr.Length && Read(frame,"Wire")==null;
+            try{Call(frame,"StoreUnknown",budget,file,JournalStart,Phase,Final);}
+            catch(InvalidOperationException error) when(error.Message=="FRAME_UNKNOWN_APPEND_STATE"){duplicateRejected=true;}
+            Need((int)Read(budget,"TailCalls")-initial==calls,"RETRY_CHARGED");
+            if(locator!=null) {
+                requested=(int)Read(locator,"Length");
+                var bytes=new byte[requested+1];
+                int got=RandomAccess.Read(original,bytes,JournalStart);
+                int width=32+Phase.Length+Final.Length;
+                independentlyRead=got==requested && ReferenceEquals(original,file.SafeFileHandle) &&
+                    bytes.AsSpan(0,8).SequenceEqual("CC02RAW1"u8)&&BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(12))==0&&
+                    BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(16))==stdout.Length&&
+                    BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(20))==stderr.Length&&
+                    BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(24))==Phase.Length&&
+                    BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(28))==Final.Length&&
+                    bytes.AsSpan(32,Phase.Length).SequenceEqual(Phase)&&
+                    bytes.AsSpan(32+Phase.Length,Final.Length).SequenceEqual(Final)&&
+                    bytes.AsSpan(width,stdout.Length).SequenceEqual(stdout)&&
+                    bytes.AsSpan(width+stdout.Length,stderr.Length).SequenceEqual(stderr)&&
+                    CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes.AsSpan(0,got)),(byte[])Read(locator,"Digest"));
+            }
+            if(failBudget)Need(locator==null&&calls==1&&file.Length==JournalStart+written&&failure=="OUTER_TAIL_BUDGET",
+                "PARTIAL_TAIL_EFFECT");
+            else Need(independentlyRead&&written==requested&&calls==4,"RAW_DURABLE_PREFIX");
+        }
+        Need(continuedPrefixPreserved&&duplicateRejected&&!File.Exists(path),"OWNERSHIP_OR_CLEANUP");
+        return new{failBudget,calls,written,requested,independentlyRead,continuedPrefixPreserved,readWasPending,duplicateRejected,failure};
+    }
+
+    public static string Execute(string oldPath,string newPath) {
+        var old=Assembly.LoadFrom(Path.GetFullPath(oldPath));
+        var revised=Assembly.LoadFrom(Path.GetFullPath(newPath));
+        var rows=new List<object>();
+        foreach(var sample in new[]{(0,0),(1,2),(5479,0),(8191,65512),(8192,65536)}) {
+            var before=(byte[][])Terminal(old,sample.Item1,sample.Item2,false);
+            var after=(byte[][])Terminal(revised,sample.Item1,sample.Item2,true);
+            Need(before[0].AsSpan().SequenceEqual(after[0])&&before[1].AsSpan().SequenceEqual(after[1]),"TERMINAL_WIRE_DIFFERS");
+            rows.Add(new{stdout=sample.Item1,stderr=sample.Item2,inline=after[0].Length,wrapped=after[1].Length,
+                actualBothEof=true,wireClearedBeforeReuse=true});
+        }
+        return JsonSerializer.Serialize(new{schema="cc02-v26-deferred-wire-real-pipes-v1",terminal=rows,
+            unknown=Unknown(revised,false),partial=Unknown(revised,true),formalStarts=0,credentialReads=0,protectedWrites=0});
+    }
+}

@@ -1,0 +1,193 @@
+$ErrorActionPreference = 'Stop'
+$root = (Get-Location).ProviderPath
+$read = { param($name) [IO.File]::ReadAllText((Join-Path $root $name)) }
+$receiver = & $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V9.ps1'
+$runner = & $read 'CC02_SYNTHETIC_SLOT_RUNNER_V19.ps1'
+foreach ($script in @($receiver,$runner)) {
+    $tokens = $errors = $null
+    $null = [Management.Automation.Language.Parser]::ParseInput($script,[ref]$tokens,[ref]$errors)
+    if ($errors.Count -ne 0) { throw 'CANDIDATE_PARSE' }
+}
+$bytes = [IO.File]::ReadAllBytes((Join-Path $root 'CC02_RUNNER_V19_NATIVE.dll'))
+if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne
+    '3580a68acc5bc32fafc73fca58a7ce6c70ca1116135d7fbf3917f011803444aa') { throw 'NATIVE_V19_SOURCE_BIND' }
+$native = [Reflection.Assembly]::Load($bytes)
+$receiverCode = [regex]::Match($receiver,'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if (-not $receiverCode) { throw 'RECEIVER_SOURCE' }
+$fixture = @'
+public static class CC02SharedJournalPublicFixture
+{
+    const int Start=16384, Sibling=15360, Magic=0x43325234;
+    const BindingFlags Hidden=BindingFlags.NonPublic|BindingFlags.Static;
+    static readonly Type Receiver=typeof(CC02RunReceiverV9);
+
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern SafeFileHandle OpenProcess(uint rights,bool inherit,int pid);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool DuplicateHandle(IntPtr source,SafeFileHandle handle,SafeFileHandle target,out IntPtr result,uint access,bool inherit,uint flags);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool CloseHandle(IntPtr handle);
+
+    static void Need(bool ok,string reason) { if(!ok)throw new InvalidOperationException(reason); }
+    static void Win(bool ok) { if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error()); }
+    static object Call(MethodInfo method,object target,params object[] args) {
+        try {return method.Invoke(target,args);}
+        catch(TargetInvocationException e) when(e.InnerException!=null){throw e.InnerException;}
+    }
+    static object ReceiverCall(string name,params object[] args)=>Call(Receiver.GetMethod(name,Hidden),null,args);
+    static int Count(Type type,object value,string field)=>(int)type.GetField(field).GetValue(value);
+    static FileStream PublicFile(string path) => new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,
+        FileOptions.DeleteOnClose|FileOptions.WriteThrough);
+    static void ReadRequest(NamedPipeServerStream control,byte[] frame,int operation,int sequence) {
+        using var limit=new CancellationTokenSource(3000);
+        int got=control.ReadAsync(frame,0,frame.Length,limit.Token).GetAwaiter().GetResult();
+        Need(got==48&&control.IsMessageComplete&&BitConverter.ToInt32(frame)==Magic&&
+            BitConverter.ToInt32(frame,4)==operation&&BitConverter.ToInt32(frame,8)==sequence,"PUBLIC_REQUEST_SHAPE");
+    }
+    static object Exercise(Assembly native,string name) {
+        string root=Path.GetTempPath(), tag="cc02-journal-public-"+Guid.NewGuid().ToString("N");
+        string path=Path.Combine(root,tag), copy=Path.Combine(root,tag+"-copy");
+        object row;
+        using(var master=PublicFile(path))
+        using(var clone=PublicFile(copy))
+        using(var owner=OpenProcess(0x40,false,Environment.ProcessId))
+        using(var serverCtl=new NamedPipeServerStream(tag+"-ctl",PipeDirection.InOut,1,PipeTransmissionMode.Message,PipeOptions.Asynchronous,4096,4096))
+        using(var serverRaw=new NamedPipeServerStream(tag+"-raw",PipeDirection.In,1,PipeTransmissionMode.Message,PipeOptions.Asynchronous))
+        using(var control=new NamedPipeClientStream(".",tag+"-ctl",PipeDirection.InOut,PipeOptions.Asynchronous))
+        using(var raw=new NamedPipeClientStream(".",tag+"-raw",PipeDirection.Out,PipeOptions.Asynchronous)) {
+            Win(!owner.IsInvalid);
+            master.SetLength(Start);clone.SetLength(Start);
+            byte[] marker={0x31,0x32,0x33,0x34};
+            RandomAccess.Write(master.SafeFileHandle,marker,Sibling);
+            RandomAccess.Write(clone.SafeFileHandle,marker,Sibling);
+            master.Flush(true);clone.Flush(true);
+            byte[] reference=new byte[Start], duplicateBytes=new byte[Start];
+            Need(RandomAccess.Read(master.SafeFileHandle,reference,0)==Start&&RandomAccess.Read(clone.SafeFileHandle,duplicateBytes,0)==Start&&
+                reference.AsSpan().SequenceEqual(duplicateBytes),"INITIAL_IDENTICAL_BYTES");
+            using var handshake=new CancellationTokenSource(4000);
+            var waitingCtl=serverCtl.WaitForConnectionAsync(handshake.Token);
+            var waitingRaw=serverRaw.WaitForConnectionAsync(handshake.Token);
+            control.Connect(3000);raw.Connect(3000);
+            Task.WhenAll(waitingCtl,waitingRaw).GetAwaiter().GetResult();
+            var receiverBudgetType=Receiver.GetNestedType("Meter",BindingFlags.NonPublic);
+            var receiveBudget=Activator.CreateInstance(receiverBudgetType,true);
+            var committed=(byte[])ReceiverCall("ReadReservedJournalId",receiveBudget,master.SafeFileHandle);
+            var budgetType=native.GetType("CC02SyntheticRunner.Budget",true);
+            var workerBudget=Activator.CreateInstance(budgetType,53713,false);
+            var workerType=native.GetType("CC02SyntheticRunner.Native+Evidence",true);
+            var worker=Activator.CreateInstance(workerType,workerBudget,control,raw,Environment.ProcessId);
+            Call(workerType.GetMethod("ConfigureRunControl",BindingFlags.NonPublic|BindingFlags.Instance),worker,workerBudget);
+            IntPtr alias=IntPtr.Zero;
+            long stop=Stopwatch.GetTimestamp()+8*Stopwatch.Frequency;
+            var reply=new byte[48];
+            var send=Task.Run(()=>{
+                ReadRequest(serverCtl,reply,1,1);
+                Need(BitConverter.ToInt32(reply,12)==4,"HELLO_VERSION");
+                ReceiverCall("Reply",receiveBudget,serverCtl,reply,1,1,true,stop,name=="old-hello"?null:committed,0L);
+                if(name=="old-hello")return;
+                ReadRequest(serverCtl,reply,20,2);
+                Need(reply.AsSpan(16,24).SequenceEqual(committed),"REQUESTED_ORIGINAL_ID");
+                if(name=="wrong-reservation")master.SetLength(Start-1);
+                if(name=="broad") {
+                    Win(DuplicateHandle(new IntPtr(-1),master.SafeFileHandle,owner,out alias,0,false,2));
+                } else {
+                    var offered=name=="same-content-copy"?clone:master;
+                    alias=new IntPtr((long)ReceiverCall("DuplicateJournal",receiveBudget,offered.SafeFileHandle,owner,stop));
+                }
+                if(name=="missing-ack") {
+                    serverCtl.Disconnect();
+                    return;
+                }
+                if(name=="wide-message") {
+                    var wide=new byte[49];
+                    BitConverter.GetBytes(Magic).CopyTo(wide,0);
+                    BitConverter.GetBytes(-20).CopyTo(wide,4);
+                    BitConverter.GetBytes(2).CopyTo(wide,8);
+                    BitConverter.GetBytes(1).CopyTo(wide,12);
+                    BitConverter.GetBytes(alias.ToInt64()).CopyTo(wide,16);
+                    committed.CopyTo(wide,24);
+                    using var limit=new CancellationTokenSource(2000);
+                    serverCtl.WriteAsync(wide,0,wide.Length,limit.Token).GetAwaiter().GetResult();
+                    return;
+                }
+                ReceiverCall("Reply",receiveBudget,serverCtl,reply,20,2,true,stop,committed,alias.ToInt64());
+            });
+
+            int before=Count(budgetType,workerBudget,"Calls"), beforeRead=Count(budgetType,workerBudget,"Reads");
+            FileStream adopted=null;
+            string issue=null, replay=null;
+            try {
+                try {
+                    Call(workerType.GetMethod("CommitSharedJournal"),worker,workerBudget);
+                    adopted=(FileStream)Call(workerType.GetMethod("AcceptSharedJournal"),worker,workerBudget);
+                } catch(InvalidOperationException e){issue=e.Message;}
+                  catch(IOException){issue="TRANSPORT_UNKNOWN";}
+                  catch(OperationCanceledException){issue="TRANSPORT_TIMEOUT";}
+                send.GetAwaiter().GetResult();
+                int after=Count(budgetType,workerBudget,"Calls"), afterRead=Count(budgetType,workerBudget,"Reads");
+                try {
+                    var retry=name=="old-hello" ? workerType.GetMethod("CommitSharedJournal") : workerType.GetMethod("AcceptSharedJournal");
+                    Call(retry,worker,workerBudget);
+                    throw new ArgumentException("PUBLIC_REPLAY_ACCEPTED");
+                } catch(InvalidOperationException e){replay=e.Message;}
+                Need(replay==(name=="old-hello"?"SHARED_HELLO_ORDER":"SHARED_JOURNAL_ORDER")&&
+                    Count(budgetType,workerBudget,"Calls")==after,"REPLAY_MUST_BE_ZERO_CALLS");
+                string expected=name switch {
+                    "valid"=>null,"same-content-copy"=>"SHARED_JOURNAL_FILE_ID","broad"=>"SHARED_JOURNAL_ACCESS",
+                    "wrong-reservation"=>"SHARED_JOURNAL_RESERVATION","wide-message"=>"EVIDENCE_ACK_MESSAGE",
+                    "missing-ack"=>"EVIDENCE_ACK_UNKNOWN","old-hello"=>"SHARED_HELLO_ID",_=>"UNRECOGNIZED_CASE"
+                };
+                Need((issue==expected||(name=="missing-ack"&&issue=="TRANSPORT_UNKNOWN"))&&
+                    (adopted!=null)==(name=="valid"),"ISSUE_"+name+"/"+issue);
+
+                int appendCalls=0;
+                bool physicalChain=false;
+                if(adopted!=null) {
+                    byte[] body=new byte[23];body.AsSpan().Fill(0x57);
+                    var write=native.GetType("CC02SyntheticRunner.Native",true).GetMethod("WriteRecordPrefix");
+                    Call(write,null,workerBudget,adopted,body,body.Length,false);
+                    appendCalls=Count(budgetType,workerBudget,"Calls")-after;
+                    byte[] seal=new byte[984];seal.AsSpan().Fill(0x9A);
+                    CC02RunReceiverV9.SealReceipt(master.SafeFileHandle,seal);
+                    byte[] observed=new byte[Start+body.Length];
+                    physicalChain=RandomAccess.GetLength(master.SafeFileHandle)==observed.Length&&
+                        RandomAccess.Read(master.SafeFileHandle,observed,0)==observed.Length&&
+                        observed.AsSpan(0,seal.Length).SequenceEqual(seal)&&
+                        observed.AsSpan(seal.Length,Start-seal.Length).SequenceEqual(reference.AsSpan(seal.Length))&&
+                        observed.AsSpan(Start).SequenceEqual(body);
+                    Need(appendCalls==2&&physicalChain&&after-before==7&&afterRead-beforeRead==200,"ACTUAL_END_TO_END");
+                } else {
+                    long expectedLength=name=="wrong-reservation"?Start-1:Start;
+                    Need(RandomAccess.GetLength(master.SafeFileHandle)==expectedLength,"REJECTED_WORKER_DID_NOT_APPEND");
+                }
+                row=new {name,issue,replay,calls=after-before,readRequestBytes=afterRead-beforeRead,
+                    measuredReceiverSubset=Count(receiverBudgetType,receiveBudget,"Work"),
+                    appendCalls,physicalChain,actualCapabilityAdopted=(adopted!=null),
+                    peerIsSamePublicFixtureProcess=true};
+            } finally {
+                if(adopted!=null)adopted.Dispose();
+                else if(alias!=IntPtr.Zero)Win(CloseHandle(alias));
+            }
+        }
+        Need(!File.Exists(path)&&!File.Exists(copy),"OWNED_OBJECT_CLEANUP");
+        return row;
+    }
+    public static string Run(Assembly native) {
+        string[] cases={"valid","same-content-copy","broad","wrong-reservation","wide-message","missing-ack","old-hello"};
+        var rows=new object[cases.Length];
+        for(int index=0;index<cases.Length;index++) {
+            try {rows[index]=Exercise(native,cases[index]);}
+            catch(Exception e) {throw new InvalidOperationException(cases[index]+"/"+e, e);}
+        }
+        return JsonSerializer.Serialize(new {schema="cc02-shared-journal-protocol-public-v1",rows,
+            candidateRunnerAndReceiverParsed=true,ownedFixtureObjectsCleaned=true,
+            completeSuiteStarts=0,credentialReads=0,protectedWrites=0});
+    }
+}
+'@
+Add-Type -TypeDefinition ("using System.Reflection;`nusing System.Text.Json;`nusing System.Threading.Tasks;`n" + $receiverCode + "`n" + $fixture)
+$payload = [Text.UTF8Encoding]::new($false).GetBytes([CC02SharedJournalPublicFixture]::Run($native) + "`n")
+$destination = Join-Path $root 'CC02_FOUR_PHASE_SHARED_JOURNAL_PROTOCOL_ACTUAL_V1.json'
+$file = [IO.FileStream]::new($destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try {$file.Write($payload);$file.Flush($true)}finally{$file.Dispose()}
+[Text.Encoding]::UTF8.GetString($payload)

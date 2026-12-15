@@ -1,0 +1,156 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+internal sealed class CC02OuterArmCustodyV4
+{
+    internal const int ReservedOperations=5;
+    internal const int ReservedReadRequests=32;
+    internal const int FreshReservedOperations=4;
+    internal const int FreshReservedReadRequests=24;
+    internal const int ReservedWriteRequests=82944;
+
+    internal sealed class Observation
+    {
+        internal readonly bool Completed,Confirmed;
+        internal readonly string Issue;
+        internal readonly int? ArmCalls,ArmReadRequests,ArmWriteRequests;
+        readonly CC02ArmedSourceEnvelopeV4.Reservation reservation;
+        readonly FileStream master;
+        readonly long deadline;
+
+        internal Observation(FileStream master,Completion done,bool confirmed,string issue,long deadline){
+            this.master=master;this.deadline=deadline;Completed=done!=null;Confirmed=confirmed;Issue=issue;
+            ArmCalls=done?.Calls;ArmReadRequests=done?.ReadRequests;ArmWriteRequests=done?.WriteRequests;
+            reservation=confirmed?done.Reservation:null;
+        }
+
+        CC02ArmedSourceEnvelopeV4.Reservation ActiveReservation(){
+            if(!Confirmed||reservation==null)throw new InvalidOperationException("OUTER_ARM_NOT_CONFIRMED_IN_WINDOW");
+            if(Stopwatch.GetTimestamp()>=deadline)throw new TimeoutException("OUTER_ARM_CAPABILITY_EXPIRED");
+            return reservation;
+        }
+
+        internal byte[] CopyFileId()=>ActiveReservation().CopyFileId();
+        internal byte[] CopyCatalog()=>ActiveReservation().CopyCatalog();
+        internal byte[] Offer(CC02OuterMasterTransferV4.Target target,CC02ArmedSourceEnvelopeV4.Meter meter,byte[] expectedScope)=>
+            target.Offer(meter,master,ActiveReservation(),expectedScope);
+        internal CC02OuterTerminalWitnessV6 BindTerminal(CC02OuterMasterTransferV4.Target target,byte[] scope,byte[] joint,
+            CC02OuterTerminalWitnessV6.OuterEpoch outer)=>
+            CC02OuterTerminalWitnessV6.BindPrepared(master,target,ActiveReservation(),scope,joint,outer);
+    }
+
+    internal sealed class Completion
+    {
+        internal readonly CC02ArmedSourceEnvelopeV4.Reservation Reservation;
+        internal readonly int Calls,ReadRequests,WriteRequests;
+        internal readonly long Ended;
+        internal readonly string Issue;
+        internal Completion(CC02ArmedSourceEnvelopeV4.Reservation reservation,CC02ArmedSourceEnvelopeV4.Meter meter,
+            string issue){
+            Reservation=reservation;Calls=meter.Operations;ReadRequests=meter.ReadRequests;WriteRequests=meter.WriteRequests;Issue=issue;
+            Ended=Stopwatch.GetTimestamp();
+        }
+    }
+
+    readonly FileStream master;
+    readonly Task<Completion> task;
+    readonly long deadline;
+    int observed;
+    FileStream freshOriginal;
+    static readonly ConditionalWeakTable<CC02ArmedSourceEnvelopeV4.FreshMaster,object> attemptedFresh=
+        new ConditionalWeakTable<CC02ArmedSourceEnvelopeV4.FreshMaster,object>();
+    static readonly ConditionalWeakTable<FileStream, object> attempted=new ConditionalWeakTable<FileStream, object>();
+
+    // Reserve all five operations and their bytes before this call. The caller keeps this attempt and the original master after UNKNOWN.
+    internal static CC02OuterArmCustodyV4 Begin(FileStream master,byte[][] members,byte[][] commits,byte[] joint,
+        CC02OuterMasterTransferV4.Target target,long deadline) =>
+        Start(master,deadline,meter=>CC02ArmedSourceEnvelopeV4.Arm(meter,master,members,commits,joint,target.Pid,target.Created));
+
+    internal static CC02OuterArmCustodyV4 Start(FileStream master,long deadline,
+        Func<CC02ArmedSourceEnvelopeV4.Meter,CC02ArmedSourceEnvelopeV4.Reservation> arm) =>
+        new CC02OuterArmCustodyV4(master,deadline,arm);
+
+    CC02OuterArmCustodyV4(FileStream owner,long deadline,
+        Func<CC02ArmedSourceEnvelopeV4.Meter,CC02ArmedSourceEnvelopeV4.Reservation> arm){
+        attempted.Add(owner,new object());
+        if(Stopwatch.GetTimestamp()>=deadline)throw new TimeoutException("OUTER_ARM_OBSERVATION_EXPIRED");
+        master=owner;this.deadline=deadline;
+        var handle=owner.SafeFileHandle;
+        bool held=false;
+        try{
+            handle.DangerousAddRef(ref held);
+            task=Task.Run(()=>{
+                var meter=new CC02ArmedSourceEnvelopeV4.Meter(deadline);
+                try{
+                    meter.Check();
+                    return new Completion(arm(meter),meter,null);
+                } catch(Exception error) when(error is IOException||error is InvalidDataException||error is TimeoutException||error is Win32Exception||
+                    error is InvalidOperationException||error is UnauthorizedAccessException) {
+                    return new Completion(null,meter,error.GetType().Name);
+                } finally {handle.DangerousRelease();}
+            });
+        } catch {if(held)handle.DangerousRelease();throw;}
+    }
+
+    // Only the successful relative creation can enter the reduced reservation.
+    internal static CC02OuterArmCustodyV4 BeginFresh(CC02ArmedSourceEnvelopeV4.FreshMaster fresh,
+        byte[][] members,byte[][] commits,byte[] joint,CC02OuterMasterTransferV4.Target target,long deadline)
+    {
+        if(fresh==null||target==null)throw new ArgumentNullException(fresh==null?nameof(fresh):nameof(target));
+        try {attemptedFresh.Add(fresh,new object());}
+        catch(ArgumentException){throw new InvalidOperationException("OUTER_FRESH_ARM_ALREADY_ATTEMPTED");}
+        return new CC02OuterArmCustodyV4(fresh,members,commits,joint,target,deadline);
+    }
+
+    CC02OuterArmCustodyV4(CC02ArmedSourceEnvelopeV4.FreshMaster fresh,byte[][] members,byte[][] commits,
+        byte[] joint,CC02OuterMasterTransferV4.Target target,long deadline)
+    {
+        this.deadline=deadline;
+        task=Task.Run(()=>{
+            var meter=new CC02ArmedSourceEnvelopeV4.Meter(deadline);
+            FileStream original=null;
+            try {
+                var reservation=fresh.Arm(meter,members,commits,joint,target.Pid,target.Created,out original);
+                return new Completion(reservation,meter,null);
+            } catch(Exception error) when(error is IOException||error is InvalidDataException||error is TimeoutException||
+                error is Win32Exception||error is InvalidOperationException||error is UnauthorizedAccessException) {
+                return new Completion(null,meter,error.GetType().Name);
+            } finally {
+                Volatile.Write(ref freshOriginal,original);
+            }
+        });
+    }
+
+    // The outer retains this attempt while an effect is pending. Recovery receives the
+    // original after the task has finished, including when confirmation was unavailable.
+    internal FileStream SettledOriginal =>
+        task.IsCompleted?master??Volatile.Read(ref freshOriginal):null;
+
+    internal Observation ObserveOnce(){
+        if(Interlocked.CompareExchange(ref observed,1,0)!=0)
+            return new Observation(master,null,false,"OUTER_ARM_ALREADY_OBSERVED",deadline);
+        long left=deadline-Stopwatch.GetTimestamp();
+        int millis=left<=0?0:(int)Math.Min(150000,left*1000/Stopwatch.Frequency);
+        try{
+            if(task.IsCompleted||millis>0&&task.Wait(millis)){
+                var done=task.GetAwaiter().GetResult();
+                bool confirmed=done.Reservation!=null&&done.Ended<deadline&&Stopwatch.GetTimestamp()<deadline;
+                return new Observation(SettledOriginal,done,confirmed,confirmed?null:done.Issue??"OUTER_ARM_OBSERVED_LATE",deadline);
+            }
+        }catch(AggregateException){return new Observation(master,null,false,"OUTER_ARM_TASK_ERROR",deadline);}
+        return new Observation(master,null,false,"OUTER_ARM_PENDING",deadline);
+    }
+
+    // Late completion is diagnostic only. It never returns the underlying Reservation.
+    internal Observation CompletedObservation(){
+        if(!task.IsCompleted)return null;
+        if(task.IsFaulted)return new Observation(master,null,false,"OUTER_ARM_TASK_ERROR",deadline);
+        var done=task.GetAwaiter().GetResult();
+        return new Observation(SettledOriginal,done,false,done.Issue??"OUTER_ARM_DIAGNOSTIC_ONLY",deadline);
+    }
+}

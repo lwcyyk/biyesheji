@@ -1,0 +1,99 @@
+$ErrorActionPreference='Stop'
+$helper=[IO.File]::ReadAllText((Join-Path $PWD 'CC02_FOUR_PHASE_V28_APPROVAL_REGISTRATION_V1.ps1.txt'))
+. ([ScriptBlock]::Create($helper.Substring(0,$helper.IndexOf('$request=Get-Lock',[StringComparison]::Ordinal))))
+function Need([bool]$ok,[string]$tag){if(!$ok){throw $tag}}
+function SaveRaw([string]$leaf,[byte[]]$bytes){
+    $out=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$out.Write($bytes);$out.Flush($true)}finally{$out.Dispose()}
+    Get-Lock $leaf
+}
+function Slice([byte[]]$body,[int]$at,[int]$length){
+    Need ($at -ge 0 -and $length -ge 0 -and $at+$length -le $body.Length) 'Raw payload width'
+    $b=[byte[]]::new($length);[Buffer]::BlockCopy($body,$at,$b,0,$length)
+    return ,$b
+}
+$i=& ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_ATTEMPT7_EVIDENCE_INTAKE_V6.ps1.txt')))) -SeventhAttempt|ConvertFrom-Json -AsHashtable
+$c=Read-Record 'CC02_FOUR_PHASE_ATTEMPT7_CHAIN_BUILD_ACTUAL_V1.json'
+$pd=Read-Record 'CC02_FOUR_PHASE_V38_ATTEMPT7_FORMAL_PACKAGE_STATIC_ACCEPTANCE_V1.json'
+$bytes=[IO.File]::ReadAllBytes((Join-Path $root $c.outer.build))
+Need ((Get-Digest $bytes) -ceq $c.outer.sha256) 'Frozen audit ABI'
+$flags=[Reflection.BindingFlags]'Static,Public,NonPublic'
+$q=[Reflection.Assembly]::Load($bytes).GetType('CC02OuterPhysicalPredispatchV1',$true).GetMethod('GetFileInformationByHandleEx',$flags)
+function Archive([string]$path,[string]$sha,[string]$id,[string]$leaf,[int]$max){
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try{
+        Need ($f.Length -gt 0 -and $f.Length -le $max) 'Source length'
+        $sid=[byte[]]::new(24)
+        Need ($q.Invoke($null,[object[]]@($f.SafeFileHandle,18,$sid,24))) 'Same-handle identity'
+        $fileId=[Convert]::ToHexStringLower($sid)
+        Need (!$id -or $id -ceq $fileId) 'Exact source object'
+        $b=[byte[]]::new([int]$f.Length);$f.ReadExactly($b)
+        Need ((!$sha -or (Get-Digest $b) -ceq $sha) -and $f.Length -eq $b.Length) 'Exact source bytes'
+        [ordered]@{record=[ordered]@{source=$path;fileId=$fileId;snapshot=SaveRaw $leaf $b;originalUnmodified=$true};bytes=$b}
+    }finally{$f.Dispose()}
+}
+Need ($i.packageSha -ceq $pd.package.sha256 -and $i.parent.terminal -and $i.parent.outEof -and $i.parent.errEof -and
+    $i.parent.released -and ($i.supervisor.flags-band 7) -eq 7 -and ($i.receiver.flags-band 3) -eq 3 -and $i.receiver.worker.confirmed) 'Original terminal lanes'
+$prefix='CC02_FOUR_PHASE_ATTEMPT7'
+$p=Archive (Join-Path $root $c.newParentReceipt) $i.parentSha '' ($prefix+'_PARENT_RAW_ARCHIVE_V1.bin') 9544
+$m=Archive ('C:\ProgramData\G2-CC02-SlotQualification-V1\verifier\'+$c.newMaster) $i.masterSha $i.internalMasterFileId ($prefix+'_MASTER_RAW_ARCHIVE_V1.bin') 262144
+$journal=Slice $m.bytes 131072 ($m.bytes.Length-131072)
+$lines=$utf8.GetString($journal).TrimEnd([char]10).Split([char]10)
+$start=$lines[0]|ConvertFrom-Json -AsHashtable
+$before=$lines[1]|ConvertFrom-Json -AsHashtable
+$final=$lines[2]|ConvertFrom-Json -AsHashtable
+Need ($lines.Count -eq 3 -and $start.approvalSha -ceq $i.scopeSha -and $before.phase -ceq 'ObserverBefore' -and
+    $before.pid -eq $i.receiver.phases[0].pid -and $final.UnsealedPrefix.pid -eq $i.receiver.phases[1].pid -and
+    $final.starts -eq 2 -and $final.UnsealedPrefix.terminal -and $final.UnsealedPrefix.stdoutEof -and
+    $final.UnsealedPrefix.stderrEof -and $final.UnsealedPrefix.exitCode -eq 1) 'Two phase prefix'
+$beforeOut=[Convert]::FromBase64String($before.stdoutBase64)
+$beforeErr=[Convert]::FromBase64String($before.stderrBase64)
+$writerOut=[Convert]::FromBase64String($final.UnsealedPrefix.stdoutBase64)
+$writerErr=[Convert]::FromBase64String($final.UnsealedPrefix.stderrBase64)
+$beforeReport=$utf8.GetString($beforeOut)|ConvertFrom-Json -AsHashtable
+Need ($beforeReport.verdict -ceq 'PASS' -and $before.exitCode -eq 0 -and $beforeReport.accounting.live -eq 0 -and
+    $beforeReport.facts.directoryRightsDenied -and $beforeReport.facts.aAbsent -and $beforeReport.facts.bAbsent -and
+    $writerOut.Length -eq 0 -and $writerErr.Length -eq 433 -and
+    [Text.Encoding]::ASCII.GetString($writerErr).Contains('DotSourceNotSupported')) 'Observed report and error'
+$slot='C:\ProgramData\G2-CC02-SlotQualification-V1\verifier'
+$initial=Archive ($slot+'\initial.attempt5.json') $beforeReport.initialSha '' ($prefix+'_INITIAL_RAW_ARCHIVE_V1.json') 8192
+$beforeSeal=Archive ($slot+'\ordinary-before.attempt5.json') (Get-Digest $beforeOut) '' ($prefix+'_BEFORE_RAW_ARCHIVE_V1.json') 8192
+$o=if($utf8.GetString($m.bytes,122600,8) -ceq 'CC02ORC6'){122600}else{15616}
+$streams=[ordered]@{
+    outerStdout=SaveRaw ($prefix+'_OUTER_STDOUT_V1.raw') (Slice $p.bytes 1280 $i.parent.out)
+    outerStderr=SaveRaw ($prefix+'_OUTER_STDERR_V1.raw') (Slice $p.bytes (1280+$i.parent.out) $i.parent.err)
+    supervisorStdout=SaveRaw ($prefix+'_SUPERVISOR_STDOUT_V1.raw') (Slice $m.bytes ($o+280) $i.supervisor.raw.stdoutBytes)
+    supervisorStderr=SaveRaw ($prefix+'_SUPERVISOR_STDERR_V1.raw') (Slice $m.bytes ($o+280+$i.supervisor.raw.stdoutBytes) $i.supervisor.raw.stderrBytes)
+    beforeStdout=SaveRaw ($prefix+'_OBSERVERBEFORE_STDOUT_V1.raw') $beforeOut
+    beforeStderr=SaveRaw ($prefix+'_OBSERVERBEFORE_STDERR_V1.raw') $beforeErr
+    writerStdout=SaveRaw ($prefix+'_WRITER_STDOUT_V1.raw') $writerOut
+    writerStderr=SaveRaw ($prefix+'_WRITER_STDERR_V1.raw') $writerErr
+    journal=SaveRaw ($prefix+'_JOURNAL_V1.raw') $journal
+}
+$originals=@($p.record,$m.record,$initial.record,$beforeSeal.record)
+$peaks=@(for($n=0;$n -lt 3;$n++){
+    $at=864+24*$n
+    [ordered]@{role=@('Worker','ObserverBefore','Writer')[$n];marker=[BitConverter]::ToInt32($m.bytes,$at);
+        error=[BitConverter]::ToInt32($m.bytes,$at+4);workingSet=[BitConverter]::ToUInt64($m.bytes,$at+8);
+        privateCommit=[BitConverter]::ToUInt64($m.bytes,$at+16)}
+})
+$originalPids=@($i.parent.pid,$i.supervisor.pid,$i.receiver.worker.pid,$i.receiver.phases[0].pid,$i.receiver.phases[1].pid)
+Need (@(Get-Process -Id $originalPids -ErrorAction SilentlyContinue).Count -eq 0) 'Original processes absent'
+$r=[ordered]@{
+    schema='cc02-attempt7-v38-writer-loader-failure-actual-v1';at=[DateTimeOffset]::Now.ToString('o')
+    package=$pd.package;parent=$p.record;master=$m.record;initial=$initial.record;before=$beforeSeal.record
+    originalEvidence=$originals;raw=$streams;intake=$i;beforeReport=$beforeReport;writerRaw=$final.UnsealedPrefix;runnerFinal=$final
+    verdict='FAIL_WRITER_FILE_ENTRY_DOTSOURCE_NOT_SUPPORTED';workerAndPhasesTerminated=$true;allOriginalStreamsEof=$true
+    originalProcessIdsAbsent=$originalPids;phaseStarts=2;phases=[ordered]@{ObserverBefore='PASS';Writer='FAIL_EXIT_1';Recovery='NOT_RUN';ObserverAfter='NOT_RUN'}
+    journalBytes=$journal.Length;peaks=$peaks;newRetainedBytes=($originals.snapshot.bytes|Measure-Object -Sum).Sum
+    formalAttempts=7;remaining=0;newFormalEntriesByAudit=0;automaticReruns=0;goalComplete=$false
+}
+$leaf=$prefix+'_TERMINAL_WRITER_FAILURE_V1.json'
+Write-NewRecord $leaf $r
+$key='cc02_four_phase_v38_attempt7_observer_pass_writer_language_entry_failure_v1'
+$state=[ordered]@{at=$r.at;schedulerStatusObserved='CLEARED_BY_USER';goalAcceptance='INCOMPLETE';formalAttempts=7;remaining=0;
+    verdict=$r.verdict;acceptance=Get-Lock $leaf;phases=$r.phases;phaseStarts=2;automaticReruns=0}
+$locks=[ordered]@{at=$r.at;actual=$state.acceptance;originals=$originals;raw=$streams;intake=Get-Lock 'CC02_FOUR_PHASE_ATTEMPT7_EVIDENCE_INTAKE_V6.ps1.txt';historyRetained=$true}
+$null=Add-LedgerProperty 'SOURCE_LOCK.json' $key $locks
+$null=Add-LedgerProperty 'GOAL_STATE.json' $key $state
+[ordered]@{actual=$state.acceptance;retainedBytes=$r.newRetainedBytes;phases=$r.phases;peaks=$peaks}|ConvertTo-Json -Depth 6 -Compress

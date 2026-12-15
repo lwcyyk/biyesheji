@@ -1,0 +1,9 @@
+# Keeper runtime backing and search reset
+
+Two independent workspace component runs used the eleven-source keeper candidate. With the default DLL search, the loaded VCRUNTIME backing did not match the held protected Python-directory file and the component rejected with `KEEPER_RUNTIME_BACKING`. With the protected directory selected by the launching process, the loaded VCRUNTIME mapped to that same held object, all eleven source guards were rechecked, and the component returned success. Both original processes reached terminal with stdout/stderr EOF and zero known handles.
+
+In the positive run the launcher set and restored its process-local DLL directory. The child observed the inherited 47-character directory and verified its own reset before exit. No protected runtime files or system-wide search settings were changed. The component was an ordinary-account diagnostic; it did not start Entry or qualify an issuer. The mapped-file comparison identifies a backing object and does not independently attest every loaded byte or every dependency.
+
+The positive component requested 12,301,660 source bytes, including the diagnostic executable and eleven source bodies, with 87,124 bytes of metadata buffers, 432 selected work calls, 60 tail calls and a 38-handle peak. The release candidate is 35,328 bytes. Under the prior conditional source account, two complete reads of that release plus the three candidate image changes leave **10,365 bytes** below 32 MiB, provided the existing VCRUNTIME read is transferred rather than repeated and no other costs are added. Actual formal usage and overrun remain UNKNOWN.
+
+An actual no-Job launch, earliest authority, full dependency closure, independent receipt, output metering, failure cleanup and all-owner B-H/R1-R8 remain open. Formal Native starts 0, quota 1.

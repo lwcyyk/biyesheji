@@ -1,0 +1,79 @@
+from pathlib import Path
+from _sha2 import sha256
+import subprocess,json,ctypes as c
+from ctypes import wintypes as w
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+plan=json.loads((R/'G2_REAL_CAP_GOOD_UPPER_PLAN_V1.json').read_bytes())
+directory=R/'G2_REAL_CAP_GOOD_UPPER_MATRIX_V1'
+def ref(p):
+ b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+def fresh(p,b):
+ with p.open('xb')as f:assert f.write(b)==len(b)
+for key in ('worker','interpreter','source','source_model'):
+ value=plan[key];assert ref(Path(value['path']))==value
+k=c.WinDLL('kernel32',use_last_error=True)
+def bind(name,ret,args):
+ f=getattr(k,name);f.restype=ret;f.argtypes=args;return f
+pid=bind('GetProcessId',w.DWORD,[w.HANDLE])
+times=bind('GetProcessTimes',w.BOOL,[w.HANDLE]+[c.POINTER(c.c_ulonglong)]*4)
+exitcode=bind('GetExitCodeProcess',w.BOOL,[w.HANDLE,c.POINTER(w.DWORD)])
+wait=bind('WaitForSingleObject',w.DWORD,[w.HANDLE,w.DWORD])
+image=bind('QueryFullProcessImageNameW',w.BOOL,[w.HANDLE,w.DWORD,w.LPWSTR,c.POINTER(w.DWORD)])
+def snap(h):
+ a,b,u,v=[c.c_ulonglong()for _ in range(4)];x=w.DWORD()
+ assert times(h,c.byref(a),c.byref(b),c.byref(u),c.byref(v))and exitcode(h,c.byref(x))
+ return dict(pid=pid(h),created=str(a.value),exited=str(b.value),exit=x.value)
+rows=[];stopped=None
+for item in plan['cases']:
+ leaf=item['case_id'];out=directory/(leaf+'.stdout.raw');err=directory/(leaf+'.stderr.raw')
+ assert not out.exists()and not err.exists()
+ with out.open('xb',buffering=0)as fo,err.open('xb',buffering=0)as fe:
+  p=subprocess.Popen([plan['interpreter']['path'],'-I','-S','-B','-X','utf8',plan['worker']['path'],json.dumps(item,separators=(',',':'))],stdin=subprocess.DEVNULL,stdout=fo,stderr=fe,cwd=directory,creationflags=0x08000000)
+  h=w.HANDLE(int(p._handle));first=snap(h);text=c.create_unicode_buffer(512);size=w.DWORD(512);image_ok=bool(image(h,0,text,c.byref(size)))
+  terminal=wait(h,10000)==0
+  if not terminal:terminal=wait(h,20000)==0 # same original handle, no retry
+  last=snap(h)
+  record=dict(case=item,first=first,last=last,terminal=terminal,same_original_handle=terminal,queried_image=text.value if image_ok else None)
+  if terminal:
+   assert first['pid']==last['pid']==p.pid and first['created']==last['created']and int(last['exited'])>0
+   if image_ok:assert text.value.casefold()==plan['interpreter']['path'].casefold()
+   p.wait();p._handle.Close();record['original_handle_close_returned']=True
+  else:
+   record['state']='UNKNOWN_ORIGINAL_LIVE_NO_RESTART';rows.append(record);stopped=leaf;break
+ # Reading through the actual file EOF after the sole writer's confirmed exit.
+ for label,path in (('stdout',out),('stderr',err)):
+  with path.open('rb')as f:body=f.read();eof=f.read(1)==b''
+  record[label]={**ref(path),'eof':eof};assert eof
+ statepath=directory/('state_'+leaf+'.json')
+ if not statepath.exists()or last['exit']!=1:
+  record['state']='UNEXPECTED_WORKER_RESULT';rows.append(record);stopped=leaf;break
+ state=json.loads(statepath.read_bytes());assert state['formal_Native_runs']==0 and state['jobs']==0 and state['clock_width']==18 and state['raw_pair_bound']==6152
+ memory=sum(state['file_sizes'].values());protocol=170750
+ record.update(state='EXPECTED_UNCAUGHT_RENDERER_TERMINAL',memory_state=ref(statepath),P_memory_artifact_bytes=memory,generated_protocol_bytes=protocol,
+  P_before_parent_projection=memory+protocol+record['stderr']['bytes'],group_members=state['direct_group_members'],
+  conditional_joint_with_generic_parent_boxes=memory+protocol+record['stderr']['bytes']+257256+215849+175469,
+  conditional_joint_with_nonzero_parent_boxes=memory+protocol+record['stderr']['bytes']+166506+100364+93549)
+ record['conditional_narrow_margin']=2097152-record['conditional_joint_with_nonzero_parent_boxes']
+ record['native_failure_sample']=state.get('native_failure_sample')
+ record['primary_fault_was_issued']=state['primary_fault_was_issued']
+ record['writer_exception_sites']=state['writer_exception_sites']
+ record['reader_prefix_count']=state['reader_prefix_count']
+ record['cap_qualified_actual_writes']=all(size<=state['actual_artifact_caps'][name]for name,size in state['file_sizes'].items())
+ assert record['cap_qualified_actual_writes']
+ if record['reader_prefix_count']:
+  assert record['native_failure_sample']['type']=='Refusal'and record['native_failure_sample']['args']==['PIPE_READER_FAILED'],'INTENDED_READER_GATE'
+ rows.append(record)
+result=dict(schema='g2-current-P4-real-artifact-cap-tail-rows/1',state='PASS_TWO_GOOD_UPPER_REAL_CAP_ROWS'if len(rows)==2 and stopped is None else'FAIL_OR_UNKNOWN',
+ evidence_class='Typed synthetic prefix and exact current P4 Evidence/main/tail; original CPython3.12 renderer, source width18 and input raw-pair6152',
+ plan=ref(R/'G2_REAL_CAP_GOOD_UPPER_PLAN_V1.json'),rows=rows,stopped=stopped,
+ full_P4_driver_imports_or_executions=0,original_admit_controller_Native_invocations=0,Root_S_P_H_L_W_starts=0,
+ Jobs_created=0,formal_Native_starts=0,original28_54_regression_runs=0,automatic_retries=0,
+ actual_reachability_proved=False,complete_failure_envelope_proved=False,actual_Native_overrun='UNKNOWN')
+if stopped is None:
+ maximum=max(rows,key=lambda x:x['P_before_parent_projection']);result['maximum_named_row']=maximum
+ result['all_named_narrow_projections_fit']=all(x['conditional_narrow_margin']>=0 for x in rows)
+ result['minimum_named_narrow_margin']=min(x['conditional_narrow_margin']for x in rows)
+ result['maximum_named_stderr_bytes']=max(x['stderr']['bytes']for x in rows)
+fresh(R/'G2_REAL_CAP_GOOD_UPPER_ACTUAL_V1.json',json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(dict(state=result['state'],rows=len(rows),minimum_conditional_margin=result.get('minimum_named_narrow_margin'),max_stderr=result.get('maximum_named_stderr_bytes'),maximum_case=result.get('maximum_named_row',{}).get('case'))))
+assert result['state']=='PASS_TWO_GOOD_UPPER_REAL_CAP_ROWS','PRESERVE_STOP_NO_RETRY'

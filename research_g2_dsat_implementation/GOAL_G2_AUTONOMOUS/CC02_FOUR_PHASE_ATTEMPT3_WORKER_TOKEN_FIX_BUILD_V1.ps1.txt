@@ -1,0 +1,90 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function P([string]$leaf){[IO.Path]::Combine($root,$leaf)}
+function Text([string]$leaf){[IO.File]::ReadAllText((P $leaf),$utf8)}
+function Sha([byte[]]$bytes){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))}
+function Save([string]$leaf,[byte[]]$bytes){
+    $file=[IO.FileStream]::new((P $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$file.Write($bytes,0,$bytes.Length);$file.Flush($true)}finally{$file.Dispose()}
+}
+function Once([string]$source,[string]$old,[string]$new){
+    $at=$source.IndexOf($old,[StringComparison]::Ordinal)
+    if($at -lt 0 -or $at -ne $source.LastIndexOf($old,[StringComparison]::Ordinal)){throw "Unexpected anchor $old"}
+    return $source.Remove($at,$old.Length).Insert($at,$new)
+}
+$prior=Text 'CC02_FOUR_PHASE_POST_FAILURE_HOST_CHAIN_BUILD_V2.json'|ConvertFrom-Json -AsHashtable
+$failure=Text 'CC02_FOUR_PHASE_ATTEMPT2_ACTUAL_FAILURE_ACCEPTANCE_V1.json'|ConvertFrom-Json -AsHashtable
+$runtimeSpec=Text 'CC02_FOUR_PHASE_RUNTIME_REBOOT_REBASE_ACTUAL_V2.json'|ConvertFrom-Json -AsHashtable
+if($failure.intake.receiver.worker.exitCode -ne 2 -or $failure.intake.receiver.verifiedOffers -ne 0 -or $failure.remainingInCurrentFrozenScope -ne 0){throw 'Current consumed attempt changed'}
+$tpa=[IO.File]::ReadAllBytes((P $runtimeSpec.tpaLeaf))
+if((Sha $tpa) -cne $runtimeSpec.tpaSha256){throw 'Runtime TPA'}
+$assemblyPaths=$utf8.GetString($tpa).Split([IO.Path]::PathSeparator)
+$cs='CC02_FOUR_PHASE_HOSTED_RUNNER_FIXED_ENTRY_V19.cs'
+$cpp='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_EMBEDDED_TPA_V21.cpp'
+$dll='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V19.dll'
+$exe='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V19.exe'
+$reportLeaf='CC02_FOUR_PHASE_ATTEMPT3_WORKER_TOKEN_FIX_BUILD_ACTUAL_V1.json'
+foreach($leaf in @($cs,$cpp,$dll,$exe,$reportLeaf)){if([IO.File]::Exists((P $leaf))){throw "Existing candidate $leaf"}}
+if((Sha ([IO.File]::ReadAllBytes((P $prior.host.dll)))) -cne $prior.host.dllSha -or
+   (Sha ([IO.File]::ReadAllBytes((P $prior.host.exe)))) -cne $prior.host.exeSha){throw 'Historical Worker variants changed'}
+$tokenCases=@(foreach($rights in @([Security.Principal.TokenAccessLevels]::Query,
+    ([Security.Principal.TokenAccessLevels]::Query -bor [Security.Principal.TokenAccessLevels]::Duplicate))){
+    $identity=$null
+    try{
+        $identity=[Security.Principal.WindowsIdentity]::GetCurrent($rights)
+        $principal=[Security.Principal.WindowsPrincipal]::new($identity)
+        $role=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        [ordered]@{requested=$rights.ToString();returned=$true;actualRole=$role;tokenLevel=$identity.ImpersonationLevel.ToString()}
+    }catch{
+        $errorValue=$_.Exception.GetBaseException()
+        [ordered]@{requested=$rights.ToString();returned=$false;error=$errorValue.GetType().FullName;message=$errorValue.Message}
+    }finally{if($identity){$identity.Dispose()}}
+})
+if($tokenCases[0].error -cne 'System.Security.SecurityException' -or -not $tokenCases[1].returned -or $tokenCases[1].tokenLevel -cne 'None'){
+    throw 'Current host did not reproduce the primary-role handle access contrast'
+}
+$source=Once (Text $prior.host.sources[0]) $prior.host.exe $exe
+$source=Once $source 'WindowsIdentity.GetCurrent(TokenAccessLevels.Query)' 'WindowsIdentity.GetCurrent(TokenAccessLevels.Query|TokenAccessLevels.Duplicate)'
+$nl=if($source.Contains([string][char]13+[char]10)){[string][char]13+[char]10}else{[string][char]10}
+$source=Once $source '        Launch state=null;' ('        Launch state=null;'+$nl+'        int failureStage=20;')
+$source=Once $source '            VerifyHost();' ('            failureStage=21;'+$nl+'            VerifyHost();'+$nl+'            failureStage=22;')
+$source=Once $source '            rs.Open();' ('            rs.Open();'+$nl+'            failureStage=23;')
+$source=Once $source '            return RunPrepared(rs,host,state,prepared);' ('            failureStage=24;'+$nl+'            return RunPrepared(rs,host,state,prepared);')
+$source=Once $source '            return 2;' '            return failureStage;'
+$body=Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$begin=$body.IndexOf('$runtime=');$end=$body.IndexOf('$test=Build ')
+$compiler=$body.Substring($begin,$end-$begin).Replace('[IO.Directory]::EnumerateFiles($runtime,''*.dll'')','$assemblyPaths').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([ScriptBlock]::Create($compiler))
+$managed=Build 'CC02HostedRunnerFixedEntryV19PrimaryRoleQuery' @($source)
+$native=Once (Text $prior.host.sources[1]) $prior.host.dll $dll
+$native=Once $native ($prior.host.dllBytes.ToString()+',"'+$prior.host.dllSha+'"') ($managed.Length.ToString()+',"'+(Sha $managed)+'"')
+Save $cs ($utf8.GetBytes($source))
+Save $dll $managed
+Save $cpp ($utf8.GetBytes($native))
+& 'C:\Strawberry\c\bin\g++.exe' '-std=c++17' '-Wall' '-Wextra' '-Wno-cast-function-type' '-Os' '-municode' '-DNTDDI_VERSION=0x0A000000' '-D_WIN32_WINNT=0x0A00' '-static-libgcc' '-static-libstdc++' '-static' '-o' (P $exe) (P $cpp) '-lbcrypt'
+if($LASTEXITCODE -ne 0){throw 'Worker static native build'}
+$binary=[IO.File]::ReadAllBytes((P $exe))
+$imports=@(& 'C:\Strawberry\c\bin\objdump.exe' -p (P $exe)|Select-String 'DLL Name:'|ForEach-Object {$_.ToString().Split(':',2)[1].Trim()})
+if($imports.Count -ne 14 -or @($imports|Where-Object {$_ -notmatch '^(bcrypt\.dll|KERNEL32\.dll|api-ms-win-crt-[a-z0-9-]+\.dll)$'}).Count){throw 'Candidate native closure'}
+$pe=[Text.Encoding]::Latin1.GetString($binary);$catalog=[Text.Encoding]::Latin1.GetString($tpa);$index=$pe.IndexOf($catalog,[StringComparison]::Ordinal)
+if($index -lt 0 -or $pe.IndexOf($catalog,$index+1,[StringComparison]::Ordinal) -ge 0 -or -not $pe.Contains((Sha $managed))){throw 'Candidate embedded closure'}
+$widthDelta=$binary.Length-$prior.host.exeBytes
+$cap=150681
+$oldReads=[Math]::Ceiling($prior.host.exeBytes/[double]$cap)
+$newReads=[Math]::Ceiling($binary.Length/[double]$cap)
+if($newReads -ne $oldReads){throw 'Candidate host pin call count changed'}
+$record=[ordered]@{
+    schema='cc02-attempt3-worker-token-role-and-stage-exits-static-v1';at=[DateTimeOffset]::Now.ToString('o')
+    source=$cs;sourceSha=Sha ($utf8.GetBytes($source));nativeSource=$cpp;nativeSourceSha=Sha ($utf8.GetBytes($native))
+    host=[ordered]@{dll=$dll;dllBytes=$managed.Length;dllSha=Sha $managed;exe=$exe;exeBytes=$binary.Length;exeSha=Sha $binary;tpaSha=$runtimeSpec.tpaSha256;exactEmbeddedTpaOffset=$index;imports=$imports}
+    tokenComparison=$tokenCases
+    stageExitCodes=[ordered]@{parse=20;hostQualification=21;runspaceInitialization=22;startupBind=23;runnerInvocation=24}
+    unchangedGates=@('binary path','Windows x64 .NET','out of Job','owner SID','real primary token','administrator membership','elevation','engine path and MVID')
+    r2TokenOpenCallsDelta=0;r2HostImageRequestBytesDelta=$widthDelta;r2ImageReadCallsDelta=0;r3DiagnosticScalarBytes=4
+    formalAttemptsPreviouslyConsumed=2;remainingAuthorizedInV33=0;formalCandidateEntries=0;protectedWrites=0;credentialReads=0
+    currentStatus='WORKER_BUILD_ONLY_PENDING_NEW_CHAIN_AND_COEXISTENCE_DECISION'
+}
+Save $reportLeaf ($utf8.GetBytes(($record|ConvertTo-Json -Depth 12 -Compress)+[char]10))
+$record|ConvertTo-Json -Depth 12 -Compress

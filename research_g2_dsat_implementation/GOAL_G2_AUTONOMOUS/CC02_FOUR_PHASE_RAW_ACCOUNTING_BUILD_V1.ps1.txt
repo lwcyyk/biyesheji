@@ -1,0 +1,144 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function ReadText([string]$leaf){[IO.File]::ReadAllText([IO.Path]::Combine($root,$leaf),$utf8)}
+function Sha([byte[]]$bytes){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))}
+function Save([string]$leaf,[byte[]]$bytes){
+    $file=[IO.FileStream]::new([IO.Path]::Combine($root,$leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$file.Write($bytes);$file.Flush($true)}finally{$file.Dispose()}
+}
+$prior=ReadText 'CC02_FOUR_PHASE_POST_FAILURE_HOST_CHAIN_BUILD_V2.json'|ConvertFrom-Json -AsHashtable
+$oldCompact='CC02_FOUR_PHASE_OUTER_COMPACT_RAW_V4.cs.txt'
+$newCompact='CC02_FOUR_PHASE_OUTER_COMPACT_RAW_V5.cs.txt'
+$output='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V33.dll'
+$resultLeaf='CC02_FOUR_PHASE_RAW_ACCOUNTING_BUILD_ACTUAL_V1.json'
+foreach($leaf in @($output,$resultLeaf)){
+    if([IO.File]::Exists([IO.Path]::Combine($root,$leaf))){throw "Existing output $leaf"}
+}
+$links=@($prior.outer.linkedSources)
+if(@($links|Where-Object {$_ -ceq $oldCompact}).Count -ne 1){throw 'Unique V32 compact source anchor'}
+$links=@($links|ForEach-Object {if($_ -ceq $oldCompact){$newCompact}else{$_}})
+$frozenOuter=[IO.File]::ReadAllBytes([IO.Path]::Combine($root,$prior.outer.build))
+if((Sha $frozenOuter) -cne $prior.outer.sha256){throw 'V32 frozen outer changed'}
+$receiverText=ReadText $prior.receiver
+$marker='$code=@'+[char]39
+$start=$receiverText.IndexOf($marker,[StringComparison]::Ordinal)
+$end=$receiverText.LastIndexOf([char]39+'@',[StringComparison]::Ordinal)
+if($start -lt 0 -or $end -le $start+$marker.Length){throw 'Missing receiver literal'}
+$receiver=$receiverText.Substring($start+$marker.Length,$end-($start+$marker.Length)).Trim([char]13,[char]10)
+$sources=@($receiver)+@(foreach($leaf in $links){if($leaf -cne $prior.receiver){ReadText $leaf}})
+$helper=ReadText 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$begin=$helper.IndexOf('$runtime=')
+$end=$helper.IndexOf('$test=Build ')
+if($begin -lt 0 -or $end -le $begin){throw 'Existing Roslyn helper bounds'}
+$helper=$helper.Substring($begin,$end-$begin).Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(')
+. ([ScriptBlock]::Create($helper))
+$fixture=@'
+using System;
+using System.Buffers.Binary;
+using System.Reflection;
+
+public static class CC02RawAccountingFixture
+{
+    static void Need(bool value,string detail){
+        if(!value)throw new InvalidOperationException(detail);
+    }
+
+    static CC02OuterRawCaptureV1.Observation Capture(int length,
+        CC02OuterRawCaptureV1.PhaseReads reads,bool pending=false){
+        var stdout=new CC02OuterRawCaptureV1.LaneResult(new byte[length],2,7932,true,false,null);
+        var stderr=new CC02OuterRawCaptureV1.LaneResult(ReadOnlyMemory<byte>.Empty,1,4097,!pending,false,null);
+        var constructor=typeof(CC02OuterRawCaptureV1.Observation).GetConstructors(BindingFlags.Instance|BindingFlags.NonPublic)[0];
+        return (CC02OuterRawCaptureV1.Observation)constructor.Invoke(
+            new object[]{null,new object(),stdout,stderr,!pending,pending,reads});
+    }
+
+    static byte[] Compact(CC02OuterRawCaptureV1.Observation capture){
+        var body=new byte[CC02OuterCompactRawV1.Length(capture)];
+        CC02OuterCompactRawV1.Write(body,capture);
+        return body;
+    }
+
+    static void Check(ReadOnlySpan<byte> body,int wc,int wr,int tc,int tr){
+        Need(CC02OuterCompactRawV1.TryReadAccounting(body,out int awc,out int awr,out int atc,out int atr),"RAW2_DECODE");
+        Need((awc,awr,atc,atr)==(wc,wr,tc,tr),"RAW2_ROUND_TRIP");
+    }
+
+    public static string Run(){
+        var first=Compact(Capture(262,new(3,12029,0,0)));
+        var second=Compact(Capture(262,new(2,7932,1,4097)));
+        Need(first.Length==286&&second.Length==286&&first.AsSpan(24).SequenceEqual(second.AsSpan(24)),"SAME_LANES");
+        Need(!first.AsSpan().SequenceEqual(second)&&first[16]==7&&second[16]==7,"DISTINCT_ACCOUNTING_EQUAL_FLAGS");
+        Check(first,3,12029,0,0);
+        Check(second,2,7932,1,4097);
+        Need(CC02OuterCompactRawV1.ValidTrailer(first,262)&&CC02OuterCompactRawV1.ValidTrailer(second,262),"BODY_VALID");
+
+        var legacy=Compact(Capture(262,null));
+        Need(CC02OuterCompactRawV1.ValidTrailer(legacy,262),"LEGACY_VALID");
+        Need(!CC02OuterCompactRawV1.TryReadAccounting(legacy,out _,out _,out _,out _),"LEGACY_ABSENCE");
+        var zero=Compact(Capture(0,new(0,0,0,0)));
+        Check(zero,0,0,0,0);
+
+        var maximum=Compact(Capture(262,new(32,131104,0,0)));
+        Check(maximum,32,131104,0,0);
+        var tailMaximum=Compact(Capture(262,new(0,0,32,131104)));
+        Check(tailMaximum,0,0,32,131104);
+        try{
+            Compact(Capture(262,new(1,4098,0,0)));
+            throw new InvalidOperationException("BAD_COUNTER_ACCEPTED");
+        }catch(InvalidOperationException e) when(e.Message=="OUTER_RAW_ACCOUNTING_WIDTH"){}
+
+        var pending=Capture(262,new(2,7932,1,4097),true);
+        var streamed=new byte[24];
+        CC02OuterCompactRawV1.WriteTrailerHeader(streamed,pending);
+        Check(streamed,2,7932,1,4097);
+        Need(streamed[16]==9,"PENDING_FLAGS");
+        var extended=new byte[CC02OuterExtendedRawV1.Length(pending)];
+        CC02OuterCompactRawV1.Write(extended,pending,CC02OuterExtendedRawV1.RawMaximum);
+        Need(extended.AsSpan(0,24).SequenceEqual(streamed),"SAME_STREAMED_AND_EXTENDED_HEADER");
+
+        var record=new byte[256+first.Length];
+        "CC02ORC4"u8.CopyTo(record);
+        BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(8),4);
+        BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(16),128);
+        first.CopyTo(record,256);
+        CC02OuterCompactRawV1.Digest(record).CopyTo(record,224);
+        Need(CC02OuterCompactRawV1.Valid(record),"DIGEST_VALID");
+        second.CopyTo(record,256);
+        Need(!CC02OuterCompactRawV1.Valid(record),"DIGEST_BINDS_COUNTERS");
+        first[23]=1;
+        Need(!CC02OuterCompactRawV1.ValidTrailer(first,262),"RESERVED_BITS_REJECTED");
+        return "same-stream-distinct-counts;legacy-and-zero;both-width-maxima;malformed-rejected;streamed-extended;digest-bound";
+    }
+}
+'@
+$pure=Build 'CC02RawAccountingFixtureV1' ($sources+@($fixture))
+$assembly=[Reflection.Assembly]::Load($pure)
+$checks=$assembly.GetType('CC02RawAccountingFixture',$true).GetMethod('Run').Invoke($null,[object[]]@())
+$compiler=$helper.Replace('::DynamicallyLinkedLibrary','::ConsoleApplication').
+    Replace('WithDeterministic($true)','WithDeterministic($true).WithMainTypeName("CC02OuterFormalEntryV1")')
+. ([ScriptBlock]::Create($compiler))
+$candidate=Build 'CC02FourPhaseOuterV33ActualRawAccounting' $sources
+$candidateAssembly=[Reflection.Assembly]::Load($candidate)
+if($candidate.Length -gt 199000){throw 'Original observer full-source read budget requires review'}
+$added=ReadText $newCompact
+Save $output $candidate
+$result=[ordered]@{
+    schema='cc02-outer-v33-actual-read-snapshot-static-build-v1'
+    at=[DateTimeOffset]::Now.ToString('o')
+    previousOuter=$prior.outer
+    outer=[ordered]@{build=$output;bytes=$candidate.Length;sha256=Sha $candidate;mvid=$candidateAssembly.ManifestModule.ModuleVersionId.ToString('D');linkedSources=$links}
+    soleSourceReplacement=[ordered]@{previous=$oldCompact;candidate=$newCompact;sha256=Sha ($utf8.GetBytes($added))}
+    pureFixture=[ordered]@{sha256=Sha $pure;checks=$checks;productionMainCalls=0;processDispatches=0}
+    readCounters=@('workCalls','workRequests','tailCalls','tailRequests')
+    trailerBytes=24
+    encodedFlagsLowBytePreserved=$true
+    extraRuntimeRequests=0
+    extraEvidenceBytes=0
+    extraEvidenceFiles=0
+    candidateNotYetSelected=$true
+    qualification='STATIC_SOURCE_AND_PURE_CODEC_PASS'
+    additionalApprovedRuns=0
+}
+Save $resultLeaf ($utf8.GetBytes(($result|ConvertTo-Json -Depth 18 -Compress)+[char]10))
+$result|Select-Object outer,pureFixture,extraRuntimeRequests,extraEvidenceBytes|ConvertTo-Json -Depth 5 -Compress

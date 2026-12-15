@@ -1,0 +1,175 @@
+"""Verify existing S22 append/lock primitives on one ordinary disposable object.
+
+No new research mechanism; no protected object, ACL change, Job or formal run.
+The ordinary owner can open this path: exclusion of other writers is NOT tested.
+"""
+import ctypes
+from ctypes import wintypes as W
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+BASE = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+ROOT = BASE / "G2_APPEND_CAP_PRIMITIVE_V1"
+CHILD = BASE / "G2_APPEND_CAP_PRIMITIVE_CHILD_V1.py.txt"
+SCOPE = BASE / "G2_APPEND_CAP_PRIMITIVE_SCOPE_V1.json"
+ACTUAL = BASE / "G2_APPEND_CAP_PRIMITIVE_ACTUAL_V1.json"
+k = ctypes.WinDLL("kernel32", use_last_error=True)
+k.CreateFileW.argtypes = [W.LPCWSTR,W.DWORD,W.DWORD,W.LPVOID,W.DWORD,W.DWORD,W.HANDLE]
+k.CreateFileW.restype = W.HANDLE
+k.CloseHandle.argtypes = [W.HANDLE]
+k.CloseHandle.restype = W.BOOL
+k.SetHandleInformation.argtypes = [W.HANDLE,W.DWORD,W.DWORD]
+k.SetHandleInformation.restype = W.BOOL
+k.GetFileInformationByHandleEx.argtypes = [W.HANDLE,ctypes.c_int,W.LPVOID,W.DWORD]
+k.GetFileInformationByHandleEx.restype = W.BOOL
+k.GetFileSizeEx.argtypes = [W.HANDLE,ctypes.POINTER(ctypes.c_int64)]
+k.GetFileSizeEx.restype = W.BOOL
+k.GetProcessTimes.argtypes = [W.HANDLE,ctypes.POINTER(W.FILETIME),ctypes.POINTER(W.FILETIME),ctypes.POINTER(W.FILETIME),ctypes.POINTER(W.FILETIME)]
+k.GetProcessTimes.restype = W.BOOL
+k.QueryFullProcessImageNameW.argtypes = [W.HANDLE,W.DWORD,W.LPWSTR,ctypes.POINTER(W.DWORD)]
+k.QueryFullProcessImageNameW.restype = W.BOOL
+k.ReadFile.argtypes = [W.HANDLE,W.LPVOID,W.DWORD,ctypes.POINTER(W.DWORD),W.LPVOID]
+k.ReadFile.restype = W.BOOL
+k.FlushFileBuffers.argtypes = [W.HANDLE]
+k.FlushFileBuffers.restype = W.BOOL
+class OVERLAPPED(ctypes.Structure):
+    _fields_ = [("Internal",ctypes.c_size_t),("InternalHigh",ctypes.c_size_t),
+                ("Offset",W.DWORD),("OffsetHigh",W.DWORD),("hEvent",W.HANDLE)]
+k.LockFileEx.argtypes = [W.HANDLE,W.DWORD,W.DWORD,W.DWORD,W.DWORD,ctypes.POINTER(OVERLAPPED)]
+k.LockFileEx.restype = W.BOOL
+k.UnlockFileEx.argtypes = [W.HANDLE,W.DWORD,W.DWORD,W.DWORD,ctypes.POINTER(OVERLAPPED)]
+k.UnlockFileEx.restype = W.BOOL
+
+def need(ok, label):
+    if not ok:
+        raise RuntimeError(label + ":WIN32_" + str(ctypes.get_last_error()))
+
+def identity(handle):
+    value = ctypes.create_string_buffer(24)
+    need(k.GetFileInformationByHandleEx(handle,18,value,24), "FILE_ID")
+    size = ctypes.c_int64()
+    need(k.GetFileSizeEx(handle,ctypes.byref(size)), "FILE_SIZE")
+    return {"volume_and_file_id_hex":value.raw.hex(),"bytes":size.value}
+
+def proc_identity(proc):
+    t = [W.FILETIME() for _ in range(4)]
+    need(k.GetProcessTimes(int(proc._handle),*[ctypes.byref(x) for x in t]), "PROCESS_TIMES")
+    image = ctypes.create_unicode_buffer(32768)
+    count = W.DWORD(len(image))
+    need(k.QueryFullProcessImageNameW(int(proc._handle),0,image,ctypes.byref(count)), "PROCESS_IMAGE")
+    return {"pid":proc.pid,
+            "created_filetime":str((t[0].dwHighDateTime << 32) | t[0].dwLowDateTime),
+            "exited_filetime":str((t[1].dwHighDateTime << 32) | t[1].dwLowDateTime),
+            "image":image.value}
+
+def ref(path):
+    raw = path.read_bytes()
+    return {"path":str(path),"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
+
+need(not ROOT.exists() and not ACTUAL.exists(), "FRESH_SCOPE")
+scope = json.loads(SCOPE.read_bytes())
+need(scope["raw_file_logical_cap"] == 64 and scope["ordinary_helper_starts_max"] == 1, "SCOPE")
+compile(CHILD.read_bytes(),str(CHILD),"exec")
+report = {"schema":"g2-existing-append-lock-controlled-actual/1",
+          "at":datetime.datetime.now(datetime.timezone.utc).isoformat(),
+          "sources":[ref(SCOPE),ref(CHILD),ref(Path(__file__))],
+          "state":"UNKNOWN","issue":None,"scope":"controlled primitive only",
+          "ACL_changes":0,"protected_objects_touched":0,"Job_creates":0,
+          "formal_Native_starts":0,"formal_quota_consumed":0,"automatic_retries":0,
+          "helper_starts":0,"writer_copy_closed":False,"lock_released":False,
+          "guard_closed":False,"original_process_handle_closed":False}
+guard = writer = proc = None
+lock = OVERLAPPED()
+lock.Offset = 64
+locked = False
+terminal = False
+try:
+    ROOT.mkdir()
+    raw_path = ROOT / "append.raw"
+    guard = k.CreateFileW(str(raw_path),0xC0020000,3,None,1,0x80,None)
+    need(guard and guard != ctypes.c_void_p(-1).value,"CREATE_NEW_GUARD")
+    report["initial"] = identity(guard)
+    need(k.LockFileEx(guard,3,0,1,0,ctypes.byref(lock)),"LOCK_BYTE64")
+    locked = True
+    writer = k.CreateFileW(str(raw_path),0x120084,3,None,3,0x80,None)
+    need(writer and writer != ctypes.c_void_p(-1).value,"APPEND_HANDLE")
+    report["writer_identity"] = identity(writer)
+    need(report["initial"] == report["writer_identity"],"SAME_OBJECT")
+    need(k.SetHandleInformation(writer,1,1),"INHERIT")
+    startup = subprocess.STARTUPINFO()
+    startup.lpAttributeList = {"handle_list":[writer]}
+    proc = subprocess.Popen([sys.executable,"-I","-S","-B","-u","-X","utf8",str(CHILD),str(writer)],
+                            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                            startupinfo=startup,close_fds=True,creationflags=subprocess.CREATE_NO_WINDOW)
+    report["helper_starts"] = 1
+    report["original_before"] = proc_identity(proc)
+    need(k.CloseHandle(writer),"PARENT_WRITER_CLOSE")
+    writer = None
+    report["writer_copy_closed"] = True
+    try:
+        out,err = proc.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        report["timeout"] = True
+        proc.terminate()
+        out,err = proc.communicate(timeout=5)
+    terminal = proc.poll() is not None
+    report["original_after"] = proc_identity(proc)
+    report.update(exit_code=proc.returncode,terminal=terminal,stdout_eof=True,stderr_eof=True,
+                  stdout_bytes=len(out),stderr_bytes=len(err))
+    need(len(out)<=8192 and len(err)<=8192,"RECEIPT_CAP")
+    (ROOT/"stdout.bin").write_bytes(out)
+    (ROOT/"stderr.bin").write_bytes(err)
+    report["stdout"] = ref(ROOT/"stdout.bin")
+    report["stderr"] = ref(ROOT/"stderr.bin")
+    need(proc.returncode==0 and not err,"CHILD_TERMINAL")
+    child = json.loads(out)
+    report["child"] = child
+    final = identity(guard)
+    report["final"] = final
+    need(final["volume_and_file_id_hex"] == report["initial"]["volume_and_file_id_hex"],"SAME_FINAL")
+    need(0<=final["bytes"]<=64,"FINAL_CAP")
+    data = ctypes.create_string_buffer(65)
+    count = W.DWORD()
+    need(k.ReadFile(guard,data,64,ctypes.byref(count),None),"SAME_HANDLE_READ")
+    raw = data.raw[:count.value]
+    report["raw_readback_hex"] = raw.hex()
+    report["raw_sha256"] = hashlib.sha256(raw).hexdigest()
+    report["checks"] = {
+        "append_only_granted":bool(child["granted_access"]&4) and not bool(child["granted_access"]&2),
+        "seek_did_not_create_gap":child["rows"][0]["file_length"]==1,
+        "explicit_NT_offset_did_not_create_gap":child["rows"][1]["file_length"]==2,
+        "resize_and_mapping_denied":all(not r["returned"] for r in child["rows"][2:5]),
+        "all_observed_lengths_within_cap":all(0<=r["file_length"]<=64 for r in child["rows"]),
+        "cross_cap_write_denied":not child["rows"][5]["returned"],
+        "exact_cap_fill":final["bytes"]==64 and len(raw)==64,
+        "beyond_cap_denied":not child["rows"][-1]["returned"],
+        "expected_raw":raw==b"QR"+b"F"*62,
+        "same_original_terminal":terminal and report["original_before"]["created_filetime"]==report["original_after"]["created_filetime"],
+    }
+    report["state"] = "PASS_CONTROLLED_PRIMITIVE" if all(report["checks"].values()) else "COUNTEREXAMPLE_OR_SCOPE_MISMATCH"
+except Exception as exc:
+    report["issue"] = type(exc).__name__ + ":" + str(exc)[:500]
+finally:
+    if writer and writer != ctypes.c_void_p(-1).value:
+        report["writer_copy_closed"] = bool(k.CloseHandle(writer))
+    # Preserve a lock when child terminal state is unknown.
+    if guard and guard != ctypes.c_void_p(-1).value and (proc is None or terminal):
+        if locked:
+            report["lock_released"] = bool(k.UnlockFileEx(guard,0,1,0,ctypes.byref(lock)))
+        report["flush_returned"] = bool(k.FlushFileBuffers(guard))
+        report["guard_closed"] = bool(k.CloseHandle(guard))
+    if proc is not None and terminal:
+        proc._handle.Close()
+        report["original_process_handle_closed"] = True
+    with ACTUAL.open("x",encoding="utf-8",newline="\n") as f:
+        json.dump(report,f,ensure_ascii=False,indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+print(json.dumps({"state":report["state"],"issue":report["issue"],"receipt":str(ACTUAL),
+                  "formal_Native_starts":0,"formal_quota_consumed":0},ensure_ascii=False))

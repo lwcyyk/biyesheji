@@ -1,0 +1,90 @@
+--- entry_v13
++++ entry_v14
+@@ -55,6 +55,8 @@
+     DWORD pid, integrity;
+     uint64_t created;
+     BOOL live_checked, file_checked, no_job;
++    BOOL parent_query_returned, parent_checked;
++    uint64_t observed_self_pid, observed_parent_pid, observed_self_created;
+     char file_id[49], file_sha[65];
+ } G2EntryIssuerWitness;
+ static G2EntryIssuerWitness provider_issuer;
+@@ -483,21 +485,29 @@
+ _Static_assert(sizeof(G2BasicProcessInformation) == 48, "x64 process basic ABI");
+ __declspec(dllimport) LONG NTAPI NtQueryInformationProcess(HANDLE, ULONG, PVOID, ULONG, PULONG);
+ #define G2_ENTRY_QUERY_PARENT ((Op)(O_LAST + 85))
+-static BOOL g2_entry_issuer_parent(DWORD issuer_pid, uint64_t issuer_born)
++static BOOL g2_entry_issuer_parent(DWORD issuer_pid, uint64_t issuer_born, G2EntryIssuerWitness *witness)
+ {
+     G2BasicProcessInformation basic = {0};
+     ULONG size = 0;
+     DWORD own_pid;
+     FILETIME created = {0}, exited = {0}, kernel = {0}, user = {0};
+-    LONG status = (LONG)CALL(G2_ENTRY_QUERY_PARENT, sizeof(basic), 0,
++    LONG status;
++    if (!witness) return fail("ENTRY_PARENT_WITNESS_REQUIRED", 0);
++    status = (LONG)CALL(G2_ENTRY_QUERY_PARENT, sizeof(basic), 0,
+         NtQueryInformationProcess((HANDLE)(LONG_PTR)-1, 0, &basic, sizeof(basic), &size));
+     if (status != 0 || size != sizeof(basic)) return fail("ENTRY_PARENT_QUERY_UNKNOWN", (DWORD)status);
++    witness->parent_query_returned = TRUE;
++    witness->observed_self_pid = (uint64_t)(ULONG_PTR)basic.unique_pid;
++    witness->observed_parent_pid = (uint64_t)(ULONG_PTR)basic.inherited_parent_pid;
+     own_pid = (DWORD)CALL(O_PID, sizeof(DWORD), 0, GetProcessId((HANDLE)(LONG_PTR)-1));
+     if (!own_pid || (ULONG_PTR)basic.unique_pid != (ULONG_PTR)own_pid ||
+         (ULONG_PTR)basic.inherited_parent_pid != (ULONG_PTR)issuer_pid || !issuer_born ||
+-        !CALL(O_TIMES, 32, 0, GetProcessTimes((HANDLE)(LONG_PTR)-1, &created, &exited, &kernel, &user)) ||
+-        !ft64(created) || ft64(exited) || issuer_born > ft64(created))
++        !CALL(O_TIMES, 32, 0, GetProcessTimes((HANDLE)(LONG_PTR)-1, &created, &exited, &kernel, &user)))
+         return fail("ENTRY_ISSUER_PARENT_INSTANCE", C.last_error);
++    witness->observed_self_created = ft64(created);
++    if (!witness->observed_self_created || ft64(exited) || issuer_born > witness->observed_self_created)
++        return fail("ENTRY_ISSUER_PARENT_INSTANCE", C.last_error);
++    witness->parent_checked = TRUE;
+     return TRUE;
+ }
+ 
+@@ -518,7 +528,7 @@
+         _wcsicmp(file.path, G2_ENTRY_PROVIDER_ISSUER_IMAGE))
+         return fail("ENTRY_ISSUER_MANIFEST_BINDING", 0);
+     if (!g2_entry_issuer_live((HANDLE)(UINT_PTR)raw_handle, (DWORD)pid, born, file.path, &provider_issuer) ||
+-        !g2_entry_issuer_parent((DWORD)pid, born))
++        !g2_entry_issuer_parent((DWORD)pid, born, &provider_issuer))
+         return FALSE;
+     pin = pin_file(file.path, file.bytes, file.sha, TRUE, NULL, 0);
+     if (!pin) return fail("ENTRY_ISSUER_FILE_PIN", C.last_error);
+@@ -838,10 +848,15 @@
+     trace_json();
+     appendf(",\"provider_issuer\":{\"pid\":%lu,\"created\":\"%llu\",\"integrity\":%lu,"
+             "\"no_job\":%s,\"live_checked\":%s,\"file_checked\":%s,\"file_id\":\"%s\","
+-            "\"file_sha256\":\"%s\",\"mapped_backing\":\"UNKNOWN\",\"custody\":\"UNKNOWN\"}",
++            "\"file_sha256\":\"%s\",\"parent_query_returned\":%s,\"parent_checked\":%s,"
++            "\"observed_self_pid\":\"%llu\",\"observed_parent_pid\":\"%llu\",\"observed_self_created\":\"%llu\","
++            "\"mapped_backing\":\"UNKNOWN\",\"custody\":\"UNKNOWN\"}",
+             provider_issuer.pid, (unsigned long long)provider_issuer.created, provider_issuer.integrity,
+             provider_issuer.no_job?"true":"false", provider_issuer.live_checked?"true":"false",
+-            provider_issuer.file_checked?"true":"false", provider_issuer.file_id, provider_issuer.file_sha);
++            provider_issuer.file_checked?"true":"false", provider_issuer.file_id, provider_issuer.file_sha,
++            provider_issuer.parent_query_returned?"true":"false", provider_issuer.parent_checked?"true":"false",
++            (unsigned long long)provider_issuer.observed_self_pid, (unsigned long long)provider_issuer.observed_parent_pid,
++            (unsigned long long)provider_issuer.observed_self_created);
+     appendf(",\"extended_api_names\":{\"%u\":\"CreateFileMappingW\","
+             "\"%u\":\"MapViewOfFile\",\"%u\":\"VirtualQuery\","
+             "\"%u\":\"NtAreMappedFilesTheSame\",\"%u\":\"UnmapViewOfFile\","
+@@ -850,13 +865,15 @@
+             "\"%u\":\"GetFileType\",\"%u\":\"MultiByteToWideChar\","
+             "\"%u\":\"CreateProcessW_suspended\",\"%u\":\"GetProcessIdOfThread\","
+             "\"%u\":\"SetFilePointerEx\",\"%u\":\"OpenThreadToken\","
+-            "\"%u\":\"GetNamedPipeHandleStateW\",\"%u\":\"PeekNamedPipe\"}}\n",
++            "\"%u\":\"GetNamedPipeHandleStateW\",\"%u\":\"PeekNamedPipe\","
++            "\"%u\":\"NtQueryInformationProcess_Parent\"}}\n",
+             (unsigned)G2_OP_SECTION, (unsigned)G2_OP_VIEW, (unsigned)G2_OP_VIEW_INFO,
+             (unsigned)G2_OP_SAME_BACKING, (unsigned)G2_OP_UNMAP, (unsigned)G2_OP_MODULE_HOLD,
+             (unsigned)G2_OP_MODULE_RELEASE, (unsigned)G2_ENTRY_INPUT, (unsigned)G2_ENTRY_STD_HANDLE,
+             (unsigned)G2_ENTRY_FILE_TYPE, (unsigned)G2_ENTRY_UTF8, (unsigned)G2_ROOT_BIRTH_CREATE,
+             (unsigned)G2_ROOT_BIRTH_THREAD_PROCESS, (unsigned)G2_ENTRY_CLAIM_SEEK,
+-            (unsigned)G2_ENTRY_THREAD_TOKEN_QUERY, (unsigned)G2_ENTRY_PIPE_STATE, (unsigned)G2_ENTRY_PIPE_PEEK);
++            (unsigned)G2_ENTRY_THREAD_TOKEN_QUERY, (unsigned)G2_ENTRY_PIPE_STATE, (unsigned)G2_ENTRY_PIPE_PEEK,
++            (unsigned)G2_ENTRY_QUERY_PARENT);
+     return !C.report_overflow && C.report_used < G2_ENTRY_SUMMARY_CAP &&
+            fwrite(C.report, 1, C.report_used, stdout) == C.report_used && fflush(stdout) == 0;
+ }

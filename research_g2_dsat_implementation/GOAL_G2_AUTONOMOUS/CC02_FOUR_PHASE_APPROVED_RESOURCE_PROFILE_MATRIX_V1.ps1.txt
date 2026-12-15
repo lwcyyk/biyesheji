@@ -1,0 +1,87 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$encoding=[Text.UTF8Encoding]::new($false,$true)
+function Read-Json([string]$n){Get-Content -Raw -LiteralPath (Join-Path $root $n)|ConvertFrom-Json -AsHashtable}
+function Sha([byte[]]$v){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($v))}
+function Encode($value){$encoding.GetBytes(($value|ConvertTo-Json -Depth 14 -Compress))}
+$build=Read-Json 'CC02_FOUR_PHASE_APPROVED_RESOURCE_PROFILE_HOST_CHAIN_BUILD_V1.json'
+$approval=Read-Json 'CC02_FOUR_PHASE_RESOURCE_AND_OBSERVER_APPROVAL_EVENT_V1.json'
+$bytes=[IO.File]::ReadAllBytes((Join-Path $root $build.outer.build))
+if((Sha $bytes) -cne $build.outer.sha256 -or $build.approvalReference -cne $approval.requestSha256){throw 'Actual approved profile source'}
+$assembly=[Reflection.Assembly]::Load($bytes)
+$gate=$assembly.GetType('CC02FourPhaseEntryV32',$true)
+$entry=$assembly.GetType('CC02OuterFormalEntryV1',$true)
+$flags=[Reflection.BindingFlags]'Static,NonPublic,Public'
+$instance=[Reflection.BindingFlags]'Instance,NonPublic,Public'
+$template=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_OUTER_LATE_ADMISSION_PUBLIC_FIXTURE_V1.cs.txt'))
+$json=[regex]::Match($template,'(?s)JsonNode.Parse\("""\s*(.*?)\s*"""\)').Groups[1].Value
+if(-not $json){throw 'Public shape source'}
+$seed=$json|ConvertFrom-Json -AsHashtable
+$seed.scope.runnerBytes=$build.binding.bytes
+$seed.scope.runnerSha=$build.binding.sha256
+$seed.scope.probeBytes=$build.binding.probeBytes
+$seed.scope.probeSha=$build.binding.probeSha
+$seed.scope.probeFileId=$build.binding.probeFileId
+$seed.scope.supervisorBuildMvid=$build.supervisor.mvid
+foreach($i in 1..8){$seed.evidence['R'+$i]=[ordered]@{state='VERIFIED';sha256=Sha ($encoding.GetBytes('PUBLIC_PROFILE_ONLY_'+$i))}}
+$rows=[Collections.Generic.List[object]]::new()
+function Check-Scope([string]$name,[bool]$expect){
+    $scope=@{};foreach($key in $seed.scope.Keys){$scope[$key]=$seed.scope[$key]}
+    $scope.jointAdmissionSha256='1'*64
+    $document=[Text.Json.JsonDocument]::Parse((Encode $scope))
+    $issue=$null
+    try{$null=$gate.GetMethod('CheckGuard',$flags).Invoke($null,[object[]]@($document.RootElement))}
+    catch{$issue=$_.Exception.GetBaseException().Message}
+    finally{$document.Dispose()}
+    if(($null -eq $issue) -ne $expect){throw ('Scope profile outcome '+$name+' '+$issue)}
+    $rows.Add([ordered]@{name=$name;pass=($null -eq $issue);issue=$issue})
+}
+Check-Scope 'legacy-four-process-profile' $true
+$seed.scope.budget.workCalls=928
+$seed.scope.budget.tailCalls=144
+$seed.scope.budget.namedBufferBytes=393216
+Check-Scope 'legacy-token-with-revised-limits' $false
+$seed.scope.budget.r3ConcurrencyDecisionSha256=$approval.requestSha256
+Check-Scope 'approved-request-profile' $true
+foreach($case in @(@('workCalls',929),@('tailCalls',145),@('namedBufferBytes',393217),@('peakProcesses',5),@('peakHandles',49),@('peakWorkingSet',268435457),@('peakPrivateCommit',268435457))){
+    $name=$case[0];$prior=$seed.scope.budget[$name];$seed.scope.budget[$name]=$case[1]
+    Check-Scope ($name+'-over-one') $false
+    $seed.scope.budget[$name]=$prior
+}
+$originalEvidence=$seed.scope.evidenceId
+$seed.scope.evidenceId='0'*32
+Check-Scope 'wrong-evidence-identifier' $false
+$seed.scope.evidenceId=$originalEvidence
+$originalDecision=$seed.scope.budget.r3ConcurrencyDecisionSha256
+$seed.scope.budget.r3ConcurrencyDecisionSha256='0'*64
+Check-Scope 'unapproved-resource-token' $false
+$seed.scope.budget.r3ConcurrencyDecisionSha256=$originalDecision
+function Parse-Plan([string]$name,[int]$expectedExtra){
+    $seedBytes=Encode $seed
+    $package=[ordered]@{schema='cc02-four-phase-outer-dispatch-v2';seed=$seed;seedSha256=Sha $seedBytes
+        ingressMs=30000;readMs=142000;sealMs=147000
+        rawReadReservations=[ordered]@{workCalls=4;workRequests=16388;tailCalls=3;tailRequests=12291
+            otherWorkCalls=924;otherWorkRequests=3653628;otherTailCalls=141;otherTailRequests=511997}}
+    if($expectedExtra -eq 1){
+        $package.rawReadReservations.otherWorkCalls=892
+        $package.rawReadReservations.otherTailCalls=125
+    }
+    $raw=Encode $package
+    $plan=$entry.GetMethod('ParsePackage',$flags).Invoke($null,[object[]]@($raw,[Security.Cryptography.SHA256]::HashData($raw)))
+    $extra=$plan.GetType().GetField('PendingExtraCalls',$instance).GetValue($plan)
+    if($extra -ne $expectedExtra){throw 'Terminal allocation not bound to actual approved profile'}
+    $rows.Add([ordered]@{name=$name;pass=$true;pendingExtra=$extra;shapeOnly=$true})
+}
+Parse-Plan 'approved-profile-terminal-extra-seven' 7
+$seed.scope.budget.workCalls=896
+$seed.scope.budget.tailCalls=128
+$seed.scope.budget.namedBufferBytes=262144
+$seed.scope.budget.r3ConcurrencyDecisionSha256='fcd983e37c749a3bd59d3ddd0d4814fa2ec5063549b8b3cbe1044de93c66a84b'
+Parse-Plan 'legacy-profile-terminal-extra-one' 1
+$report=[ordered]@{schema='cc02-approved-resource-profile-matrix-v1';recordedAt=[DateTimeOffset]::Now.ToString('o')
+    approvalRequestSha256=$approval.requestSha256;candidateSha256=$build.outer.sha256;rows=$rows;allExpected=$true
+    publicShapesNotGateCertificates=$true;productionMainInvoked=$false;credentialReads=0;protectedWrites=0
+    formalFourPhaseStarts=0;remainingFormalFourPhaseRuns=1}
+$file=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_APPROVED_RESOURCE_PROFILE_MATRIX_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$file.Write($encoding.GetBytes(($report|ConvertTo-Json -Depth 10 -Compress)+[char]10));$file.Flush($true)}finally{$file.Dispose()}
+$report|ConvertTo-Json -Depth 10 -Compress

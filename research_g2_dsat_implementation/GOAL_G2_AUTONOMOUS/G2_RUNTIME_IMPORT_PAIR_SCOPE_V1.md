@@ -1,0 +1,7 @@
+# 通用运行时依赖的同构对照
+
+保持全部历史代码与运行时原件。P3仅有subprocess.list2cmdline一处实际使用，命令行生成可与已冻结CPython3.12标准库的同一纯函数逐项对照。argparse默认HelpFormatter宽度查询会导入shutil，本项目固定双路非控制台句柄、显式环境无COLUMNS/LINES时使用80列回退。此处只核对通用基线的依赖和行为，研究新机制0、相对最强通用方法研究差距0。
+
+生成两份独立探针：原runtime/parser快照与去除完整subprocess导入、使用其原函数体及固定80列格式器的内存变体。两份都只调用runtime、parser、canonical/diagnostic和已有ABI模块加载，不调用admit、Native构造、controller或main。由相同冻结Py312运行，各启动至多1次；默认保持全部原runtime文件，不删包、不改证书。
+
+核对有效/错误argv、命令行引用输出、原始zipimport读取请求及返回、实际模块路径和同一原进程终态。子进程使用固定环境和CREATE_NO_WINDOW，单份stdout≤262144、stderr≤65536，数据只写入新研究文件。对照各一份；异常时仅向本次原创建柄发出至多一次停止，确认终态前保留原柄，自动重试0。所有正式Native/Job资格计数保持0，完整G4/B–H/R1–R8保持false。实际加载集合与测试覆盖范围分别登记，全失败导入闭包尚需静态核验。

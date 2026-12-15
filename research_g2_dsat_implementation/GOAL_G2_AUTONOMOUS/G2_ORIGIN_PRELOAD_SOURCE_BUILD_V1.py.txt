@@ -1,0 +1,63 @@
+from pathlib import Path
+from _sha2 import sha256
+import json
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+def fresh(p,b):
+ with p.open('xb')as f:assert f.write(b)==len(b)
+def ref(p):
+ b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+original=R/'G2_ORIGIN_AUTHORITY_V1.cs.txt';assert ref(original)['sha256']=='d098a21530ced49454dd4b12fb1f9bc82936e62f74c4cc5e9f54127c6abbd622'
+s=original.read_bytes().decode()
+receipt=json.loads((R/'G2_ORIGIN_COMPONENT_V1_S/supervisor_receipt.json').read_bytes())
+files=[x for x in receipt['source_pins']if not x['path'].endswith('manifest.json')]
+dirs=receipt['S_safety']['namespace'];assert len(files)==30 and len(dirs)==7
+def cs(v):return '@"'+v.replace('"','""')+'"'
+body='static readonly LeaseSpec[] FixedFiles={\n'+',\n'.join(' new LeaseSpec('+cs(x['path'])+','+cs(x['identity'])+','+str(x['bytes'])+'UL,'+cs(x['sha256'])+')'for x in files)+'\n};\n'
+body+='static readonly LeaseSpec[] FixedDirectories={\n'+',\n'.join(' new LeaseSpec('+cs(x['path'])+','+cs(x['identity'])+',0UL,null)'for x in dirs)+'\n};\n'
+s=s.replace('G2OriginAuthorityV1','G2OriginAuthorityV2').replace('G2-ORIGIN-AUTHORITY-V1-20261128','G2-ORIGIN-AUTHORITY-V2-20261128').replace('G2_ORIGIN_COMPONENT_V1_ROOT','G2_ORIGIN_COMPONENT_V2_ROOT')
+s=s.replace('new List<Slot>(32)','new List<Slot>(80)').replace('Handles.Count<32','Handles.Count<80')
+s=s.replace('static Exception OriginalFailure;','static Exception OriginalFailure;\n static readonly List<Lease> Leases=new List<Lease>(38);\n static int PeakKnown;\n static bool PreloadFinished;')
+s=s.replace('public int FormalNativeStarts=0,CredentialReads=0,AutomaticRetries=0;','public int FormalNativeStarts=0,CredentialReads=0,AutomaticRetries=0;\n  public Lease[] PreloadLeases;public int PreloadCompleteCallIndex,RootCreateCallIndex,PeakKnownHandles;\n  public bool PreloadCompleted,PreloadRecheckedAfterTerminal,SourceLeaseClosesReturned;\n  public string SourceLeaseScope="FIXED_ROOT_S_PROVIDER_INTERVAL; authority/CLR/PSRP and P/H/L/W separate";')
+classes='''
+ public sealed class Lease {public string Path,Identity,ExpectedSha;public ulong Bytes;public bool Directory,FinalIdentityMatched,CloseReturned;public int OpenCallIndex,FinalCallIndex,WriteProbeError=-1;internal IntPtr Handle;}
+ sealed class LeaseSpec {internal string Path,Id,Sha;internal ulong Bytes;internal LeaseSpec(string path,string id,ulong bytes,string sha){Path=path;Id=id;Bytes=bytes;Sha=sha;}}
+'''
+s=s.replace(' sealed class RawLane',classes+'\n '+body+'\n sealed class RawLane')
+s=s.replace('Handles.Add(s);return h;','Handles.Add(s);int live=0;foreach(Slot q in Handles)if(!q.Closed)live++;if(live>PeakKnown)PeakKnown=live;return h;')
+s=s.replace('found.Closed=true;}','found.Closed=true;foreach(Lease lease in Leases)if(lease.Handle==h&&!lease.CloseReturned)lease.CloseReturned=true;}')
+s=s.replace('r.NativeCalls=Calls.ToArray();','r.NativeCalls=Calls.ToArray();r.PeakKnownHandles=PeakKnown;r.PreloadLeases=Leases.ToArray();r.PreloadCompleted=PreloadFinished;bool leaseClosed=PreloadFinished;foreach(Lease lease in Leases)leaseClosed=leaseClosed&&lease.CloseReturned;r.SourceLeaseClosesReturned=leaseClosed;')
+methods='''
+ static void AddLease(LeaseSpec spec,bool directory,bool probe){
+  Need(Leases.Count<38,"FIXED_LEASE_VECTOR");var lease=new Lease();lease.Path=spec.Path;lease.Bytes=spec.Bytes;lease.Directory=directory;lease.ExpectedSha=spec.Sha;lease.OpenCallIndex=Calls.Count;
+  IntPtr h=Open(spec.Path,directory?0x120081u:0x120089u,directory?3u:1u,3,directory?0x02200000u:0x00200000u,false,"preload_source_lease");lease.Handle=h;Leases.Add(lease);
+  lease.Identity=FileIdText(Identity(h,spec.Bytes,directory));Need(lease.Identity==spec.Id,"PRELOAD_FROZEN_PHYSICAL_ID");
+  if(probe){var sa=new SA();sa.Size=Marshal.SizeOf(typeof(SA));int index=Begin("CreateFileW_preload_write_probe",0,0);IntPtr attempted=CreateFileW(spec.Path,0x40000000,3,ref sa,3,0x200000,IntPtr.Zero);int error=Marshal.GetLastWin32Error();Calls[index].Returned=unchecked((ulong)attempted.ToInt64());Calls[index].Error=error;lease.WriteProbeError=error;if(attempted!=IntPtr.Zero&&attempted!=new IntPtr(-1)){Own(attempted,"unexpected_preload_write_open");Close(attempted);throw new InvalidOperationException("PRELOAD_WRITE_EXCLUSION_FAILED");}Need(error==32,"PRELOAD_WRITE_PROBE_UNKNOWN");}
+ }
+ static void PreloadSources(Result r,string manifestSha){
+  foreach(LeaseSpec d in FixedDirectories)AddLease(d,true,false);
+  foreach(LeaseSpec f in FixedFiles)AddLease(f,false,f.Path.EndsWith("R61_CC01_DECISION_RECORD.json",StringComparison.OrdinalIgnoreCase)||f.Path.EndsWith("已粘贴的文本.txt",StringComparison.OrdinalIgnoreCase)||f.Path.EndsWith("g2_native_supervisor_v11.exe",StringComparison.OrdinalIgnoreCase));
+  string path=Path.Combine(Control,"manifest.json");var lease=new Lease();lease.Path=path;lease.ExpectedSha=manifestSha;lease.OpenCallIndex=Calls.Count;
+  lease.Handle=Open(path,0x120089,1,3,0x200000,false,"preload_manifest_lease");Leases.Add(lease);var standard=Info(lease.Handle,1,24);lease.Bytes=BitConverter.ToUInt64(standard,8);Need(lease.Bytes>0&&lease.Bytes<32768,"PRELOAD_MANIFEST_LENGTH");lease.Identity=FileIdText(Identity(lease.Handle,lease.Bytes,false));
+  Need(Leases.Count==38,"EXACT_FIXED_LEASE_SET");PreloadFinished=true;r.PreloadCompleteCallIndex=Calls.Count;
+ }
+ static void RecheckPreload(Result r){
+  Need(r.OriginalTerminal&&r.YActive==0&&PreloadFinished,"PRELOAD_TERMINAL_RECHECK_GATE");
+  foreach(Lease lease in Leases){Need(!lease.CloseReturned,"PRELOAD_LEASE_GAP");lease.FinalCallIndex=Calls.Count;Need(FileIdText(Identity(lease.Handle,lease.Bytes,lease.Directory))==lease.Identity,"PRELOAD_SAME_ORIGINAL_FINAL");lease.FinalIdentityMatched=true;}
+  r.PreloadRecheckedAfterTerminal=true;
+ }
+'''
+s=s.replace(' static void MakeRoot(Result r,string manifestSha){',methods+'\n static void MakeRoot(Result r,string manifestSha){')
+s=s.replace('Need(command.Length<4096,"FROZEN_COMMAND_CAP");','Need(command.Length<4096,"FROZEN_COMMAND_CAP");Need(PreloadFinished&&Leases.Count==38,"PRELOAD_REQUIRED_BEFORE_CREATE");r.RootCreateCallIndex=Calls.Count;')
+s=s.replace('MakeY(r);CreateRaw','PreloadSources(r,manifestSha);MakeY(r);CreateRaw')
+s=s.replace('FinishRaw(r);r.State="PASS_ROOT_ORIGIN_COMPONENT";','RecheckPreload(r);FinishRaw(r);r.State="PASS_ROOT_ORIGIN_PRELOAD_COMPONENT";')
+# FALSE native output slots are retained as raw values and never treated as owned handles.
+s=s.replace('public string State="UNKNOWN",','public string RawProcessSlot,RawThreadSlot;public uint RawPidSlot,RawTidSlot;\n  public string State="UNKNOWN",')
+s=s.replace('int createError=Marshal.GetLastWin32Error();CreatedKnown=true;','int createError=Marshal.GetLastWin32Error();r.RawProcessSlot=Created.Process.ToInt64().ToString(CultureInfo.InvariantCulture);r.RawThreadSlot=Created.Thread.ToInt64().ToString(CultureInfo.InvariantCulture);r.RawPidSlot=Created.Pid;r.RawTidSlot=Created.Tid;CreatedKnown=true;')
+s=s.replace('if(Created.Process!=IntPtr.Zero&&!safe){','if(r.CreateIssued&&!safe){')
+s=s.replace('if(Created.Process==IntPtr.Zero&&!r.CreateIssued)safe=true;','if(!r.CreateIssued)safe=true;')
+s=s.replace('prefix.Length<=65536','prefix.Length<=131072')
+p=R/'G2_ORIGIN_AUTHORITY_V2.cs.txt';fresh(p,s.encode())
+loader=(R/'G2_ORIGIN_COMPONENT_LOADER_V1.ps1').read_bytes().decode().replace('G2_ORIGIN_COMPONENT_V1_ROOT','G2_ORIGIN_COMPONENT_V2_ROOT').replace('G2OriginAuthorityV1','G2OriginAuthorityV2').replace('G2-ORIGIN-AUTHORITY-V1-20261128','G2-ORIGIN-AUTHORITY-V2-20261128').replace('Length -gt 65536','Length -gt 131072').replace('GetByteCount($g2Text) -gt 131072','GetByteCount($g2Text) -gt 262144')
+fresh(R/'G2_ORIGIN_COMPONENT_LOADER_V2.ps1',loader.encode())
+out=dict(schema='g2-standard-prebootstrap-source-lease-adapter/1',state='SOURCE_PENDING_STRICT_BUILD',authority_source=ref(p),loader_source=ref(R/'G2_ORIGIN_COMPONENT_LOADER_V2.ps1'),fixed_file_specs=files,fixed_directory_specs=dirs,component_max_source_leases=38,component_max_registered_slots=80,Root7_S11_P4_bytes_changed=0,formal_Native_starts=0,full_G4=False,new_research_mechanisms=0)
+fresh(R/'G2_ORIGIN_PRELOAD_SOURCE_ACTUAL_V1.json',json.dumps(out,ensure_ascii=False,indent=2).encode()+b'\n');print(json.dumps(dict(state=out['state'],authority=out['authority_source'],loader=out['loader_source'])))

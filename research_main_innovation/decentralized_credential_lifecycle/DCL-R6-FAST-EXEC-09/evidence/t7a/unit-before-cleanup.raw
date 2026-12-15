@@ -1,0 +1,547 @@
+Type=exec
+ExitType=cgroup
+Restart=no
+RestartMode=normal
+PIDFile=
+NotifyAccess=none
+RestartUSec=100ms
+RestartSteps=0
+RestartMaxDelayUSec=infinity
+RestartUSecNext=100ms
+TimeoutStartUSec=1min 30s
+TimeoutStopUSec=0
+TimeoutAbortUSec=0
+TimeoutStartFailureMode=terminate
+TimeoutStopFailureMode=terminate
+RuntimeMaxUSec=1min
+RuntimeRandomizedExtraUSec=0
+WatchdogUSec=0
+WatchdogTimestamp=
+WatchdogTimestampMonotonic=0
+RootDirectoryStartOnly=no
+RemainAfterExit=yes
+GuessMainPID=yes
+RestartPreventExitStatus=
+RestartForceExitStatus=
+SuccessExitStatus=
+MainPID=0
+ControlPID=0
+BusName=
+FileDescriptorStoreMax=0
+NFileDescriptorStore=0
+FileDescriptorStorePreserve=restart
+StatusText=
+StatusErrno=0
+Result=success
+ReloadResult=success
+CleanResult=success
+USBFunctionDescriptors=
+USBFunctionStrings=
+UID=999
+GID=989
+NRestarts=0
+OOMPolicy=kill
+ReloadSignal=1
+ExecMainStartTimestamp=Wed 2026-11-18 11:20:23 CST
+ExecMainStartTimestampMonotonic=88765622
+ExecMainExitTimestamp=Wed 2026-11-18 11:20:24 CST
+ExecMainExitTimestampMonotonic=88925690
+ExecMainPID=1033
+ExecMainCode=1
+ExecMainStatus=0
+ExecStart={ path=/bin/sh ; argv[]=/bin/sh -c kill -STOP "$$" || exit 47; exec "$@" sh /usr/bin/python3.12 -I -S -B -c import base64, errno, hashlib, json, os, resource, stat, sys
+from pathlib import Path
+
+work = Path(sys.argv[1])
+boot = sys.argv[2]
+parent_ns = sys.argv[3]
+projects = tuple(zip(sys.argv[4::2], sys.argv[5::2]))
+raw_mountinfo = Path("/proc/self/mountinfo").read_bytes()
+rows = [line.split() for line in raw_mountinfo.decode().splitlines()]
+root_mounts = [r for r in rows if r[4] == "/"]
+work_mounts = [r for r in rows if r[4] == str(work)]
+outside = [r for r in rows if r[4] != str(work) and "ro" not in r[5].split(",")]
+rw_outside = [r for r in rows if r[4] != str(work) and "rw" in r[5].split(",")]
+
+def sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+fs = work.stat()
+space = os.statvfs(work)
+streams = {}
+for fd, name in ((1, "stdout.raw"), (2, "stderr.raw")):
+    opened = os.fstat(fd)
+    named = (work / name).lstat()
+    streams[name] = (stat.S_ISREG(opened.st_mode) and not stat.S_ISLNK(named.st_mode)
+                     and opened.st_nlink == 1 and opened.st_size == 0
+                     and opened.st_uid == 999
+                     and (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino))
+fresh = set(os.listdir(work)) == {"stdout.raw", "stderr.raw"}
+write_error = None
+written = False
+marker = work / "t1-canary"
+try:
+    with marker.open("xb") as f:
+        f.write(b"FAST-EXEC-08 T1 write proof\n")
+        f.flush()
+        os.fsync(f.fileno())
+    written = marker.read_bytes() == b"FAST-EXEC-08 T1 write proof\n"
+    marker.unlink()
+except OSError as error:
+    write_error = {"errno": error.errno, "message": str(error)}
+path = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[1]
+cg = Path("/sys/fs/cgroup") / path.lstrip("/")
+names = ("memory.max", "memory.swap.max", "memory.oom.group", "memory.current", "memory.peak", "memory.events", "pids.max", "pids.current", "cpu.max", "cpu.max.burst", "cpu.stat", "cgroup.events", "cgroup.procs", "cgroup.threads")
+cv = {k: (cg/k).read_text().strip() for k in names}
+limits = {k: resource.getrlimit(getattr(resource, "RLIMIT_"+k)) for k in ("AS","CPU","NOFILE","FSIZE","NPROC","CORE")}
+caps = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+quota, period = map(int, cv["cpu.max"].split())
+namespace = os.readlink("/proc/self/ns/mnt")
+actual_boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+pstat = Path("/proc/self/stat").read_text()
+ticks = int(pstat[pstat.rfind(")") + 2:].split()[19])
+digest_rows = [{"path": p, "expected": h, "actual": sha(p), "readonly": bool(os.statvfs(p).f_flag & os.ST_RDONLY)} for p,h in projects]
+tmpfs_type = len(work_mounts) == 1 and work_mounts[0][work_mounts[0].index("-") + 1] == "tmpfs"
+tmpfs_writable = (tmpfs_type and "rw" in work_mounts[0][5].split(",")
+                  and not space.f_flag & os.ST_RDONLY and written and not marker.exists())
+checks = {
+    "worker_identity": os.geteuid()==999 and os.getppid()==1 and actual_boot==boot and ticks>0 and namespace!=parent_ns,
+    "root_mount_vfs_ro": len(root_mounts)==1 and "ro" in root_mounts[0][5].split(",") and bool(os.statvfs("/").f_flag & os.ST_RDONLY),
+    "frozen_mount_predicate": tmpfs_type and not outside,
+    "tmpfs_writable": tmpfs_writable,
+    "tmpfs_bounds_owner": 0<space.f_blocks*space.f_frsize<=33554432 and 0<space.f_files<=64 and fs.st_uid==999 and stat.S_IMODE(fs.st_mode)==0o700 and work.resolve()==work,
+    "input_and_source_readonly": bool(digest_rows) and all(x["expected"]==x["actual"] and x["readonly"] for x in digest_rows),
+    "outer_authority_and_cgroup_readonly": bool(os.statvfs(work.parent).f_flag & os.ST_RDONLY and os.statvfs(cg).f_flag & os.ST_RDONLY),
+    "streams": fresh and all(streams.values()),
+    "null_stdin": stat.S_ISCHR(os.fstat(0).st_mode) and os.fstat(0).st_rdev == os.stat("/dev/null").st_rdev,
+    "memory": int(cv["memory.max"])<=536870912 and cv["memory.swap.max"]=="0" and cv["memory.oom.group"]=="1",
+    "single_process_thread": cv["pids.max"]=="1" and cv["cgroup.procs"]==str(os.getpid()) and cv["cgroup.threads"]==str(os.getpid()),
+    "cpu": 0<quota<=period and cv["cpu.max.burst"]=="0",
+    "rlimits": all(0<=limits[k][0]<=limits[k][1]<=v for k,v in {"AS":536870912,"CPU":60,"NOFILE":32,"FSIZE":8388608,"NPROC":1,"CORE":0}.items()),
+    "no_privilege": caps["NoNewPrivs"].strip()=="1" and int(caps["CapEff"].strip(),16)==0 and int(caps["CapPrm"].strip(),16)==0,
+}
+print(json.dumps({"mountinfo_base64":base64.b64encode(raw_mountinfo).decode(), "checks":checks, "rw_outside":rw_outside,"non_ro_outside":outside,"work_mounts":work_mounts,"root_mounts":root_mounts,"bytes":space.f_blocks*space.f_frsize,"inodes":space.f_files,"write_error":write_error,"work_actual_write":written,"pid":os.getpid(),"ppid":os.getppid(),"uid":os.geteuid(),"start_ticks":ticks,"boot_id":actual_boot,"mnt_namespace":namespace,"manager_mnt_namespace":parent_ns,"cgroup":path,"cgroup_device":cg.stat().st_dev,"cgroup_inode":cg.stat().st_ino,"cgroup_values":cv,"limits":limits,"stream_bindings":streams,"pinned_readbacks":digest_rows}),flush=True)
+print("fast09-t7a-stderr-sentinel",file=sys.stderr,flush=True)
+sys.exit(0 if all(checks.values()) else 21) /run/dcl-fo-exploratory/fast09-t7a-work ecf791e5-361a-4be5-b2ac-ef75247628c7 mnt:[4026532219] /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FAST-EXEC-02/src/exploratory_entry.py e22b933c878c4fae9a57dd8f0f96fdcfbd2c552ac583fece302cc5ab8b7c1675 /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/inputs/F1/SMOKE_UNKNOWN.json 6a3e2477c1ef971c3a5be12f97c0a222dd2f9abf1527d19a6bade27bb4809181 /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/inputs/F4/COST1.json 4937e61aefcd8522991fee5c2487d8011850795158b56b5078d392810b33488c /mnt/d/毕业设计/DCL-R6-isolated-verification/ra01/src/f1_model.py 5669c8486d00f56085ef1a69ad7b40c3fc328bd41ae1a8424f1cd68018911d35 ; ignore_errors=no ; start_time=[Wed 2026-11-18 11:20:23 CST] ; stop_time=[Wed 2026-11-18 11:20:24 CST] ; pid=1033 ; code=exited ; status=0 }
+ExecStartEx={ path=/bin/sh ; argv[]=/bin/sh -c kill -STOP "$$" || exit 47; exec "$@" sh /usr/bin/python3.12 -I -S -B -c import base64, errno, hashlib, json, os, resource, stat, sys
+from pathlib import Path
+
+work = Path(sys.argv[1])
+boot = sys.argv[2]
+parent_ns = sys.argv[3]
+projects = tuple(zip(sys.argv[4::2], sys.argv[5::2]))
+raw_mountinfo = Path("/proc/self/mountinfo").read_bytes()
+rows = [line.split() for line in raw_mountinfo.decode().splitlines()]
+root_mounts = [r for r in rows if r[4] == "/"]
+work_mounts = [r for r in rows if r[4] == str(work)]
+outside = [r for r in rows if r[4] != str(work) and "ro" not in r[5].split(",")]
+rw_outside = [r for r in rows if r[4] != str(work) and "rw" in r[5].split(",")]
+
+def sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+fs = work.stat()
+space = os.statvfs(work)
+streams = {}
+for fd, name in ((1, "stdout.raw"), (2, "stderr.raw")):
+    opened = os.fstat(fd)
+    named = (work / name).lstat()
+    streams[name] = (stat.S_ISREG(opened.st_mode) and not stat.S_ISLNK(named.st_mode)
+                     and opened.st_nlink == 1 and opened.st_size == 0
+                     and opened.st_uid == 999
+                     and (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino))
+fresh = set(os.listdir(work)) == {"stdout.raw", "stderr.raw"}
+write_error = None
+written = False
+marker = work / "t1-canary"
+try:
+    with marker.open("xb") as f:
+        f.write(b"FAST-EXEC-08 T1 write proof\n")
+        f.flush()
+        os.fsync(f.fileno())
+    written = marker.read_bytes() == b"FAST-EXEC-08 T1 write proof\n"
+    marker.unlink()
+except OSError as error:
+    write_error = {"errno": error.errno, "message": str(error)}
+path = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[1]
+cg = Path("/sys/fs/cgroup") / path.lstrip("/")
+names = ("memory.max", "memory.swap.max", "memory.oom.group", "memory.current", "memory.peak", "memory.events", "pids.max", "pids.current", "cpu.max", "cpu.max.burst", "cpu.stat", "cgroup.events", "cgroup.procs", "cgroup.threads")
+cv = {k: (cg/k).read_text().strip() for k in names}
+limits = {k: resource.getrlimit(getattr(resource, "RLIMIT_"+k)) for k in ("AS","CPU","NOFILE","FSIZE","NPROC","CORE")}
+caps = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
+quota, period = map(int, cv["cpu.max"].split())
+namespace = os.readlink("/proc/self/ns/mnt")
+actual_boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+pstat = Path("/proc/self/stat").read_text()
+ticks = int(pstat[pstat.rfind(")") + 2:].split()[19])
+digest_rows = [{"path": p, "expected": h, "actual": sha(p), "readonly": bool(os.statvfs(p).f_flag & os.ST_RDONLY)} for p,h in projects]
+tmpfs_type = len(work_mounts) == 1 and work_mounts[0][work_mounts[0].index("-") + 1] == "tmpfs"
+tmpfs_writable = (tmpfs_type and "rw" in work_mounts[0][5].split(",")
+                  and not space.f_flag & os.ST_RDONLY and written and not marker.exists())
+checks = {
+    "worker_identity": os.geteuid()==999 and os.getppid()==1 and actual_boot==boot and ticks>0 and namespace!=parent_ns,
+    "root_mount_vfs_ro": len(root_mounts)==1 and "ro" in root_mounts[0][5].split(",") and bool(os.statvfs("/").f_flag & os.ST_RDONLY),
+    "frozen_mount_predicate": tmpfs_type and not outside,
+    "tmpfs_writable": tmpfs_writable,
+    "tmpfs_bounds_owner": 0<space.f_blocks*space.f_frsize<=33554432 and 0<space.f_files<=64 and fs.st_uid==999 and stat.S_IMODE(fs.st_mode)==0o700 and work.resolve()==work,
+    "input_and_source_readonly": bool(digest_rows) and all(x["expected"]==x["actual"] and x["readonly"] for x in digest_rows),
+    "outer_authority_and_cgroup_readonly": bool(os.statvfs(work.parent).f_flag & os.ST_RDONLY and os.statvfs(cg).f_flag & os.ST_RDONLY),
+    "streams": fresh and all(streams.values()),
+    "null_stdin": stat.S_ISCHR(os.fstat(0).st_mode) and os.fstat(0).st_rdev == os.stat("/dev/null").st_rdev,
+    "memory": int(cv["memory.max"])<=536870912 and cv["memory.swap.max"]=="0" and cv["memory.oom.group"]=="1",
+    "single_process_thread": cv["pids.max"]=="1" and cv["cgroup.procs"]==str(os.getpid()) and cv["cgroup.threads"]==str(os.getpid()),
+    "cpu": 0<quota<=period and cv["cpu.max.burst"]=="0",
+    "rlimits": all(0<=limits[k][0]<=limits[k][1]<=v for k,v in {"AS":536870912,"CPU":60,"NOFILE":32,"FSIZE":8388608,"NPROC":1,"CORE":0}.items()),
+    "no_privilege": caps["NoNewPrivs"].strip()=="1" and int(caps["CapEff"].strip(),16)==0 and int(caps["CapPrm"].strip(),16)==0,
+}
+print(json.dumps({"mountinfo_base64":base64.b64encode(raw_mountinfo).decode(), "checks":checks, "rw_outside":rw_outside,"non_ro_outside":outside,"work_mounts":work_mounts,"root_mounts":root_mounts,"bytes":space.f_blocks*space.f_frsize,"inodes":space.f_files,"write_error":write_error,"work_actual_write":written,"pid":os.getpid(),"ppid":os.getppid(),"uid":os.geteuid(),"start_ticks":ticks,"boot_id":actual_boot,"mnt_namespace":namespace,"manager_mnt_namespace":parent_ns,"cgroup":path,"cgroup_device":cg.stat().st_dev,"cgroup_inode":cg.stat().st_ino,"cgroup_values":cv,"limits":limits,"stream_bindings":streams,"pinned_readbacks":digest_rows}),flush=True)
+print("fast09-t7a-stderr-sentinel",file=sys.stderr,flush=True)
+sys.exit(0 if all(checks.values()) else 21) /run/dcl-fo-exploratory/fast09-t7a-work ecf791e5-361a-4be5-b2ac-ef75247628c7 mnt:[4026532219] /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FAST-EXEC-02/src/exploratory_entry.py e22b933c878c4fae9a57dd8f0f96fdcfbd2c552ac583fece302cc5ab8b7c1675 /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/inputs/F1/SMOKE_UNKNOWN.json 6a3e2477c1ef971c3a5be12f97c0a222dd2f9abf1527d19a6bade27bb4809181 /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/inputs/F4/COST1.json 4937e61aefcd8522991fee5c2487d8011850795158b56b5078d392810b33488c /mnt/d/毕业设计/DCL-R6-isolated-verification/ra01/src/f1_model.py 5669c8486d00f56085ef1a69ad7b40c3fc328bd41ae1a8424f1cd68018911d35 ; flags=no-env-expand ; start_time=[Wed 2026-11-18 11:20:23 CST] ; stop_time=[Wed 2026-11-18 11:20:24 CST] ; pid=1033 ; code=exited ; status=0 }
+Slice=system.slice
+ControlGroup=
+ControlGroupId=3033
+MemoryCurrent=[not set]
+MemoryPeak=2981888
+MemorySwapCurrent=[not set]
+MemorySwapPeak=0
+MemoryZSwapCurrent=[not set]
+MemoryAvailable=14179438592
+CPUUsageNSec=39641000
+EffectiveCPUs=
+EffectiveMemoryNodes=
+TasksCurrent=[not set]
+IPIngressBytes=[no data]
+IPIngressPackets=[no data]
+IPEgressBytes=[no data]
+IPEgressPackets=[no data]
+IOReadBytes=[not set]
+IOReadOperations=[not set]
+IOWriteBytes=[not set]
+IOWriteOperations=[not set]
+Delegate=no
+DelegateControllers=
+DelegateSubgroup=
+CPUAccounting=yes
+CPUWeight=[not set]
+StartupCPUWeight=[not set]
+CPUShares=[not set]
+StartupCPUShares=[not set]
+CPUQuotaPerSecUSec=1s
+CPUQuotaPeriodUSec=infinity
+AllowedCPUs=
+StartupAllowedCPUs=
+AllowedMemoryNodes=
+StartupAllowedMemoryNodes=
+IOAccounting=no
+IOWeight=[not set]
+StartupIOWeight=[not set]
+BlockIOAccounting=no
+BlockIOWeight=[not set]
+StartupBlockIOWeight=[not set]
+MemoryAccounting=yes
+DefaultMemoryLow=0
+DefaultStartupMemoryLow=0
+DefaultMemoryMin=0
+MemoryMin=0
+MemoryLow=0
+StartupMemoryLow=0
+MemoryHigh=infinity
+StartupMemoryHigh=infinity
+MemoryMax=536870912
+StartupMemoryMax=infinity
+MemorySwapMax=0
+StartupMemorySwapMax=infinity
+MemoryZSwapMax=infinity
+StartupMemoryZSwapMax=infinity
+MemoryLimit=infinity
+DevicePolicy=auto
+TasksAccounting=yes
+TasksMax=1
+IPAccounting=no
+IPAddressAllow=
+IPAddressDeny=
+IPIngressFilterPath=
+IPEgressFilterPath=
+DisableControllers=
+ManagedOOMSwap=auto
+ManagedOOMMemoryPressure=auto
+ManagedOOMMemoryPressureLimit=0
+ManagedOOMPreference=none
+RestrictNetworkInterfaces=~
+MemoryPressureWatch=off
+MemoryPressureThresholdUSec=200ms
+NFTSet=[unprintable]
+CoredumpReceive=no
+Environment=
+PassEnvironment=
+UnsetEnvironment=
+UMask=0022
+LimitCPU=60
+LimitCPUSoft=60
+LimitFSIZE=8388608
+LimitFSIZESoft=8388608
+LimitDATA=infinity
+LimitDATASoft=infinity
+LimitSTACK=infinity
+LimitSTACKSoft=8388608
+LimitCORE=0
+LimitCORESoft=0
+LimitRSS=infinity
+LimitRSSSoft=infinity
+LimitNOFILE=32
+LimitNOFILESoft=32
+LimitAS=536870912
+LimitASSoft=536870912
+LimitNPROC=1
+LimitNPROCSoft=1
+LimitMEMLOCK=67108864
+LimitMEMLOCKSoft=67108864
+LimitLOCKS=infinity
+LimitLOCKSSoft=infinity
+LimitSIGPENDING=62484
+LimitSIGPENDINGSoft=62484
+LimitMSGQUEUE=819200
+LimitMSGQUEUESoft=819200
+LimitNICE=0
+LimitNICESoft=0
+LimitRTPRIO=0
+LimitRTPRIOSoft=0
+LimitRTTIME=infinity
+LimitRTTIMESoft=infinity
+WorkingDirectory=
+RootDirectory=/run/dcl-fo-exploratory/fast09-t7a-root
+RootImage=
+RootImageOptions=[unprintable]
+RootHash=
+RootHashPath=
+RootHashSignature=
+RootHashSignaturePath=
+RootVerity=
+RootEphemeral=no
+ExtensionDirectories=
+ExtensionImages=
+MountImages=
+OOMScoreAdjust=0
+CoredumpFilter=0x33
+Nice=0
+IOSchedulingClass=2
+IOSchedulingPriority=4
+CPUSchedulingPolicy=0
+CPUSchedulingPriority=0
+CPUAffinity=
+CPUAffinityFromNUMA=no
+NUMAPolicy=n/a
+NUMAMask=
+TimerSlackNSec=50000
+CPUSchedulingResetOnFork=no
+NonBlocking=no
+StandardInput=null
+StandardInputFileDescriptorName=
+StandardInputData=
+StandardOutput=file
+StandardOutputFileDescriptorName=
+StandardError=file
+StandardErrorFileDescriptorName=
+TTYPath=
+TTYReset=no
+TTYVHangup=no
+TTYVTDisallocate=no
+TTYRows=[unprintable]
+TTYColumns=[unprintable]
+SyslogPriority=30
+SyslogIdentifier=
+SyslogLevelPrefix=yes
+SyslogLevel=6
+SyslogFacility=3
+LogLevelMax=-1
+LogRateLimitIntervalUSec=0
+LogRateLimitBurst=0
+LogExtraFields=
+LogNamespace=
+SecureBits=0
+CapabilityBoundingSet=
+AmbientCapabilities=
+User=dcl-r6
+Group=
+DynamicUser=no
+SetLoginEnvironment=no
+RemoveIPC=no
+SetCredential=[unprintable]
+SetCredentialEncrypted=[unprintable]
+LoadCredential=[unprintable]
+LoadCredentialEncrypted=[unprintable]
+ImportCredential=
+SupplementaryGroups=
+PAMName=
+ReadWritePaths=
+ReadOnlyPaths=/
+InaccessiblePaths=
+ExecPaths=
+NoExecPaths=
+ExecSearchPath=
+MountFlags=private
+PrivateTmp=no
+PrivateDevices=no
+ProtectClock=no
+ProtectKernelTunables=no
+ProtectKernelModules=no
+ProtectKernelLogs=no
+ProtectControlGroups=no
+PrivateNetwork=no
+PrivateUsers=no
+PrivateMounts=yes
+PrivateIPC=no
+ProtectHome=no
+ProtectSystem=no
+SameProcessGroup=no
+UtmpIdentifier=
+UtmpMode=init
+SELinuxContext=
+AppArmorProfile=
+SmackProcessLabel=
+IgnoreSIGPIPE=yes
+NoNewPrivileges=yes
+SystemCallFilter=~
+SystemCallArchitectures=
+SystemCallErrorNumber=2147483646
+SystemCallLog=~
+Personality=
+LockPersonality=no
+RestrictAddressFamilies=~
+RuntimeDirectoryPreserve=no
+RuntimeDirectoryMode=0755
+RuntimeDirectory=
+StateDirectoryMode=0755
+StateDirectory=
+CacheDirectoryMode=0755
+CacheDirectory=
+LogsDirectoryMode=0755
+LogsDirectory=
+ConfigurationDirectoryMode=0755
+ConfigurationDirectory=
+TimeoutCleanUSec=infinity
+MemoryDenyWriteExecute=no
+RestrictRealtime=no
+RestrictSUIDSGID=no
+RestrictNamespaces=no
+RestrictFileSystems=~
+BindPaths=/run/dcl-fo-exploratory/fast09-t7a-work:/run/dcl-fo-exploratory/fast09-t7a-work
+BindReadOnlyPaths=/usr:/usr /proc:/proc /sys/fs/cgroup:/sys/fs/cgroup /dev/null:/dev/null /etc/ld.so.cache:/etc/ld.so.cache /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FAST-EXEC-02/src/exploratory_entry.py:/mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FAST-EXEC-02/src/exploratory_entry.py /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/inputs/F1/SMOKE_UNKNOWN.json:/mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/inputs/F1/SMOKE_UNKNOWN.json /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/inputs/F4/COST1.json:/mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/inputs/F4/COST1.json /mnt/d/毕业设计/DCL-R6-isolated-verification/ra01/src/f1_model.py:/mnt/d/毕业设计/DCL-R6-isolated-verification/ra01/src/f1_model.py
+TemporaryFileSystem=
+MountAPIVFS=no
+KeyringMode=private
+ProtectProc=default
+ProcSubset=all
+ProtectHostname=no
+MemoryKSM=no
+NetworkNamespacePath=
+IPCNamespacePath=
+RootImagePolicy=root=verity+signed+encrypted+unprotected+absent:usr=verity+signed+encrypted+unprotected+absent:home=encrypted+unprotected+absent:srv=encrypted+unprotected+absent:tmp=encrypted+unprotected+absent:var=encrypted+unprotected+absent
+MountImagePolicy=root=verity+signed+encrypted+unprotected+absent:usr=verity+signed+encrypted+unprotected+absent:home=encrypted+unprotected+absent:srv=encrypted+unprotected+absent:tmp=encrypted+unprotected+absent:var=encrypted+unprotected+absent
+ExtensionImagePolicy=root=verity+signed+encrypted+unprotected+absent:usr=verity+signed+encrypted+unprotected+absent:home=encrypted+unprotected+absent:srv=encrypted+unprotected+absent:tmp=encrypted+unprotected+absent:var=encrypted+unprotected+absent
+KillMode=control-group
+KillSignal=9
+RestartKillSignal=9
+FinalKillSignal=9
+SendSIGKILL=yes
+SendSIGHUP=no
+WatchdogSignal=6
+Id=dcl-fast09-t7a.service
+Names=dcl-fast09-t7a.service
+Following=
+Requires=sysinit.target system.slice
+Requisite=
+Wants=
+BindsTo=
+PartOf=
+Upholds=
+RequiredBy=
+RequisiteOf=
+WantedBy=
+BoundBy=
+UpheldBy=
+ConsistsOf=
+Conflicts=shutdown.target
+ConflictedBy=
+Before=shutdown.target
+After=-.mount sysinit.target system.slice "run-dcl\\x2dfo\\x2dexploratory-fast09\\x2dt7a\\x2droot.mount" basic.target
+OnSuccess=
+OnSuccessOf=
+OnFailure=
+OnFailureOf=
+Triggers=
+TriggeredBy=
+PropagatesReloadTo=
+ReloadPropagatedFrom=
+PropagatesStopTo=
+StopPropagatedFrom=
+JoinsNamespaceOf=
+SliceOf=
+RequiresMountsFor=/run/dcl-fo-exploratory/fast09-t7a-root
+Documentation=
+Description=/bin/sh -c "kill -STOP \"\$\$\" || exit 47; exec \"\$@\"" sh /usr/bin/python3.12 -I -S -B -c "import base64, errno, hashlib, json, os, resource, stat, sys\nfrom pathlib import Path\n\nwork = Path(sys.argv[1])\nboot = sys.argv[2]\nparent_ns = sys.argv[3]\nprojects = tuple(zip(sys.argv[4::2], sys.argv[5::2]))\nraw_mountinfo = Path(\"/proc/self/mountinfo\").read_bytes()\nrows = [line.split() for line in raw_mountinfo.decode().splitlines()]\nroot_mounts = [r for r in rows if r[4] == \"/\"]\nwork_mounts = [r for r in rows if r[4] == str(work)]\noutside = [r for r in rows if r[4] != str(work) and \"ro\" not in r[5].split(\",\")]\nrw_outside = [r for r in rows if r[4] != str(work) and \"rw\" in r[5].split(\",\")]\n\ndef sha(p):\n    return hashlib.sha256(Path(p).read_bytes()).hexdigest()\n\nfs = work.stat()\nspace = os.statvfs(work)\nstreams = {}\nfor fd, name in ((1, \"stdout.raw\"), (2, \"stderr.raw\")):\n    opened = os.fstat(fd)\n    named = (work / name).lstat()\n    streams[name] = (stat.S_ISREG(opened.st_mode) and not stat.S_ISLNK(named.st_mode)\n                     and opened.st_nlink == 1 and opened.st_size == 0\n                     and opened.st_uid == 999\n                     and (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino))\nfresh = set(os.listdir(work)) == {\"stdout.raw\", \"stderr.raw\"}\nwrite_error = None\nwritten = False\nmarker = work / \"t1-canary\"\ntry:\n    with marker.open(\"xb\") as f:\n        f.write(b\"FAST-EXEC-08 T1 write proof\\n\")\n        f.flush()\n        os.fsync(f.fileno())\n    written = marker.read_bytes() == b\"FAST-EXEC-08 T1 write proof\\n\"\n    marker.unlink()\nexcept OSError as error:\n    write_error = {\"errno\": error.errno, \"message\": str(error)}\npath = Path(\"/proc/self/cgroup\").read_text().strip().split(\"::\", 1)[1]\ncg = Path(\"/sys/fs/cgroup\") / path.lstrip(\"/\")\nnames = (\"memory.max\", \"memory.swap.max\", \"memory.oom.group\", \"memory.current\", \"memory.peak\", \"memory.events\", \"pids.max\", \"pids.current\", \"cpu.max\", \"cpu.max.burst\", \"cpu.stat\", \"cgroup.events\", \"cgroup.procs\", \"cgroup.threads\")\ncv = {k: (cg/k).read_text().strip() for k in names}\nlimits = {k: resource.getrlimit(getattr(resource, \"RLIMIT_\"+k)) for k in (\"AS\",\"CPU\",\"NOFILE\",\"FSIZE\",\"NPROC\",\"CORE\")}\ncaps = dict(line.split(\":\", 1) for line in Path(\"/proc/self/status\").read_text().splitlines() if \":\" in line)\nquota, period = map(int, cv[\"cpu.max\"].split())\nnamespace = os.readlink(\"/proc/self/ns/mnt\")\nactual_boot = Path(\"/proc/sys/kernel/random/boot_id\").read_text().strip()\npstat = Path(\"/proc/self/stat\").read_text()\nticks = int(pstat[pstat.rfind(\")\") + 2:].split()[19])\ndigest_rows = [{\"path\": p, \"expected\": h, \"actual\": sha(p), \"readonly\": bool(os.statvfs(p).f_flag & os.ST_RDONLY)} for p,h in projects]\ntmpfs_type = len(work_mounts) == 1 and work_mounts[0][work_mounts[0].index(\"-\") + 1] == \"tmpfs\"\ntmpfs_writable = (tmpfs_type and \"rw\" in work_mounts[0][5].split(\",\")\n                  and not space.f_flag & os.ST_RDONLY and written and not marker.exists())\nchecks = {\n    \"worker_identity\": os.geteuid()==999 and os.getppid()==1 and actual_boot==boot and ticks>0 and namespace!=parent_ns,\n    \"root_mount_vfs_ro\": len(root_mounts)==1 and \"ro\" in root_mounts[0][5].split(\",\") and bool(os.statvfs(\"/\").f_flag & os.ST_RDONLY),\n    \"frozen_mount_predicate\": tmpfs_type and not outside,\n    \"tmpfs_writable\": tmpfs_writable,\n    \"tmpfs_bounds_owner\": 0<space.f_blocks*space.f_frsize<=33554432 and 0<space.f_files<=64 and fs.st_uid==999 and stat.S_IMODE(fs.st_mode)==0o700 and work.resolve()==work,\n    \"input_and_source_readonly\": bool(digest_rows) and all(x[\"expected\"]==x[\"actual\"] and x[\"readonly\"] for x in digest_rows),\n    \"outer_authority_and_cgroup_readonly\": bool(os.statvfs(work.parent).f_flag & os.ST_RDONLY and os.statvfs(cg).f_flag & os.ST_RDONLY),\n    \"streams\": fresh and all(streams.values()),\n    \"null_stdin\": stat.S_ISCHR(os.fstat(0).st_mode) and os.fstat(0).st_rdev == os.stat(\"/dev/null\").st_rdev,\n    \"memory\": int(cv[\"memory.max\"])<=536870912 and cv[\"memory.swap.max\"]==\"0\" and cv[\"memory.oom.group\"]==\"1\",\n    \"single_process_thread\": cv[\"pids.max\"]==\"1\" and cv[\"cgroup.procs\"]==str(os.getpid()) and cv[\"cgroup.threads\"]==str(os.getpid()),\n    \"cpu\": 0<quota<=period and cv[\"cpu.max.burst\"]==\"0\",\n    \"rlimits\": all(0<=limits[k][0]<=limits[k][1]<=v for k,v in {\"AS\":536870912,\"CPU\":60,\"NOFILE\":32,\"FSIZE\":8388608,\"NPROC\":1,\"CORE\":0}.items()),\n    \"no_privilege\": caps[\"NoNewPrivs\"].strip()==\"1\" and int(caps[\"CapEff\"].strip(),16)==0 and int(caps[\"CapPrm\"].strip(),16)==0,\n}\nprint(json.dumps({\"mountinfo_base64\":base64.b64encode(raw_mountinfo).decode(), \"checks\":checks, \"rw_outside\":rw_outside,\"non_ro_outside\":outside,\"work_mounts\":work_mounts,\"root_mounts\":root_mounts,\"bytes\":space.f_blocks*space.f_frsize,\"inodes\":space.f_files,\"write_error\":write_error,\"work_actual_write\":written,\"pid\":os.getpid(),\"ppid\":os.getppid(),\"uid\":os.geteuid(),\"start_ticks\":ticks,\"boot_id\":actual_boot,\"mnt_namespace\":namespace,\"manager_mnt_namespace\":parent_ns,\"cgroup\":path,\"cgroup_device\":cg.stat().st_dev,\"cgroup_inode\":cg.stat().st_ino,\"cgroup_values\":cv,\"limits\":limits,\"stream_bindings\":streams,\"pinned_readbacks\":digest_rows}),flush=True)\nprint(\"fast09-t7a-stderr-sentinel\",file=sys.stderr,flush=True)\nsys.exit(0 if all(checks.values()) else 21)" /run/dcl-fo-exploratory/fast09-t7a-work ecf791e5-361a-4be5-b2ac-ef75247628c7 "mnt:[4026532219]" /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FAST-EXEC-02/src/exploratory_entry.py e22b933c878c4fae9a57dd8f0f96fdcfbd2c552ac583fece302cc5ab8b7c1675 /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/inputs/F1/SMOKE_UNKNOWN.json 6a3e2477c1ef971c3a5be12f97c0a222dd2f9abf1527d19a6bade27bb4809181 /mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/inputs/F4/COST1.json 4937e61aefcd8522991fee5c2487d8011850795158b56b5078d392810b33488c /mnt/d/毕业设计/DCL-R6-isolated-verification/ra01/src/f1_model.py 5669c8486d00f56085ef1a69ad7b40c3fc328bd41ae1a8424f1cd68018911d35
+AccessSELinuxContext=
+LoadState=loaded
+ActiveState=active
+FreezerState=running
+SubState=exited
+FragmentPath=/run/systemd/transient/dcl-fast09-t7a.service
+SourcePath=
+DropInPaths=
+UnitFileState=transient
+UnitFilePreset=enabled
+StateChangeTimestamp=Wed 2026-11-18 11:20:24 CST
+StateChangeTimestampMonotonic=88925835
+InactiveExitTimestamp=Wed 2026-11-18 11:20:23 CST
+InactiveExitTimestampMonotonic=88765914
+ActiveEnterTimestamp=Wed 2026-11-18 11:20:23 CST
+ActiveEnterTimestampMonotonic=88802332
+ActiveExitTimestamp=
+ActiveExitTimestampMonotonic=0
+InactiveEnterTimestamp=
+InactiveEnterTimestampMonotonic=0
+CanStart=yes
+CanStop=yes
+CanReload=no
+CanIsolate=no
+CanClean=
+CanFreeze=yes
+Job=
+StopWhenUnneeded=no
+RefuseManualStart=no
+RefuseManualStop=no
+AllowIsolate=no
+DefaultDependencies=yes
+SurviveFinalKillSignal=no
+OnSuccessJobMode=fail
+OnFailureJobMode=replace
+IgnoreOnIsolate=no
+NeedDaemonReload=no
+Markers=
+JobTimeoutUSec=infinity
+JobRunningTimeoutUSec=infinity
+JobTimeoutAction=none
+JobTimeoutRebootArgument=
+ConditionResult=yes
+AssertResult=yes
+ConditionTimestamp=Wed 2026-11-18 11:20:23 CST
+ConditionTimestampMonotonic=88721304
+AssertTimestamp=Wed 2026-11-18 11:20:23 CST
+AssertTimestampMonotonic=88721305
+Conditions=[unprintable]
+Asserts=[unprintable]
+LoadError=
+Transient=yes
+Perpetual=no
+StartLimitIntervalUSec=10s
+StartLimitBurst=5
+StartLimitAction=none
+FailureAction=none
+FailureActionExitStatus=[not set]
+SuccessAction=none
+SuccessActionExitStatus=[not set]
+RebootArgument=
+InvocationID=14c43d75ff174415aadd29001f9568e7
+CollectMode=inactive
+Refs=
+ActivationDetails=[unprintable]

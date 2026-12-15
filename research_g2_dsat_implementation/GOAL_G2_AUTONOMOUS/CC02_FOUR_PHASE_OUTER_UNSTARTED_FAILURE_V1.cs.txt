@@ -1,0 +1,57 @@
+using System;
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.IO;
+using System.Security.Cryptography;
+
+internal sealed class CC02OuterUnstartedFailureV1
+{
+    internal const int RecordBytes=128;
+    internal readonly FileStream Original;
+    internal readonly CC02ArmedSourceEnvelopeV4.Meter Accounting;
+    readonly CC02SealIoCustodyV1 io;
+
+    CC02OuterUnstartedFailureV1(FileStream original,long deadline,int stage,byte[] expectedPackage)
+    {
+        Original=original;
+        Accounting=new CC02ArmedSourceEnvelopeV4.Meter(deadline);
+        byte[] record=new byte[RecordBytes];
+
+        // The bounded observation is reserved before the original handle is lent.
+        Accounting.Operation();
+        io=CC02SealIoCustodyV1.BeginSteps(original.SafeFileHandle,deadline,lease=>{
+            Accounting.Read(8);
+            if(RandomAccess.GetLength(lease)!=0)throw new InvalidOperationException("UNSTARTED_MASTER_NOT_EMPTY");
+            var fileId=CC02ArmedSourceEnvelopeV4.FileId(Accounting,lease);
+            var epoch=CC02OuterTerminalWitnessV6.OuterEpoch.Capture(Accounting);
+            "CC02NS01"u8.CopyTo(record);
+            BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(8),1);
+            BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(12),stage);
+            BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(16),epoch.Pid);
+            BinaryPrimitives.WriteInt64LittleEndian(record.AsSpan(24),epoch.Created);
+            fileId.CopyTo(record,32);
+            expectedPackage.CopyTo(record,56);
+            BinaryPrimitives.WriteInt64LittleEndian(record.AsSpan(88),Stopwatch.GetTimestamp());
+            SHA256.HashData(record.AsSpan(0,96),record.AsSpan(96));
+            Accounting.Write(record.Length);
+            RandomAccess.Write(lease,record,0);
+        },lease=>{
+            Accounting.Operation();
+            RandomAccess.FlushToDisk(lease);
+            var returned=new byte[RecordBytes];
+            Accounting.Read(returned.Length);
+            if(RandomAccess.Read(lease,returned,0)!=returned.Length||!returned.AsSpan().SequenceEqual(record))
+                throw new InvalidOperationException("UNSTARTED_MASTER_READBACK_UNKNOWN");
+        });
+    }
+
+    internal static CC02OuterUnstartedFailureV1 Begin(CC02ArmedSourceEnvelopeV4.FreshMaster claim,
+        long deadline,int stage,byte[] expectedPackage)
+    {
+        if(stage is not (1 or 2)||expectedPackage?.Length!=32||expectedPackage.AsSpan().IndexOfAnyExcept((byte)0)<0||
+            Stopwatch.GetTimestamp()>=deadline||!claim.TryClaimUnstartedFailure(out var original))return null;
+        return new CC02OuterUnstartedFailureV1(original,deadline,stage,(byte[])expectedPackage.Clone());
+    }
+
+    internal CC02SealIoCustodyV1.Observation ObserveOnce()=>io.ObserveOnce();
+}

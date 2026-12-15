@@ -1,0 +1,134 @@
+$ErrorActionPreference = 'Stop'
+$root = (Get-Location).ProviderPath
+$receiver = [IO.File]::ReadAllText((Join-Path $root 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V8.ps1'))
+$entry = [IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V13.cs'))
+$syntaxTokens = $null
+$parseErrors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseInput($receiver, [ref]$syntaxTokens, [ref]$parseErrors)
+if ($parseErrors.Count -ne 0) { throw 'Receiver syntax rejected' }
+$match = [regex]::Match($receiver, '(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@')
+if (-not $match.Success) { throw 'Receiver assembly source missing' }
+$receiverCode = $match.Groups[1].Value
+$receiverClass = $receiverCode.IndexOf('public static class CC02RunReceiverV8', [StringComparison]::Ordinal)
+$entryClass = $entry.IndexOf('internal static class CC02FourPhaseEntryV13', [StringComparison]::Ordinal)
+if ($receiverClass -lt 0 -or $entryClass -lt 0) { throw 'Expected compiled types missing' }
+$imports = (($receiverCode.Substring(0,$receiverClass) + $entry.Substring(0,$entryClass)) -split '\r?\n' |
+    Where-Object { $_ -match '^using ' } | Sort-Object -Unique) -join "`n"
+$testSource = @'
+public static class CC02PositionalReceiptEvidence
+{
+    const int Tail = 16384;
+    const int FirstSibling = 15360;
+    const int OriginalLength = Tail + 23;
+
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool SetFilePointerEx(SafeFileHandle file, long offset, out long actual, uint method);
+
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind, [Out] byte[] bytes, int count);
+
+    static void Need(bool ok, string condition) { if (!ok) throw new InvalidOperationException(condition); }
+    static string Sha(ReadOnlySpan<byte> bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+    static byte[] Identity(SafeFileHandle file)
+    {
+        var identity = new byte[24];
+        if (!GetFileInformationByHandleEx(file, 18, identity, identity.Length))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return identity;
+    }
+
+    static object Observe(string mode, int width, int cursor)
+    {
+        string path = Path.Combine(Path.GetTempPath(), "cc02-public-positional-" + Guid.NewGuid().ToString("N"));
+        object evidence;
+        using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1,
+            FileOptions.WriteThrough | FileOptions.DeleteOnClose))
+        {
+            byte[] original = new byte[OriginalLength];
+            original.AsSpan(0, FirstSibling).Fill(0x22);
+            original.AsSpan(FirstSibling, Tail - FirstSibling).Fill(0x31);
+            original.AsSpan(Tail).Fill(0x45);
+            file.Write(original);
+            file.Flush(true);
+            file.Position = cursor;
+            var handle = file.SafeFileHandle;
+            byte[] identity = Identity(handle);
+            if (!SetFilePointerEx(handle, cursor, out long observedCursor, 0))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            Need(observedCursor == cursor, "ORIGINAL_POSITION");
+
+            var payload = new byte[width];
+            for (int index = 0; index < width; index++) payload[index] = (byte)(0x5D + index % 23);
+            string issue = null;
+            if (mode == "old")
+            {
+                file.Write(payload);
+                file.Flush(true);
+            }
+            else
+            {
+                try { CC02RunReceiverV8.SealReceipt(handle, payload); }
+                catch (InvalidOperationException e) when (e.Message == "INDEPENDENT_RECEIPT_WIDTH") { issue = e.Message; }
+            }
+
+            long afterLength = RandomAccess.GetLength(handle);
+            bool sameIdentity = identity.AsSpan().SequenceEqual(Identity(handle));
+            Need(sameIdentity && afterLength <= 30000, "ORIGINAL_OBJECT_REQUIRED");
+            var observed = new byte[afterLength];
+            Need(RandomAccess.Read(handle, observed, 0) == observed.Length, "SAME_HANDLE_FULL_READBACK");
+            bool submittedAtZero = observed.AsSpan(0, width).SequenceEqual(payload);
+            bool remainingExact = observed.AsSpan(width).SequenceEqual(original.AsSpan(width));
+            bool siblingExact = observed.AsSpan(FirstSibling, Tail - FirstSibling).SequenceEqual(original.AsSpan(FirstSibling, Tail - FirstSibling));
+            bool tailExact = afterLength >= OriginalLength && observed.AsSpan(Tail, 23).SequenceEqual(original.AsSpan(Tail));
+            if (mode == "old")
+            {
+                Need(issue == null && !submittedAtZero && !siblingExact && !tailExact && afterLength == cursor + width &&
+                    observed.AsSpan(cursor, width).SequenceEqual(payload), "SEQUENTIAL_CONTROL");
+            }
+            else if (mode == "rejected")
+            {
+                Need(issue == "INDEPENDENT_RECEIPT_WIDTH" && observed.AsSpan().SequenceEqual(original), "REJECT_BEFORE_MUTATION");
+            }
+            else
+            {
+                Need(issue == null && afterLength == OriginalLength && submittedAtZero && remainingExact && siblingExact && tailExact,
+                    "POSITIONAL_RECEIPT_AND_SIBLING_BYTES");
+            }
+
+            evidence = new { mode, width, observedCursor, sameIdentity, volumeFileId = Convert.ToHexString(identity),
+                afterLength, submittedAtZero, remainingExact, siblingExact, tailExact, issue,
+                payloadSha256 = Sha(payload), zeroOffsetReadSha256 = Sha(observed.AsSpan(0, width)),
+                isolatedSameHandleReadbackRequests = 1, isolatedSameHandleReadbackBytes = observed.Length };
+        }
+        Need(!File.Exists(path), "OWNED_TEMP_OBJECT_CLEANUP");
+        return evidence;
+    }
+
+    public static string Run()
+    {
+        var cases = new[] { Observe("old", 12768, 15360), Observe("positioned", 12768, 15360),
+            Observe("positioned", 984, 16407), Observe("rejected", 983, 15360), Observe("rejected", 12769, 15360) };
+        bool rejected = false;
+        using (var scope = JsonDocument.Parse("{\"budget\":{\"workCalls\":891,\"workRead\":1,\"tailCalls\":118,\"tailRead\":1,\"peakProcesses\":3,\"peakHandles\":1,\"namedBufferBytes\":1,\"workWrite\":1,\"tailWrite\":1,\"persistBytes\":1,\"peakWorkingSet\":1,\"peakPrivateCommit\":1,\"combinedProofComplete\":false},\"jointAdmissionSha256\":\"" + new string('0',64) + "\"}"))
+        {
+            var guard = typeof(CC02FourPhaseEntryV13).GetMethod("CheckGuard", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            try { guard.Invoke(null, new object[]{scope.RootElement}); }
+            catch (System.Reflection.TargetInvocationException e) when (e.InnerException?.Message == "COMBINED_EXECUTION_GATE")
+            { rejected = true; }
+        }
+        Need(rejected, "JOINT_GATE_REQUIRED");
+        return JsonSerializer.Serialize(new { schema = "cc02-positional-receipt-public-v1", cases, incompleteJointGateRejected = rejected,
+            compiledReceiverAndEntry = true, parsedReceiver = true, ownedPublicFilesCleaned = true,
+            fourPhaseStarts = 0, credentialReads = 0, protectedWrites = 0 });
+    }
+}
+'@
+Add-Type -TypeDefinition ($imports + "`n" + $receiverCode.Substring($receiverClass) + "`n" + $entry.Substring($entryClass) + "`n" + $testSource)
+$result = [CC02PositionalReceiptEvidence]::Run()
+$evidence = Join-Path $root 'CC02_FOUR_PHASE_POSITIONAL_RECEIPT_ACTUAL_V1.json'
+$encoding = [Text.UTF8Encoding]::new($false, $true)
+$bytes = $encoding.GetBytes($result + "`n")
+$output = [IO.FileStream]::new($evidence, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+try { $output.Write($bytes); $output.Flush($true) } finally { $output.Dispose() }
+$result

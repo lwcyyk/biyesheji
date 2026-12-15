@@ -1,0 +1,177 @@
+"""Register the manager-created original observer over a dedicated control channel."""
+
+import ctypes
+from ctypes import wintypes
+import json
+from pathlib import Path
+
+
+ACTION = "register_observer_original"
+QUERY_WAIT = 0x101000
+BIRTH_FIELDS = {"pid", "created", "exited", "image", "in_job"}
+BOUND = "AUTHORITY_OBSERVER_ORIGINAL_BOUND"
+
+
+def require(ok, issue):
+    if not ok:
+        raise ValueError(issue)
+
+
+def valid_endpoint(name):
+    prefix = r"\\.\pipe\g2-native-authority-v670-"
+    return (type(name) is str and name.startswith(prefix) and len(name) == len(prefix) + 32
+            and all(char in "0123456789abcdef" for char in name[len(prefix):]))
+
+
+def live_shape(birth):
+    return (type(birth) is dict and set(birth) == BIRTH_FIELDS
+            and type(birth["pid"]) is int and birth["pid"] > 0
+            and type(birth["created"]) is int and birth["created"] > 0
+            and type(birth["exited"]) is int and birth["exited"] == 0
+            and type(birth["in_job"]) is bool and type(birth["image"]) is str
+            and 0 < len(birth["image"]) <= 511)
+
+
+def verify_original(api, original, birth):
+    require(live_shape(birth), "REGISTRATION_BIRTH_SHAPE")
+    api.budget.charge("registration_original_pid", read=4)
+    pid = api.GetProcessId(original.value)
+    require(pid == birth["pid"], "REGISTRATION_ORIGINAL_PID_MISMATCH")
+    actual = api.fingerprint(original, expected_pid=pid)
+    require(actual == birth, "REGISTRATION_ORIGINAL_BIRTH_MISMATCH")
+    return actual
+
+
+def adopt_observer_original(sdk, api, held, manager_original, offered_value, observer_birth):
+    """Duplicate only query/wait rights from the retained manager's handle table."""
+    require(type(offered_value) is int and 0 < offered_value < 2**64 and live_shape(observer_birth),
+            "REGISTRATION_OFFER_SHAPE")
+    copy = wintypes.HANDLE()
+    target = api.GetCurrentProcess()
+    api.budget.charge("DuplicateHandle_registration_observer_query_wait")
+    ok = api.DuplicateHandle(manager_original.value, offered_value, target,
+                             ctypes.byref(copy), QUERY_WAIT, False, 0)
+    if not ok and copy.value:
+        api.budget.retained.append(copy)
+        raise sdk.HostUnknown("REGISTRATION_DUPLICATE_RETURN_UNKNOWN")
+    api.win(ok, "registration observer query/wait original")
+    original = sdk.OwnedHandle(api, copy.value, "registered_observer_original")
+    try:
+        verify_original(api, original, observer_birth)
+    except BaseException:
+        original.close(tail=True)
+        raise
+    return held.enter_context(original)
+
+
+class ObserverRegistrationClient:
+    """The manager consumes one control exchange before it may resume the observer."""
+
+    def __init__(self, channel):
+        require(channel.phase == "manifest_ref" and channel.sequence == 0,
+                "REGISTRATION_REQUIRES_UNUSED_CONTROL_CHANNEL")
+        self.channel = channel
+        channel.phase = ACTION
+
+    def __call__(self, *, authority_original, authority_control, observer_original,
+                 observer_birth, endpoint, deadline_ns):
+        channel = self.channel
+        require(authority_original is channel.authority and authority_control is channel.pipe
+                and valid_endpoint(endpoint), "REGISTRATION_CONTROL_CHANNEL_OR_ENDPOINT")
+        verify_original(channel.api, observer_original, observer_birth)
+        return channel.exchange(ACTION, None,
+                                {"endpoint": endpoint, "observer_handle": observer_original.value,
+                                 "observer_birth": observer_birth}, deadline_ns)
+
+
+class _RegistrationExchange:
+    """Use the retained original manager and keep the registered observer for V647."""
+
+    def __init__(self, transport, held, authority_birth, endpoint, observer_image):
+        require(valid_endpoint(endpoint) and live_shape(authority_birth)
+                and live_shape(transport.birth)
+                and transport.birth["pid"] != authority_birth["pid"],
+                "REGISTRATION_SERVER_QUALIFIED_ORIGINALS")
+        self.transport = transport
+        self.held = held
+        self.authority_birth = authority_birth.copy()
+        self.own = wintypes.HANDLE(transport.api.GetCurrentProcess())
+        self.endpoint = endpoint
+        self.observer_image = Path(observer_image)
+        self.observer = None
+        self.observer_birth = None
+        self.receipt_written = False
+        self.spent = False
+
+    def verify_manager(self):
+        transport = self.transport
+        api = transport.api
+        peer = wintypes.DWORD()
+        api.budget.charge("registration_control_manager_pid", read=4)
+        api.win(api.GetNamedPipeClientProcessId(transport.pipe.value, ctypes.byref(peer)),
+                "registration control client")
+        require(peer.value == transport.birth["pid"], "REGISTRATION_CONTROL_CLIENT_MISMATCH")
+        verify_original(api, transport.authority, transport.birth)
+        mode = wintypes.DWORD()
+        api.budget.charge("registration_control_pipe_mode", read=4)
+        api.win(transport.pipe_state(transport.pipe.value, ctypes.byref(mode), None, None, None, None, 0),
+                "registration control pipe mode")
+        require(mode.value & 3 == 1, "REGISTRATION_CONTROL_PIPE_NOT_NOWAIT")
+
+    def _serve_once(self, deadline, observer_allowed):
+        require(not self.spent, "REGISTRATION_ALREADY_SPENT")
+        self.spent = True
+        transport = self.transport
+        transport.check_time(deadline)
+        self.verify_manager()
+        verify_original(transport.api, self.own, self.authority_birth)
+        transport.polls_left = transport.maximum_polls
+        transport.bytes_left = transport.maximum_request
+        width = int.from_bytes(transport.read_exact(4, deadline), "little")
+        require(0 < width <= transport.maximum_request - 4, "REGISTRATION_REQUEST_WIDTH")
+        raw = transport.read_exact(width, deadline)
+        request = json.loads(raw)
+        require(type(request) is dict and transport.sdk.canonical(request) == raw
+                and request.get("action") == ACTION and type(request.get("sequence")) is int
+                and request["sequence"] == 1, "REGISTRATION_REQUEST")
+        offer = request.get("value")
+        require(type(offer) is dict and set(offer) == {"endpoint", "observer_handle", "observer_birth"}
+                and offer["endpoint"] == self.endpoint, "REGISTRATION_OFFER_DOMAIN")
+        birth = offer["observer_birth"]
+        require(live_shape(birth) and observer_allowed(birth) and Path(birth["image"]) == self.observer_image
+                and birth["pid"] not in (transport.birth["pid"], self.authority_birth["pid"]),
+                "REGISTRATION_OBSERVER_QUALIFIED_BIRTH")
+        transport.check_time(deadline)
+        self.verify_manager()
+        self.observer = adopt_observer_original(transport.sdk, transport.api, self.held, transport.authority,
+                                                offer["observer_handle"], birth)
+        self.observer_birth = birth.copy()
+        receipt = {"state": BOUND, "observer_birth": birth,
+                   "authority_birth": self.authority_birth, "endpoint": self.endpoint}
+        response = transport.sdk.bounded_canonical(
+            {"action": ACTION, "sequence": 1, "status": "CONFIRMED", "value": receipt},
+            min(transport.maximum_response, transport.sdk.MAX_RECORD - 4))
+        transport.check_time(deadline)
+        self.verify_manager()
+        transport.api.write(transport.pipe, len(response).to_bytes(4, "little") + response)
+        self.receipt_written = True
+        return receipt
+
+    def original_for_reference_exchange(self):
+        require(self.receipt_written and self.observer is not None, "REGISTRATION_REFERENCE_NOT_READY")
+        birth = verify_original(self.transport.api, self.observer, self.observer_birth)
+        return self.observer, birth
+
+
+
+class ObserverRegistrationServer(_RegistrationExchange):
+    """Register only the admitted process instances outside any Windows Job."""
+
+    def __init__(self, transport, held, authority_birth, endpoint, observer_image):
+        require(live_shape(authority_birth) and not authority_birth["in_job"]
+                and live_shape(transport.birth) and not transport.birth["in_job"],
+                "REGISTRATION_SERVER_QUALIFIED_ORIGINALS")
+        super().__init__(transport, held, authority_birth, endpoint, observer_image)
+
+    def serve(self, deadline):
+        return self._serve_once(deadline, lambda birth: not birth["in_job"])

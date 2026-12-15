@@ -1,0 +1,9 @@
+# Process-local DLL search and the existing Python runtime object
+
+An elevated observer set and read back its own DLL search directory, created the workspace dynamic keeper with a non-matching argument, and restored its setting. In this one inherited-Job run, the child's loader selected the existing protected Python-directory `VCRUNTIME140.dll`: path, volume/File ID, length and SHA-256 matched the earlier protected object. The observer and child reached original-process terminal; the child exited 2 before the keeper body, and stdout/stderr reached EOF.
+
+A separate directory readback matched the historical protected directory identity and DACL, and its seven top-level names remained unchanged. No file was added to the Python runtime directory. The previous loader sample included apphelp while this sample did not; that observed difference is not deducted from the formal source account.
+
+The existing ten-provider S reuse catalog does not contain the protected Python VCRUNTIME. S would still fully read it through the original fallback if the formal catalog path were reached. If the early holder also must hash this object before use, the additional 124,545-byte request retains the prior conditional **109,060-byte gap** unless a valid transfer or another offset is established. If one already-accounted read can be transferred without any new source-body request, the arithmetic-only room is 15,485 bytes before other new costs. Actual formal overrun remains UNKNOWN.
+
+An eleven-provider vector would require 22 provider handles, a 37-handle Entry→Root vector, 51 Root arguments and 42 S arguments; two 12-bit role masks occupy all 24 bits below the existing tag. These are shape calculations, not an implementation or budget proof. Actual no-Job loader behavior, resetting inherited search state before later roles, issuer authority, eleven-object custody, all failure paths and full B-H/R1-R8 remain open. Formal Native starts 0, quota 1.

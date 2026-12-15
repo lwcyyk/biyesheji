@@ -1,0 +1,147 @@
+"""AST and extracted in-memory checks. Never import or run candidate modules."""
+from pathlib import Path
+import ast
+import ctypes
+import hashlib
+import json
+import threading
+import time
+import types
+
+BASE = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+DRAFT = BASE / "R56_ROOT_QUALIFICATION_V1_SOURCE"
+PROJECT = Path(r"D:\毕业设计\auth-lifecycle")
+checks = []
+
+
+def need(value, code):
+    if not value:
+        raise RuntimeError(code)
+
+
+def member(tree, name):
+    return next(n for n in tree.body if getattr(n, "name", None) == name)
+
+
+def same(a, b):
+    return ast.dump(a, include_attributes=False) == ast.dump(b, include_attributes=False)
+
+
+def extract(node, namespace):
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])),
+                 "<extracted in-memory checker>", "exec"), namespace)
+    return namespace[node.name]
+
+
+trees = {p.name: ast.parse(p.read_bytes()) for p in DRAFT.glob("*.py")}
+need(set(trees) == {"root_provider.py", "trusted_h.py", "targeted_validator.py"}, "EXACT_THREE")
+for tree in trees.values():
+    need(not any(isinstance(n, (ast.Import, ast.ImportFrom)) for n in tree.body), "NO_IMPORT_TIME_IMPORT")
+checks.append("three candidate sources parse; imports and execution stay behind explicit entries")
+
+old_l = ast.parse((PROJECT / "tests/test_r51_driver_main_fault_contract.py").read_bytes())
+old_h = ast.parse((PROJECT / "scripts/run_r53_local_main_host.py").read_bytes())
+names = ["Subject", "independent_oracle", "exercise", "protocol_confirmed", "variant_ids",
+         "worker_io_guard", "run_worker"] + ["case_T%02d" % n for n in range(1, 15)]
+for name in names:
+    need(same(member(old_l, name), member(trees["targeted_validator.py"], name)), "ORACLE_AST_" + name)
+for name in ("admit", "validate_inner_and_costs"):
+    need(same(member(old_h, name), member(trees["trusted_h.py"], name)), "H_GATE_AST_" + name)
+for name in ("CASE_VARIANTS", "SUBJECT_CAPS", "SUITE_CAPS"):
+    def value(tree):
+        return next(n.value for n in tree.body if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == name for t in n.targets))
+    need(same(value(old_l), value(trees["targeted_validator.py"])), "MATRIX_OR_CAPS")
+checks.append("21 original Oracle/Subject/case nodes, matrix/caps and both H admission functions retain AST")
+
+snapshot = ast.parse((BASE / "R56_BOOTSTRAP_COMPONENT_V1/H_SOURCE_AT_ACTUAL_V1.py.bin").read_bytes())
+need(same(member(snapshot, "read_root_digest"), member(trees["trusted_h.py"], "read_root_digest")), "ACTUAL_DIGEST_BODY")
+snapshot = ast.parse((BASE / "R56_ATOMIC_DIRECTORY_COMPONENT_V2/SOURCE_AT_ACTUAL_V2.py.bin").read_bytes())
+need(same(member(member(snapshot, "Protection"), "atomic_directory"),
+          member(member(trees["root_provider.py"], "Protection"), "atomic_directory")), "ACTUAL_NT_BODY")
+checks.append("actual Py312 bootstrap and corrected NtCreateFile component bodies match current AST")
+
+
+class Budget:
+    read_deadline = hard_deadline = 1e100
+    limits = {"raw_stream_bytes": 65536, "handles": 16}
+    def __init__(self):
+        self.used = {k: 0 for k in ("io", "win32", "read_bytes", "payload")}
+    def take(self, name, amount=1):
+        self.used[name] += amount
+    def io_admit(self, operation):
+        pass
+
+
+for name in ("trusted_h.py", "targeted_validator.py"):
+    namespace = {"ctypes": ctypes, "time": time, "require": need,
+                 "IO_STATE": {"read_bytes": 0}, "PRE_IO": {"read_bytes": 0}}
+    native = member(trees[name], "Native")
+    drain = extract(member(native, "drain"), namespace)
+    class Reader:
+        def __init__(self):
+            self.budget, self.stream_eof, self.stream_requests, self.step = Budget(), {}, {}, 0
+        def call(self, name, h, a, b, c, available, d, **kw):
+            self.step += 1
+            available._obj.value = 0 if self.step == 1 else 3
+            return (0, 109) if self.step == 3 else (1, 0)
+        def good(self, name, handle, data, amount, count, last, **kw):
+            ctypes.memmove(data, b"abc", 3)
+            count._obj.value = 3
+            return 1
+    r, body = Reader(), bytearray()
+    need(drain(r, 4, body) is True and not r.stream_eof, "TEMP_EMPTY")
+    need(drain(r, 4, body) is True and body == b"abc", "ACTUAL_PREFIX")
+    need(drain(r, 4, body) is False and r.stream_eof[4], "EXPLICIT_EOF")
+    need(drain(r, 4, body) is False and r.step == 3 and r.stream_requests[4] == 3, "EOF_NO_REISSUE")
+checks.append("both readers distinguish temporary empty/data/109 and charge requested bytes")
+
+tail = extract(member(trees["root_provider.py"], "final_tail"), {"time": time, "need": need})
+class Forever:
+    budget = Budget()
+    def __init__(self):
+        self.stream_eof, self.calls = {}, 0
+    def drain(self, *a, **kw):
+        self.calls += 1
+        return True
+r, state = Forever(), {"h": 1}
+for expected in ("TAIL_EOF_UNKNOWN", "PRIOR_TAIL_UNKNOWN"):
+    try:
+        tail(r, state, {"raw": bytearray()}, (("raw", "h"),))
+        raise AssertionError("accepted missing EOF")
+    except RuntimeError as error:
+        need(str(error) == expected, "TAIL_FAILURE")
+need(r.calls == 17, "ONE_FINAL_ROUND")
+checks.append("exhausted final round stays UNKNOWN with exactly 17 attempts and zero automatic refill")
+
+Bridge = extract(member(trees["root_provider.py"], "Bridge"), {"threading": threading, "need": need})
+budget, counter = Budget(), {"calls": 0, "read_bytes": 0}
+bridge = Bridge(budget, counter, types.SimpleNamespace(handles={1}), {"handles": 6})
+bridge.charge("metadata", calls=5, read=4096)
+need(counter == {"calls": 5, "read_bytes": 4096} and budget.used["io"] == budget.used["win32"] == 5,
+     "SDK_ACCOUNT_IMPORT")
+bridge.pending_remote = 4
+bridge.hold()
+try:
+    bridge.hold()
+    raise AssertionError("unreserved remote pin admitted")
+except RuntimeError as error:
+    need(str(error) == "JOINT_OWNED_HANDLES" and bridge.live_handles == 1, "REMOTE_SLOT_ACCOUNT")
+checks.append("SDK requests import into actor counters; remote ROOT directory slots occupy handle budget")
+
+root = (DRAFT / "root_provider.py").read_text("utf-8")
+need(root.index('protection.publish(ticket_path, ticket_raw)') < root.index('digest_writer.close()')
+     < root.index('native.call("ResumeThread"'), "PRE_RESUME_ORDER")
+need(root.index('protection.pin_source(manifest_pin)') < root.index('h = loaded(hraw'), "NO_UNQUALIFIED_H_EXEC")
+need(root.index('ROOT_ENTRY_PROOF_BINDING') < root.index('h = loaded(hraw'), "ENTRY_BEFORE_H_EXEC")
+for name, fn in (("trusted_h.py", "reap_and_close"), ("targeted_validator.py", "launcher_cleanup")):
+    source = ast.unparse(member(trees[name], fn))
+    need(source.index("unused_child_ends") < source.index(".final_tail") < source.rindex("for handle in tuple"),
+         "END_CLOSE_TAIL_READER_CLOSE")
+checks.append("source ordering: protected authority before H code; digest close before resume; unused ends before tail")
+
+leaf_sha = hashlib.sha256((DRAFT / "targeted_validator.py").read_bytes()).hexdigest()
+need('VALIDATOR_SHA = "' + leaf_sha + '"' in (DRAFT / "trusted_h.py").read_text("utf-8"), "LEAF_HASH_LINK")
+print(json.dumps({"schema": "r56-successor-source-static-check/1", "checks": checks,
+    "status": "PASS", "candidate_module_imports": 0, "formal_Native_runs": 0,
+    "formal_business_regression_runs": 0}, ensure_ascii=False))

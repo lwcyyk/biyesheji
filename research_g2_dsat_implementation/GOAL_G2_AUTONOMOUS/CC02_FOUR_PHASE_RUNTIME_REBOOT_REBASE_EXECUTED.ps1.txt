@@ -1,0 +1,97 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Read-Json([string]$leaf){Get-Content -Raw -LiteralPath $leaf|ConvertFrom-Json -AsHashtable}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+function Write-New([string]$leaf,[byte[]]$bytes){
+    $f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($bytes);$f.Flush($true)}finally{$f.Dispose()}
+}
+$code=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_OFFLINE_INDIVIDUAL_RUNTIME_TRUST_EXECUTED.ps1.txt'),$enc)
+$i=$code.IndexOf('Add-Type -TypeDefinition')
+$j=$code.IndexOf('$old=Read-Json ')
+if($i -lt 0 -or $j -le $i){throw 'Previously verified WinTrust helper boundary'}
+. ([ScriptBlock]::Create($code.Substring($i,$j-$i)))
+$old=Read-Json 'CC02_FOUR_PHASE_HOSTED_RUNNER_DEPENDENCY_ROOT_ACTUAL_V1.json'
+$legacy=$old.installedPackage.installLocation
+$oldEngine=Join-Path $legacy 'dependencies\native\powershell'
+$present=$PSHOME
+$image=[Environment]::ProcessPath
+$sma=[System.Management.Automation.PowerShell].Assembly
+$pkg=@(Get-AppxPackage -Name 'OpenAI.CodexPrimaryRuntime*'|Where-Object {
+    $_.InstallLocation -and $image.StartsWith($_.InstallLocation+'\',[StringComparison]::OrdinalIgnoreCase)
+})
+if($pkg.Count -ne 1 -or $legacy -ceq $pkg[0].InstallLocation -or
+    $present -cne (Join-Path $pkg[0].InstallLocation 'dependencies\native\powershell') -or
+    $sma.Location -cne (Join-Path $present 'System.Management.Automation.dll')){
+    throw 'Actual live installed package scope'
+}
+$currentTpa=[string][AppContext]::GetData('TRUSTED_PLATFORM_ASSEMBLIES')
+$previousTpa=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_R5_PUBLIC_CORECLR_TPA_V1.txt'),$enc)
+if((Sha ($enc.GetBytes($previousTpa))) -cne $old.tpaSha256){throw 'Old raw ordered TPA proof'}
+function Relative-Tpa([string]$definition,[string]$directory){
+    $prefix=$directory+'\'
+    @($definition.Split(';')|ForEach-Object {
+        if(!$_.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)){throw 'Session TPA source outside actual root'}
+        $name=$_.Substring($prefix.Length)
+        if($name -cnotmatch '\A[A-Za-z0-9_.-]+\.dll\z'){throw 'Session TPA shape'}
+        $name
+    })
+}
+$priorNames=Relative-Tpa $previousTpa $oldEngine
+$nativeNames=Relative-Tpa $currentTpa $present
+$sameSequence=$nativeNames.Count -eq $priorNames.Count -and ($nativeNames -join ';') -ceq ($priorNames -join ';')
+$all=Read-Json 'CC02_FOUR_PHASE_OFFLINE_ALL_TPA_TRUST_ACTUAL_V1.json'
+$jit=Read-Json 'CC02_FOUR_PHASE_OFFLINE_LIVE_NATIVE_TRUST_ACTUAL_V1.json'
+$psd1=Read-Json 'CC02_FOUR_PHASE_OFFLINE_MODULE_MANIFESTS_ACTUAL_V1.json'
+$known=@($all.actualFiles)+@($jit.extraPackageImages)+@($psd1.files)
+if($known.Count -ne 282 -or @($known|Where-Object hresult -CNE '0x00000000').Count){throw 'Exact legacy independent signature source set'}
+$rows=@(foreach($oldFile in $known){
+    if(!$oldFile.path.StartsWith($oldEngine+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Legacy exact path antecedent'}
+    $relative=$oldFile.path.Substring($oldEngine.Length+1)
+    if($relative -cnotmatch '\A(?:[A-Za-z0-9_.-]+\.dll|Modules\\Microsoft\.PowerShell\.(?:Management|Utility)\\Microsoft\.PowerShell\.(?:Management|Utility)\.psd1)\z'){
+        throw 'The new package path is limited to the previous explicit inventory'
+    }
+    $path=Join-Path $present $relative
+    $h=$null
+    try {
+        $h=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+        $id=[CC02OfflineFileTrust]::OriginalIdentity($h.SafeFileHandle,$path)
+        $len=$h.Length
+        if($len -lt 1 -or $len -gt (32*1024*1024)){throw 'Source proof file range'}
+        $sha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($h)).ToLowerInvariant()
+        $h.Position=0
+        $actual=[CC02OfflineFileTrust]::VerifyFromCache($h.SafeFileHandle,$path)
+        [ordered]@{relative=$relative;path=$path;fileId=$id;sha256=$sha;bytes=$len;
+            oldSameFileId=$id -ceq $oldFile.fileId;
+            oldSameBytes=$len -eq $oldFile.bytes -and $sha -ceq $oldFile.sha256;
+            hresult=$actual[0];providerClose=$actual[1]}
+    }catch {
+        [ordered]@{relative=$relative;path=$path;issue=$_.Exception.GetBaseException().Message}
+    }finally{if($h){$h.Dispose()}}
+})
+$verified=@($rows|Where-Object {$_.hresult -ceq '0x00000000' -and $_.providerClose -ceq '0x00000000'}).Count
+$matches=@($rows|Where-Object oldSameBytes).Count
+$matchingId=@($rows|Where-Object oldSameFileId).Count
+$tpaBytes=$enc.GetBytes($currentTpa)
+$destination=$null
+if($verified -eq 282 -and $matches -eq 282 -and $sameSequence){
+    $destination='CC02_FOUR_PHASE_CURRENT_CORECLR_TPA_V2.txt'
+    Write-New $destination $tpaBytes
+}
+$out=[ordered]@{schema='cc02-post-reboot-runtime-rebase-v1';recordedAt=(Get-Date).ToString('o');
+    bootTime=((Get-CimInstance Win32_OperatingSystem).LastBootUpTime).ToString('o');oldRoot=$legacy;
+    oldRootExists=(Test-Path -LiteralPath $legacy);oldBinariesPresent=(Test-Path -LiteralPath (Join-Path $oldEngine 'coreclr.dll'));
+    actualPackage=[ordered]@{root=$pkg[0].InstallLocation;version=[string]$pkg[0].Version;name=$pkg[0].Name;
+        status=$pkg[0].Status.ToString();signatureKind=$pkg[0].SignatureKind.ToString()};
+    processImage=$image;engineRoot=$present;smaMvid=$sma.ManifestModule.ModuleVersionId.ToString('D');
+    runtimeVersion=[Environment]::Version.ToString();powershellVersion=$PSVersionTable.PSVersion.ToString();
+    tpaEntries=$nativeNames.Count;exactRelativeTpaSequence=$sameSequence;tpaLeaf=$destination;
+    tpaBytes=$tpaBytes.Length;tpaSha256=(Sha $tpaBytes);verifiedFileCount=$verified;oldExactByteCount=$matches;
+    oldFileIdMatches=$matchingId;lengthAndHashReadBytes=($rows.bytes|Measure-Object -Sum).Sum;files=$rows;
+    historicRuntimeLoadWindowReusableAsCurrent=$false;formalStarts=0;protectedWrites=0;credentialReads=0}
+$json=$out|ConvertTo-Json -Depth 14 -Compress
+Write-New 'CC02_FOUR_PHASE_RUNTIME_REBOOT_REBASE_ACTUAL_V1.json' ($enc.GetBytes($json+[char]10))
+[ordered]@{boot=$out.bootTime;newPackage=$out.actualPackage;entries=$out.tpaEntries;sameSequence=$sameSequence;
+    verified=$verified;matches=$matches;sameId=$matchingId;tpaBytes=$out.tpaBytes;tpaSha=$out.tpaSha256;
+    differences=@($rows|Where-Object {!$_.oldSameBytes -or $_.hresult -cne '0x00000000'}|Select-Object -First 12)}|ConvertTo-Json -Depth 10 -Compress

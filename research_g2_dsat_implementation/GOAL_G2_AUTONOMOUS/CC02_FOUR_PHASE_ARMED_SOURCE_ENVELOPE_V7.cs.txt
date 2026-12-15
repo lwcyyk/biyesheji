@@ -1,0 +1,223 @@
+using System;
+using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+internal static class CC02ArmedSourceEnvelopeV4
+{
+    internal const int ArmStart = 15360, ArmBytes = 256, OuterResultStart = ArmStart + ArmBytes;
+    internal const int SourceStart = 16384;
+    internal const int BodyStart = 98304;
+    const int Count = 3, Prefix = 16, Entry = 40, CatalogBytes = Prefix + Count * Entry;
+    const int MaximumPayload = BodyStart - SourceStart - CatalogBytes;
+    static ReadOnlySpan<byte> Magic => "CC02SRC1"u8;
+
+    internal enum Member { RunScope, Runner, Native }
+
+    internal sealed class Meter
+    {
+        readonly long deadline;
+        internal int ReadCalls, ReadRequests, WriteCalls, WriteRequests, Operations;
+        internal Meter(long deadline) { this.deadline = deadline; }
+        internal void Check() => Need(Stopwatch.GetTimestamp() < deadline, "SOURCE_ARM_DEADLINE");
+        internal void Read(int request) { Check(); ReadCalls++; ReadRequests += request; Operations++; }
+        internal void Write(int request) { Check(); WriteCalls++; WriteRequests += request; Operations++; }
+        internal void Operation() { Check(); Operations++; }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int kind, [Out] byte[] information, int size);
+
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool DuplicateHandle(IntPtr current,SafeFileHandle original,IntPtr target,out SafeFileHandle alias,
+        uint desiredAccess,bool inheritable,uint flags);
+
+    static void Need(bool condition, string issue)
+    {
+        if (!condition) throw new InvalidDataException(issue);
+    }
+
+    static int Maximum(int member) => member switch {
+        (int)Member.RunScope => 8192, (int)Member.Runner => 32768, (int)Member.Native => 65536,
+        _ => throw new ArgumentOutOfRangeException(nameof(member))
+    };
+
+    static int Offset(int member) => Prefix + member * Entry;
+    static void Set(Span<byte> buffer, int at, int value) => BinaryPrimitives.WriteInt32LittleEndian(buffer.Slice(at), value);
+    static int Get(ReadOnlySpan<byte> buffer, int at) => BinaryPrimitives.ReadInt32LittleEndian(buffer.Slice(at));
+    static ReadOnlySpan<byte> ArmMagic => "CC02ARM1"u8;
+
+    internal sealed class Reservation
+    {
+        readonly FileStream master;
+        readonly byte[] fileId,catalog,scopeSha,joint;
+        readonly int ownerPid;
+        readonly long ownerCreated;
+        internal readonly int SourceEnd;
+        int consumed;
+        internal Reservation(FileStream master,byte[] fileId,byte[] catalog,byte[] scopeSha,byte[] joint,
+            int ownerPid,long ownerCreated,int sourceEnd) {
+            SourceEnd=sourceEnd;
+            this.master=master;this.fileId=fileId;this.catalog=catalog;this.scopeSha=(byte[])scopeSha.Clone();
+            this.ownerPid=ownerPid;this.ownerCreated=ownerCreated;this.joint=(byte[])joint.Clone();
+        }
+        internal bool BoundTo(int pid,long created,byte[] scope) =>
+            ownerPid==pid&&ownerCreated==created&&scopeSha.AsSpan().SequenceEqual(scope);
+        internal bool MatchesPrepared(FileStream original,int pid,long created,byte[] scope,byte[] expectedJoint) =>
+            ReferenceEquals(master,original)&&BoundTo(pid,created,scope)&&joint.AsSpan().SequenceEqual(expectedJoint);
+        internal byte[] CopyFileId() => (byte[])fileId.Clone();
+        internal byte[] CopyCatalog() => (byte[])catalog.Clone();
+        internal bool TryConsume(FileStream original) => ReferenceEquals(original,master)&&Interlocked.CompareExchange(ref consumed,1,0)==0;
+    }
+
+    static byte[] FileId(Meter meter, SafeFileHandle original)
+    {
+        var id = new byte[24];
+        meter.Read(id.Length);
+        if (!GetFileInformationByHandleEx(original,18,id,id.Length))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return id;
+    }
+
+    // A fresh claim carries the successful relative FILE_CREATE result. No raw stream is
+    // exposed until the attempt has completed or failed, and the claim cannot be reused.
+    internal sealed class FreshMaster
+    {
+        FileStream owned;
+        int authorityIssued;
+
+        FreshMaster() {}
+
+        internal static FreshMaster CreateProtected(CC02ProtectedMasterProviderV1.Meter meter,
+            SafeFileHandle directory,out SafeFileHandle uncertain)
+        {
+            var claim=new FreshMaster();
+            claim.owned=CC02ProtectedMasterProviderV1.CreateProtected(meter,directory,out uncertain);
+            return claim;
+        }
+
+        internal static FreshMaster CreateRelative(CC02ProtectedMasterProviderV1.Meter meter,
+            IntPtr directory,byte[] descriptor,out SafeFileHandle uncertain)
+        {
+            var claim=new FreshMaster();
+            claim.owned=CC02ProtectedMasterProviderV1.CreateRelative(meter,directory,descriptor,out uncertain);
+            return claim;
+        }
+
+        internal SafeFileHandle DuplicateStartupAuthority(Meter meter){
+            var current=Volatile.Read(ref owned);
+            Need(current!=null&&current.CanRead&&current.CanWrite,"SOURCE_FRESH_AUTHORITY_STATE");
+            Need(Interlocked.CompareExchange(ref authorityIssued,1,0)==0,"SOURCE_FRESH_AUTHORITY_ALREADY_ISSUED");
+            meter.Operation();
+            if(!DuplicateHandle(new IntPtr(-1),current.SafeFileHandle,new IntPtr(-1),out var duplicate,0x00120089,true,0))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            Need(duplicate!=null&&!duplicate.IsInvalid,"SOURCE_FRESH_AUTHORITY_INVALID");
+            return duplicate;
+        }
+
+        internal Reservation Arm(Meter meter,byte[][] members,byte[][] commitments,byte[] jointProofSha,
+            int ownerPid,long ownerCreated,out FileStream master)
+        {
+            master=null;
+            var original=Interlocked.Exchange(ref owned,null);
+            Need(original!=null,"SOURCE_FRESH_CLAIM_ALREADY_USED");
+            try {
+                return ArmCore(meter,original,members,commitments,jointProofSha,ownerPid,ownerCreated,true);
+            } finally {
+                master=original;
+            }
+        }
+    }
+
+    // The generic entry keeps the length gate when the creator's exclusive claim is absent.
+    internal static Reservation Arm(Meter meter,FileStream master,byte[][] members,byte[][] commitments,
+        byte[] jointProofSha,int ownerPid,long ownerCreated) =>
+        ArmCore(meter,master,members,commitments,jointProofSha,ownerPid,ownerCreated,false);
+
+    // A reservation can be returned only after both write and sync complete.
+    static Reservation ArmCore(Meter meter,FileStream master,byte[][] members,byte[][] commitments,
+        byte[] jointProofSha,int ownerPid,long ownerCreated,bool verifiedFresh)
+    {
+        Need(master!=null&&master.CanRead&&master.CanWrite,"SOURCE_ARM_MASTER");
+        Need(jointProofSha?.Length==32&&ownerPid>0&&ownerCreated>0,"SOURCE_ARM_AUTHORITY");
+        Need(members.Length==Count&&commitments.Length==Count,"SOURCE_MEMBER_COUNT");
+        int total = 0;
+        for (int member=0;member<Count;member++) {
+            byte[] bytes=members[member], expected=commitments[member];
+            Need(bytes!=null&&bytes.Length>0&&bytes.Length<=Maximum(member)&&expected?.Length==32,"SOURCE_MEMBER_WIDTH");
+            total+=bytes.Length;
+            Need(total<=MaximumPayload,"SOURCE_RESERVATION_WIDTH");
+            Need(CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),expected),"SOURCE_SEED_DIGEST");
+        }
+
+        var original=master.SafeFileHandle;
+        if(!verifiedFresh){
+            meter.Read(8);
+            Need(RandomAccess.GetLength(original)==0,"SOURCE_SEED_REQUIRES_NEW_OBJECT");
+        }
+        byte[] id=FileId(meter,original);
+        var region=new byte[BodyStart-ArmStart];
+        const int sourceOffset=SourceStart-ArmStart;
+        var directory=region.AsSpan(sourceOffset,CatalogBytes);
+        Magic.CopyTo(directory);
+        Set(directory,8,Count);
+        Set(directory,12,BodyStart);
+        int position=CatalogBytes;
+        for(int member=0;member<Count;member++) {
+            int offset=Offset(member);
+            Set(directory,offset,SourceStart+position);
+            Set(directory,offset+4,members[member].Length);
+            commitments[member].AsSpan().CopyTo(directory.Slice(offset+8,32));
+            members[member].CopyTo(region,sourceOffset+position);
+            position+=members[member].Length;
+        }
+        byte[] catalog=SHA256.HashData(directory);
+        var arm=region.AsSpan(0,ArmBytes);
+        ArmMagic.CopyTo(arm);
+        Set(arm,8,1);Set(arm,12,1);
+        id.CopyTo(arm.Slice(16,24));
+        commitments[0].CopyTo(arm.Slice(40,32));
+        catalog.CopyTo(arm.Slice(72,32));
+        jointProofSha.CopyTo(arm.Slice(104,32));
+        Set(arm,136,ownerPid);
+        BinaryPrimitives.WriteInt64LittleEndian(arm.Slice(144,8),ownerCreated);
+        Need(SHA256.TryHashData(arm.Slice(0,224),arm.Slice(224,32),out int used)&&used==32,"SOURCE_ARM_HASH");
+
+        meter.Write(region.Length);
+        RandomAccess.Write(original,region,ArmStart);
+        meter.Operation();
+        RandomAccess.FlushToDisk(original);
+        meter.Check();
+        return new Reservation(master,id,catalog,commitments[0],jointProofSha,ownerPid,ownerCreated,SourceStart+position);
+    }
+
+    // Recovery is evidence-only. An absent, unreadable or malformed record never yields a reservation.
+    internal static string Inspect(Meter meter, SafeFileHandle original, byte[] expectedFileId,
+        byte[] expectedScopeSha, byte[] expectedCatalogSha, byte[] expectedJointProofSha,
+        int expectedOwnerPid,long expectedOwnerCreated)
+    {
+        Need(expectedFileId?.Length==24&&expectedScopeSha?.Length==32&&expectedCatalogSha?.Length==32&&
+            expectedJointProofSha?.Length==32&&expectedOwnerPid>0&&expectedOwnerCreated>0,"SOURCE_ARM_INSPECT_WIDTH");
+        if(!CryptographicOperations.FixedTimeEquals(FileId(meter,original),expectedFileId))return "UNKNOWN_FILE_ID";
+        var record=new byte[ArmBytes];
+        meter.Read(record.Length);
+        if(RandomAccess.Read(original,record,ArmStart)!=record.Length)return "UNKNOWN_ARM_INCOMPLETE";
+        return ValidateRecord(record,expectedFileId,expectedScopeSha,expectedCatalogSha,expectedJointProofSha,
+            expectedOwnerPid,expectedOwnerCreated)?"ARMED_OUTCOME_UNKNOWN":"UNKNOWN_ARM_INCOMPLETE";
+    }
+
+    internal static bool ValidateRecord(ReadOnlySpan<byte> record,byte[] id,byte[] scope,byte[] catalog,byte[] joint,
+        int pid,long created) {
+        return record.Length==ArmBytes&&record.Slice(0,8).SequenceEqual(ArmMagic)&&Get(record,8)==1&&Get(record,12)==1&&
+            CryptographicOperations.FixedTimeEquals(SHA256.HashData(record.Slice(0,224)),record.Slice(224,32))&&
+            record.Slice(16,24).SequenceEqual(id)&&record.Slice(40,32).SequenceEqual(scope)&&
+            record.Slice(72,32).SequenceEqual(catalog)&&record.Slice(104,32).SequenceEqual(joint)&&Get(record,136)==pid&&
+            BinaryPrimitives.ReadInt64LittleEndian(record.Slice(144,8))==created&&
+            record.Slice(140,4).IndexOfAnyExcept((byte)0)<0&&record.Slice(152,72).IndexOfAnyExcept((byte)0)<0;
+    }
+}

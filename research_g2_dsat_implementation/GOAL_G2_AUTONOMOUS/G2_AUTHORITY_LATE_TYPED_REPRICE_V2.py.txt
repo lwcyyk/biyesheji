@@ -1,0 +1,98 @@
+"""Pure source/record accounting; no actor dispatch, native calls or new mechanism."""
+from pathlib import Path
+from _sha2 import sha256
+from collections import Counter
+import json,copy
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+def load(n):return json.loads((R/n).read_bytes())
+def ref(p):
+ b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+def raw(v):return json.dumps(v,ensure_ascii=True,separators=(',',':')).encode()
+def fresh(p,b):
+ with p.open('xb')as f:assert f.write(b)==len(b)
+source=(R/'G2_ORIGIN_AUTHORITY_V8.cs.txt').read_text(encoding='utf-8')
+prefix_path=R/'G2_ORIGIN_COMPONENT_V4_ROOT/ENTRY_RECEIPT.json'
+p=json.loads(prefix_path.read_bytes())
+assert p['OriginalTerminal']and p['Exit']==2 and p['YTotal']==1 and p['YActive']==0
+assert p['PreloadCompleted'] and not p['PreloadRecheckedAfterTerminal'] and p['SourceLeaseClosesReturned']
+assert len(p['NativeCalls'])==290 and p['WorkCalls']==245 and p['TailCalls']==45
+assert 'work<512'in source and 'tail<256'in source
+poll_names={'WaitForSingleObject_original_Root','GetExitCodeProcess_original_Root','GetProcessTimes_original_Root_terminal','K32GetProcessMemoryInfo'}
+# One K32 peak is a fixed pre-resume observation; only the last is part of PollRoot.
+work=[x for x in p['NativeCalls']if not x['Tail']]
+wait_index=next(i for i,x in enumerate(work)if x['Api']=='WaitForSingleObject_original_Root')
+fixed=work[:wait_index]
+terminal=work[wait_index:]
+assert [x['Api']for x in terminal]==['WaitForSingleObject_original_Root','GetExitCodeProcess_original_Root','GetProcessTimes_original_Root_terminal','K32GetProcessMemoryInfo']
+assert len(fixed)==241
+tail=[x for x in p['NativeCalls']if x['Tail']]
+assert Counter(x['Api']for x in tail)==Counter({'QueryInformationJobObject':1,'DeleteProcThreadAttributeList':1,'CloseHandle':43})
+assert len(p['PreloadLeases'])==38
+def widened_call(row):
+ q=copy.deepcopy(row);api=q['Api']
+ q['Error']=-(2**31) # Marshal.GetLastWin32Error returns signed Int32.
+ if api in ('CreateFileW','CreateJobObjectW'):q['Returned']=2**64-1
+ elif api in ('GetCurrentProcessId','GetProcessId_Root'):q['Returned']=2**32-1
+ elif api=='WaitForSingleObject_original_Root':q['Returned']=258
+ elif api=='CreateFileW_preload_write_probe':q['Returned']=2**64-1
+ elif api=='InitializeProcThreadAttributeList_size':q['Returned']=0
+ else:q['Returned']=1 # fixed completed setup and confirmed-close path
+ return q
+def box(work_guard,extra_scalar_slack=4096):
+ q=copy.deepcopy(p)
+ for key,value in list(q.items()):
+  if isinstance(value,bool):q[key]=False
+  elif isinstance(value,int):q[key]=2**64-1 # wider than each Result integer type
+  elif isinstance(value,str):
+   if key in ('RawProcessSlot','RawThreadSlot'):q[key]=str(-(2**63))
+   elif key in ('RootCreated','RootExited','AuthoritativeEpochQpc','QpcFrequency'):q[key]='9'*20
+ # On this branch neither source recheck nor FinishRaw executes. Arrays remain null.
+ assert all(q[x]is None for x in ('RawPaths','RawIds','RawSha','RawBytes','RawEof'))
+ for lease in q['PreloadLeases']:
+  lease['Bytes']=2**64-1
+  lease['OpenCallIndex']=2**31-1
+  lease['FinalCallIndex']=2**31-1
+  for key in ('Directory','FinalIdentityMatched','CloseReturned'):lease[key]=False
+  lease['WriteProbeError']=-(2**31)
+ # Bound an arbitrary distribution of waits by the explicit phase-call ceiling,
+ # retaining all 241 fixed setup calls and the three terminal queries.
+ waits=work_guard-len(fixed)-3
+ assert waits>=1
+ wait=terminal[0]
+ poll_pair=[dict(Api='Sleep_Y_poll',Tail=True,Read=0,Write=0,Returned=1,Error=0),
+  dict(Api='QueryInformationJobObject',Tail=True,Read=48,Write=0,Returned=1,Error=0)]
+ calls=fixed+[wait]*waits+terminal[1:]+tail+poll_pair*20
+ q['NativeCalls']=[widened_call(x)for x in calls]
+ encoded=raw(q)
+ return dict(work_guard=work_guard,work_calls=len(fixed)+waits+3,prefix_tail_calls=85,prefix_calls=len(calls),
+  max_poll_wait_rows=waits,encoded_box_bytes=len(encoded),extra_scalar_slack=extra_scalar_slack,
+  upper_bytes=len(encoded)+extra_scalar_slack,cap=65536,margin=65536-len(encoded)-extra_scalar_slack,
+  api_counts=dict(Counter(x['Api']for x in calls)))
+candidate=box(335);installed=box(512)
+result=dict(schema='g2-authority-late-prefix-typed-account/1',
+ state='CONDITIONAL_TYPED_CAPACITY; PRODUCTION_PHASE_GUARD_DIFFERENT',
+ source=ref(R/'G2_ORIGIN_AUTHORITY_V8.cs.txt'),measured_prefix=ref(prefix_path),
+ actual_prefix_calls=290,actual_work=245,actual_tail=45,
+ source_fixed_setup_calls=241,source_final_query_calls=3,
+ observed_template_role='All setup succeeded, original Root terminal nonzero and Y inactive; metadata-failure actual supplies same outer branch schema, no claim that P37 ran',
+ current_phase_guard_box=installed,candidate_phase_guard_box=candidate,
+ current_work_guard=512,candidate_work_guard=335,
+ close_path_conditions=['Root terminal and YActive=0 before the fixed expected-exit gate',
+  'RecheckPreload and FinishRaw are skipped by the expected-exit failure',
+  'All 43 remaining native closes confirm, with Directory held for sealing',
+  'All twenty same-branch Sleep/AccountY pairs are included, even when earlier Root observations have completed',
+  'No TerminateJobObject issued by this authority on this narrow branch',
+  'NoUnknownCloseSlots and SourceLeaseClosesReturned are required before prefix publication'],
+ bounds_basis=['ASCII JSON escapes upper-price UTF-8 for fixed valid paths',
+  'Result scalar integers conservatively use UInt64 width; immutable strings retained',
+  'Extra 4096 bytes reserve additional scalar/type-message/localized text slack',
+  'All Error fields use 11-character signed Int32 lower endpoint',
+  'Fixed successful API return classes retain their source-known BOOL/uint/HANDLE widths',
+  'Preload mutable counts, sizes and flags receive conservative type widths'],
+ missing=['Production guard is 512, so a 335-call-only proof cannot qualify current source',
+  'Remaining same-build fixed-path/late-branch correspondence and all other failure families',
+  'Smaller prefix/suffix/control allocations have not been installed'],
+ actual_Native_overrun='UNKNOWN',formal_Native_starts=0,P_H_L_W_starts=0,project_Win32_calls=0,
+ full_B_H=False,full_R1_R8=False,full_G4=False,G2_GOAL_COMPLETED=False)
+fresh(R/'G2_AUTHORITY_LATE_TYPED_REPRICE_ACTUAL_V2.json',json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(dict(state=result['state'],current_upper=installed['upper_bytes'],current_margin=installed['margin'],candidate_upper=candidate['upper_bytes'],candidate_margin=candidate['margin'])))

@@ -1,0 +1,85 @@
+"""Observe the exact original P12 no-Policy entry and fix terminal-only image use.
+
+The subject source is unchanged. The fixed no-Policy input reaches the first
+original admit refusal before any Policy/Approval or Native/Job action.
+"""
+from pathlib import Path
+from hashlib import sha256
+import ast,difflib,json,os,re,subprocess
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+P=Path(r'D:\毕业设计\auth-lifecycle')
+def need(v,n):
+    if not v:raise RuntimeError(n)
+def fresh(p,b):
+    with p.open('xb')as f:need(f.write(b)==len(b),'SHORT_WRITE')
+def ref(p):
+    b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+subject=P/'tests/test_job_membership_native_qualification_zip_source_view_v12.py';sb=subject.read_bytes()
+need(sha256(sb).hexdigest()=='d8c82a1e4e9841e9a1087379ebd4c80bfdb8695d84cdf657a38e5e7e10fd23ea','P12_CHANGED')
+tree=ast.parse(sb);admit=next(x for x in tree.body if isinstance(x,ast.FunctionDef)and x.name=='admit')
+first=ast.unparse(admit.body[0]);need(first=="need(args.policy is not None, 'RESOURCE_LIMIT_NOT_APPROVED')",'FIRST_ADMIT_GATE')
+old=R/'G2_P12_NATIVE_COLD_READ_OBSERVER_V1.c';before=old.read_bytes();need(sha256(before).hexdigest()=='63a732a9a1ef710114ec0cbfa48bb09c6f7802ea5f57c55b0d52d88d1c52ec40','OBSERVER_V1_CHANGED')
+s=before.decode();s=s.replace('G2_P12_NATIVE_COLD_READ_CONSTANTS_V1.h','G2_P12_ORIGINAL_REJECT_NATIVE_CONSTANTS_V2.h')
+s=s.replace('primary_verified,in_job,job_observed;','primary_verified,in_job,job_observed,live_image_verified;')
+start=s.index('static BOOL exact_process(');end=s.index('static BOOL primary(',start)
+s=s[:start]+r'''static BOOL exact_process(BOOL terminal){FILETIME born={0},gone={0},kernel={0},user={0};DWORD n=SOURCE_PATH_CHARS,exit_code=0;BOOL any_job=FALSE;
+ if(GetProcessId(C.retained)!=C.pi.dwProcessId||!GetProcessTimes(C.retained,&born,&gone,&kernel,&user))return bad("ORIGINAL_PROCESS_ID");
+ if(C.created_ticks&&C.created_ticks!=ticks(born))return bad("ORIGINAL_CREATION_CHANGED");C.created_ticks=ticks(born);
+ if(!GetExitCodeProcess(C.retained,&exit_code))return bad("ORIGINAL_EXIT_QUERY");C.exit_code=exit_code;
+ if(terminal){
+  if(!C.live_image_verified||!ticks(gone)||WaitForSingleObject(C.retained,0)!=WAIT_OBJECT_0||exit_code==STILL_ACTIVE)return bad("ORIGINAL_TERMINAL_UNKNOWN");
+  C.exited_ticks=ticks(gone);C.original_terminal=TRUE;
+  return TRUE;
+ }
+ if(ticks(gone)||WaitForSingleObject(C.retained,0)!=WAIT_TIMEOUT||exit_code!=STILL_ACTIVE)return bad("ORIGINAL_NOT_LIVE");
+ if(!QueryFullProcessImageNameW(C.retained,0,C.image,&n)||n>=SOURCE_PATH_CHARS||_wcsicmp(C.image,CHILD_IMAGE))return bad("FIXED_CHILD_IMAGE");
+ C.live_image_verified=TRUE;
+ C.job_observed=IsProcessInJob(C.retained,NULL,&any_job);if(C.job_observed)C.in_job=any_job;
+ return TRUE;
+}
+''' +s[end:]
+s=s.replace('return exact_process(FALSE);','return exact_process(FALSE)&&primary();')
+s=s.replace('if(!C.issue&&!gates())','if(!C.issue&&!NO_GATES&&!gates())')
+s=s.replace('C.exit_code==0&&C.debug_exit_code==0&&C.B_returned&&C.G_returned',
+            'C.exit_code==EXPECTED_CHILD_EXIT&&C.debug_exit_code==EXPECTED_CHILD_EXIT&&(NO_GATES||(C.B_returned&&C.G_returned))')
+s=s.replace('PASS_OBSERVED_OWNED_COLD_TRACE','PASS_OBSERVED_ORIGINAL_PREWRITER_REFUSAL_TRACE')
+s=s.replace(r'\"original_admit_calls\":0',r'\"original_admit_calls\":1').replace(r'\"original_main_calls\":0',r'\"original_main_calls\":1')
+source=R/'G2_P12_ORIGINAL_REJECT_NATIVE_OBSERVER_V2.c';fresh(source,s.encode())
+fresh(R/'G2_NATIVE_READ_OBSERVER_V1_TO_ORIGINAL_REJECT_V2.diff',''.join(difflib.unified_diff(before.decode().splitlines(True),s.splitlines(True),fromfile=str(old),tofile=str(source))).encode())
+base_ast=ast.parse((R/'G2_CURRENT_REPORT_ENVELOPE_BUILD_V3.py.txt').read_bytes());node=next(x for x in base_ast.body if isinstance(x,ast.FunctionDef)and x.name=='fn')
+ns={'re':re};exec(compile(ast.Module(body=[node],type_ignores=[]),'<existing balanced C extractor>','exec'),ns);fn=ns['fn']
+names=re.findall(r'^static\s+[^;\n=]*?\b(\w+)\([^;\n]*?\)\s*\{',before.decode(),re.M)
+changed=[name for name in names if fn(before.decode(),name)!=fn(s,name)]
+need(set(changed)=={'exact_process','start','report'},'OBSERVER_FUNCTION_SCOPE')
+need(fn(before.decode(),'wmain')!=fn(s,'wmain'),'OBSERVER_ENTRY_SCOPE')
+runtime=json.loads((R/'G2_P12_MINZIP_COLD_PROFILE_PLAN_V2.json').read_bytes())['runtime']
+command=[runtime['path'],'-I','-S','-B','-u','-X','utf8',str(subject)]
+fields={'CHILD_IMAGE':runtime['path'],'CHILD_COMMAND':subprocess.list2cmdline(command),'CHILD_CWD':str(Path(runtime['path']).parent),
+ 'CHILD_STDOUT':str(R/'G2_P12_ORIGINAL_REJECT_TRACE_V2.child.stdout.raw'),
+ 'CHILD_STDERR':str(R/'G2_P12_ORIGINAL_REJECT_TRACE_V2.child.stderr.raw')}
+header='/* Fixed original no-Policy entry, expected refusal1; original source unchanged. */\n#define NO_GATES 1\n#define EXPECTED_CHILD_EXIT 1\n'
+header+='\n'.join('#define '+name+' L'+json.dumps(value,ensure_ascii=True)for name,value in fields.items())+'\n'
+constants=R/'G2_P12_ORIGINAL_REJECT_NATIVE_CONSTANTS_V2.h';fresh(constants,header.encode())
+build=R/'G2_P12_ORIGINAL_REJECT_NATIVE_BUILD_V2';need(not build.exists(),'BUILD_EXISTS');build.mkdir()
+old_command=json.loads((R/'G2_ROOT13_REPORT_COMPLETE_BOUND_SOURCE_ACTUAL_V1.json').read_bytes())['compiler']['command'];args=[]
+for arg in old_command:
+    if arg.endswith('G2_ROOT13_REPORT_COMPLETE_BOUND_V1.c'):arg=str(source)
+    elif arg.startswith('/Fo'):arg='/Fo'+str(build/'observer.obj')
+    elif arg.startswith('/OUT:'):arg='/OUT:'+str(build/'original_reject_observer.exe')
+    args.append(arg)
+environment=dict(os.environ);environment['PATH']=str(Path(args[0]).parent)+';'+environment.get('PATH','')
+run=subprocess.run(args,cwd=build,env=environment,capture_output=True,check=False)
+fresh(build/'compiler.stdout.raw',run.stdout);fresh(build/'compiler.stderr.raw',run.stderr)
+record=dict(schema='g2-original-no-Policy-P12-read-observer-source/2',state='STRICT_BUILD_AND_SCOPE_PASS'if run.returncode==0 else'BUILD_FAILED',
+ source=ref(source),constants=ref(constants),subject=ref(subject),runtime=runtime,command=command,
+ compiler=dict(command=args,exit=run.returncode,stdout=ref(build/'compiler.stdout.raw'),stderr=ref(build/'compiler.stderr.raw')),
+ binary=ref(build/'original_reject_observer.exe')if run.returncode==0 else None,fixed_child_files={k:v for k,v in fields.items()if k.startswith('CHILD_STD')},
+ changed_observer_functions=changed+['wmain'],unchanged_observer_static_functions=len(names)-len(changed),
+ original_source_unchanged=True,first_original_admit_condition=first,Policy_argument=None,Approval_argument=None,
+ expected_original_main_calls=1,expected_original_admit_calls=1,expected_original_Native_ctor_calls=0,expected_original_exit=1,
+ next_entry_scope='Original source file loading, complete runtime/parser, first original admit refusal, full original BaseExceptionGroup C print and shutdown. No valid Policy can be supplied by this fixed observer.',
+ terminal_fix='Reuse live verified original image; independently observe final PID/creation/exit FILETIME, wait signal and real exit, without requiring a post-exit image query.',
+ actual_formal_Native_starts=0,formal_quota_consumed=0,credential_reads=0,new_research_mechanisms=0,full_G4=False,full_R1_R8=False)
+fresh(R/'G2_P12_ORIGINAL_REJECT_NATIVE_SOURCE_ACTUAL_V2.json',json.dumps(record,ensure_ascii=False,indent=2).encode()+b'\n')
+need(run.returncode==0,'STRICT_BUILD_FAILED');need(old.read_bytes()==before and subject.read_bytes()==sb,'HISTORICAL_SOURCE_CHANGED')
+print(json.dumps(dict(state=record['state'],source=record['source'],binary=record['binary'],changed=record['changed_observer_functions']),ensure_ascii=True))

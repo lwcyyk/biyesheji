@@ -1,0 +1,7 @@
+# Formal Root provider receiver candidate
+
+A new workspace Root26-derived candidate accepts ten metadata/section pairs and binds its loaded images to the offered file objects. The component checks reject handle aliases, validate the metadata object for all ten providers, and compare each loaded module's mapping against its received section. The original Root26 and protected executables are unchanged.
+
+Independent component runs passed the correct mapping, rejected a wrong self-image section with exit 3, and rejected a wrong provider metadata handle with exit 2. A missing-grant `--observe` invocation exited 2 before S startup. Both holder runs reached original process terminal and stdout/stderr EOF with zero known holder handles. The first holder compilation failed because a local include had not yet been copied; the corrected build and both outcomes are retained.
+
+The candidate's formal `--observe` argument shape requires the ten pairs and keeps the Root source mapping for the bind. It deliberately stops at `FORMAL_PROVIDER_S_FORWARDING_PENDING` before S creation. The test invokes a separate diagnostic mode; it does not prove formal issuer authenticity, the complete execution path or full failure behavior. Root's newly added provider structure and constants need explicit whole-process storage accounting; the ownership and closure of unprocessed handles on partial acceptance also remain to be proved. S forwarding, source authority, full normal/failure R1-R8 and B-H remain open. Formal Native starts 0, quota 1.

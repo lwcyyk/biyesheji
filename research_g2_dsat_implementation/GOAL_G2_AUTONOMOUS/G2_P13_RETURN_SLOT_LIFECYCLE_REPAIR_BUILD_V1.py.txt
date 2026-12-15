@@ -1,0 +1,123 @@
+"""Repair existing generic return-slot lifecycle; no research mechanism added."""
+from pathlib import Path
+from _sha2 import sha256
+import ast,difflib,json,os
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS');P=Path(r'D:\毕业设计\auth-lifecycle')
+def fresh(p,b):
+    with p.open('xb')as h:assert h.write(b)==len(b);h.flush();os.fsync(h.fileno())
+def ref(p):
+    b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+oldp=P/'tests/test_job_membership_native_qualification_zip_source_view_v12.py';raw=oldp.read_bytes()
+assert sha256(raw).hexdigest()=='d8c82a1e4e9841e9a1087379ebd4c80bfdb8695d84cdf657a38e5e7e10fd23ea'
+counter=json.loads((R/'G2_P12_RETURN_SLOT_INTERLEAVING_ACTUAL_V1.json').read_bytes())
+assert counter['healthy_pending_read']['exact_final_cleanup_condition']is False and counter['returned_read_race']['log_entries']==2
+scope=dict(schema='g2-existing-return-slot-lifecycle-engineering-repair/1',
+ authority='USER_STANDING_G2_AUTHORIZATION',new_hash_specific_vote=False,
+ defect_evidence=ref(R/'G2_P12_RETURN_SLOT_INTERLEAVING_ACTUAL_V1.json'),
+ changes=['Private active-caller set before dispatch and finally release','Recover only inactive frames under the existing RLock; observe active frames without adoption at final sweep',
+          'Idempotent native log insertion by sequence','One final recovery sweep after stop/reap/close and explicit unresolved-frame checks in cleanup','SELF version12 to13 only'],
+ preserves=['Original return/error/ABI-slot/Hex fields','Sticky original failed outcome after inactive-frame recovery','No lock held across native invoke','Original resource and authorization defaults'],
+ new_Win32_API_calls=0,new_codec=False,new_research_candidate_mechanisms=0,separation_claims=0,
+ complexity='Log deduplication O(N^2) comparisons at most across N completed records; private live set bounded by concurrent calls, or charged retained stale entries on interrupted-finally paths',
+ runtime_and_protected_publication=False,formal_Native_starts=0,full_G4=False,full_B_H=False,full_R1_R8=False)
+fresh(R/'G2_P13_RETURN_SLOT_REPAIR_SCOPE_V1.json',json.dumps(scope,ensure_ascii=False,indent=2).encode()+b'\n')
+old=raw.decode('utf-8');tree=ast.parse(old);native=next(n for n in tree.body if isinstance(n,ast.ClassDef)and n.name=='Native')
+methods={n.name:n for n in native.body if isinstance(n,ast.FunctionDef)}
+s=old
+needle='        self.return_slot_recovery_attempted = set()'
+assert s.count(needle)==1;s=s.replace(needle,needle+'\n        self.active_native_calls = set()')
+original_call=ast.get_source_segment(old,methods['call'])
+prefix,body=original_call.split('        self._abi.invoke(slot, self._api_codes[name], arguments)',1)
+body='        self._abi.invoke(slot, self._api_codes[name], arguments)'+body
+body=body.replace('            self.log.append(record)\n            self.pending.pop(seq)',
+                  '            self._append_log_once(seq, record)\n            self.pending.pop(seq, None)')
+new_call=prefix+'        with self.lock:\n            self.active_native_calls.add(seq)\n        try:\n'+''.join('    '+line+'\n'for line in body.splitlines())
+new_call+='        finally:\n            with self.lock:\n                self.active_native_calls.discard(seq)'
+assert s.count(original_call)==1;s=s.replace(original_call,new_call)
+original_recover=ast.get_source_segment(old,methods['recover_returned_slots'])
+recover='''def recover_returned_slots(self, *, final=False):
+        recovered = []
+        kinds = {0: ("Job",), 3: ("pipe", "pipe"),
+                 8: ("process", "thread"), 20: ("observer_process",),
+                 21: ("Job_query",), 24: ("file",), 28: ("token",)}
+        for sequence, slot in tuple(self.native_return_slots.items()):
+            with self.lock:
+                if self.native_return_slots.get(sequence) is not slot:
+                    continue
+                if sequence in self.active_native_calls:
+                    if final:
+                        self.ownership_unknown = True
+                        recovered.append({"sequence": sequence, "state": "PYTHON_CALL_ACTIVE",
+                                          "saved": slot.snapshot(), "ownership_recovery": "DEFERRED"})
+                    continue
+                if sequence in self.return_slot_recovery_attempted:
+                    continue
+                saved = slot.snapshot()
+                if saved["stage"] != 2:
+                    self.ownership_unknown = True
+                    recovered.append({"sequence": sequence, "state": "NATIVE_PENDING", "saved": saved})
+                    continue
+                self.return_slot_recovery_attempted.add(sequence)
+                self.ownership_unknown = True  # Keep the original failed outcome.
+                adopted = []
+                if saved["effect"] == 2:
+                    expected = kinds.get(saved["opcode"], ())
+                    need(len(expected) == saved["handle_count"], "ABI_SAVED_OWNERSHIP_SHAPE")
+                    for index, kind in enumerate(expected):
+                        handle = saved["handle" + str(index)]
+                        if handle not in self.owned:
+                            self.adopt(handle, "ABI_RETURN_" + str(sequence) + "." + str(index), kind)
+                            adopted.append(handle)
+                record = self.pending.get(sequence)
+                if record is not None:
+                    record.update(returned=slot.result, last_error=slot.last_error,
+                                  abi_return_slot=saved,
+                                  returned_monotonic="UNKNOWN_RECOVERED_AFTER_EXCEPTION",
+                                  recovered_after_exception=True)
+                    self._append_log_once(sequence, record)
+                    self.pending.pop(sequence, None)
+                recovered.append({"sequence": sequence, "saved": saved, "newly_adopted": adopted,
+                                  "argument_pins": "RETAINED_FOR_ORIGINAL_FAILURE_EVIDENCE"})
+        return recovered'''
+s=s.replace(original_recover,recover)
+helper='''    def _append_log_once(self, sequence, record):
+        with self.lock:
+            for existing in self.log:
+                if existing["sequence"] == sequence:
+                    return
+            self.log.append(record)
+
+'''
+needle='    def recover_returned_slots(self, *, final=False):';assert s.count(needle)==1;s=s.replace(needle,helper+needle)
+needle='    record["CLEANUP_CONFIRMED"] = (not record["errors"] and not native.owned and\n        not native.pending and not native.ownership_unknown and not bus.emergency)'
+replacement='''    try:
+        for recovered in native.recover_returned_slots(final=True):
+            entries = record.setdefault("abi_return_slot_recovery", [])
+            if recovered not in entries:
+                entries.append(recovered)
+    except BaseException as error:
+        native.ownership_unknown = True
+        record["errors"].append(diagnostic(error))
+    record["CLEANUP_CONFIRMED"] = (not record["errors"] and not native.owned and
+        not native.pending and not native.ownership_unknown and not bus.emergency and
+        not native.native_return_slots and not native.active_native_calls)'''
+assert s.count(needle)==1;s=s.replace(needle,replacement)
+assert s.count('g2_native_job_zip_control_v12.py')==1;s=s.replace('g2_native_job_zip_control_v12.py','g2_native_job_zip_control_v13.py')
+newtree=ast.parse(s);newnative=next(n for n in newtree.body if isinstance(n,ast.ClassDef)and n.name=='Native')
+newmethods={n.name:n for n in newnative.body if isinstance(n,ast.FunctionDef)}
+changed=[name for name,n in methods.items()if ast.dump(n,include_attributes=False)!=ast.dump(newmethods[name],include_attributes=False)]
+assert set(changed)=={'__init__','call','recover_returned_slots'}
+oldf={n.name:n for n in tree.body if isinstance(n,ast.FunctionDef)};newf={n.name:n for n in newtree.body if isinstance(n,ast.FunctionDef)}
+changed_top=[name for name,n in oldf.items()if ast.dump(n,include_attributes=False)!=ast.dump(newf[name],include_attributes=False)]
+assert changed_top==['cleanup']
+source=P/'tests/test_job_membership_native_qualification_zip_source_view_v13.py';fresh(source,s.encode())
+fresh(R/'G2_P12_TO_P13_RETURN_SLOT_REPAIR.patch',''.join(difflib.unified_diff(old.splitlines(True),s.splitlines(True),fromfile=str(oldp),tofile=str(source))).encode())
+out=dict(schema='g2-P13-existing-return-slot-lifecycle-source-static/1',state='PASS_AST_AND_BOUNDED_SCOPE; MEMORY_REGRESSION_PENDING',
+ source=ref(source),baseline=ref(oldp),changed_native_methods=changed,new_native_helper='_append_log_once',changed_top_functions=changed_top,
+ unchanged_top_functions=len(oldf)-1,unchanged_native_methods=len(methods)-len(changed),SELF_version_changed=True,
+ new_Win32_API_calls=0,new_serialized_active_state='Final unresolved calls only; old keys and failure facts retained',
+ original_driver_and_old_profiles_unchanged=True,code_executed=False,protected_published=False,
+ resource_repricing_required=True,formal_Native_starts=0,formal_quota_consumed=0,new_research_candidate_mechanisms=0,
+ full_G4=False,full_B_H=False,full_R1_R8=False,G2_GOAL_COMPLETED=False)
+fresh(R/'G2_P13_RETURN_SLOT_REPAIR_SOURCE_ACTUAL_V1.json',json.dumps(out,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(dict(state=out['state'],source=out['source'],source_byte_delta=len(s.encode())-len(raw))))

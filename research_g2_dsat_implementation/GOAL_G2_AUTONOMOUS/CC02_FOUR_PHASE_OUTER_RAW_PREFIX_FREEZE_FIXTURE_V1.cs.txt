@@ -1,0 +1,154 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02RawFreezeWitness {
+    const BindingFlags Static=BindingFlags.Static|BindingFlags.NonPublic;
+    const BindingFlags Inspect=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
+    const int LaneBytes=4096;
+    delegate void Encode<T>(Span<byte> trailer,T observation,int maximum);
+    delegate bool Valid(ReadOnlySpan<byte> trailer,int maximum);
+
+    static void Need(bool yes,string issue){if(!yes)throw new InvalidOperationException(issue);}
+    static object F(object instance,string n)=>instance.GetType().GetField(n,Inspect).GetValue(instance);
+    static object P(object instance,string n)=>instance.GetType().GetProperty(n,Inspect).GetValue(instance);
+    static byte[] Pattern(int amount,int factor){
+        var bytes=new byte[amount];
+        for(int i=0;i<bytes.Length;i++)bytes[i]=(byte)(7+i*factor);
+        return bytes;
+    }
+    sealed class Pair : IDisposable {
+        internal NamedPipeServerStream Read {get;}
+        internal NamedPipeClientStream Write {get;}
+        internal Pair(){
+            string name="cc02-public-raw-view-"+Guid.NewGuid().ToString("N");
+            Read=new NamedPipeServerStream(name,PipeDirection.In,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,8192,8192);
+            Write=new NamedPipeClientStream(".",name,PipeDirection.Out,PipeOptions.Asynchronous);
+            try{
+                var active=Read.WaitForConnectionAsync();
+                Write.Connect(4000);
+                active.WaitAsync(TimeSpan.FromSeconds(4)).GetAwaiter().GetResult();
+            }catch{Dispose();throw;}
+        }
+        public void Dispose(){Write.Dispose();Read.Dispose();}
+    }
+    static long At(int seconds)=>Stopwatch.GetTimestamp()+seconds*Stopwatch.Frequency;
+
+    static object Target(Assembly assembly,SafeFileHandle retained,int pid){
+        var meter=Activator.CreateInstance(assembly.GetType("CC02ArmedSourceEnvelopeV4+Meter",true),Inspect,null,new object[]{At(5)},null);
+        return assembly.GetType("CC02OuterMasterTransferV4+Target",true).GetMethod("Bind",Static).Invoke(null,
+            new object[]{meter,retained,pid});
+    }
+    static ReadOnlyMemory<byte> Prefix(object observed,string lane){
+        object prefix=F(F(observed,lane),"Prefix");
+        return prefix is byte[] raw?new ReadOnlyMemory<byte>(raw):(ReadOnlyMemory<byte>)prefix;
+    }
+    static bool View(ReadOnlyMemory<byte> prefix,object collector,string lane){
+        return MemoryMarshal.TryGetArray(prefix,out var storage)&&storage.Offset==0&&
+            ReferenceEquals(storage.Array,F(F(collector,lane),"bytes"));
+    }
+    static byte[] SealTrailer<T>(Assembly assembly,object actual,int body){
+        var t=assembly.GetType("CC02OuterCompactRawV1",true);
+        var write=(Encode<T>)t.GetMethod("Write",Static).CreateDelegate(typeof(Encode<T>));
+        var check=(Valid)t.GetMethod("ValidTrailer",Static).CreateDelegate(typeof(Valid));
+        var payload=new byte[24+body];
+        write(payload,(T)actual,8192);
+        Need(check(payload,8192),"REAL_COMPACT_TRAILER_CODEC");
+        return payload;
+    }
+
+    static object RunMode(Assembly a,SafeFileHandle original,int pid,string mode,bool revised){
+        using var left=new Pair();
+        using var right=new Pair();
+        var type=a.GetType("CC02OuterRawCaptureV1",true);
+        var current=Target(a,original,pid);
+        long cutoff=At(mode=="pending"?2:5);
+        var capture=type.GetMethod("Start",Static).Invoke(null,new object[]{current,left.Read,right.Read,cutoff,null});
+        bool pending=mode=="pending",overflow=mode=="overflow";
+        var first=Pattern(pending||overflow?LaneBytes:3,53);
+        var second=Pattern(pending||overflow?LaneBytes:5,59);
+        left.Write.WriteAsync(first).AsTask().WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+        right.Write.WriteAsync(second).AsTask().WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+        if(pending||overflow){
+            bool Ready(string lane){
+                var state=F(capture,lane);
+                lock(F(state,"gate"))return (int)F(state,"count")==LaneBytes&&(int)F(state,"calls")==2;
+            }
+            while(!Ready("output")||!Ready("error")){
+                Need(Stopwatch.GetTimestamp()<cutoff,"TWO_PENDING_READS_UNCONFIRMED");
+                Task.Delay(3).GetAwaiter().GetResult();
+            }
+        }
+        if(overflow){left.Write.WriteByte(17);right.Write.WriteByte(21);}
+        if(!pending){left.Write.Dispose();right.Write.Dispose();}
+        Task snapshot=(Task)type.GetMethod("ObserveOnceAsync",Inspect).Invoke(capture,null);
+        snapshot.WaitAsync(TimeSpan.FromSeconds(7)).GetAwaiter().GetResult();
+        object data=P(snapshot,"Result");
+        var aPrefix=Prefix(data,"Stdout");var zPrefix=Prefix(data,"Stderr");
+        bool borrowedA=View(aPrefix,capture,"output"),borrowedZ=View(zPrefix,capture,"error");
+        Need(aPrefix.Span.SequenceEqual(first)&&zPrefix.Span.SequenceEqual(second),
+            "PRESERVED_BOUNDED_PREFIX");
+        Need(borrowedA==revised&&borrowedZ==revised,"ORIGINAL_BACKING_STORE");
+        bool eof=(bool)P(data,"BothConfirmedEof");
+        Need(eof==(!pending&&!overflow)&&(bool)F(data,"TimedOut")==pending,"EOF_OR_TIMEOUT_FACT");
+        Need((bool)F(F(data,"Stdout"),"Overflow")==overflow&&(bool)F(F(data,"Stderr"),"Overflow")==overflow,"SENTINEL_OVERFLOW");
+        var codec=typeof(CC02RawFreezeWitness).GetMethod("SealTrailer",Static).MakeGenericMethod(data.GetType());
+        byte[] trailer=(byte[])codec.Invoke(null,new[]{(object)a,data,first.Length+second.Length});
+        if(pending){
+            Need((bool)P(capture,"HasPendingReads"),"EXPECTED_ORIGINAL_PENDING");
+            left.Write.WriteByte(111);right.Write.WriteByte(112);
+            left.Write.Dispose();right.Write.Dispose();
+        }
+        ((Task)P(capture,"Settlement")).WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        if(pending){
+            byte[] leftBacking=(byte[])F(F(capture,"output"),"bytes");
+            byte[] rightBacking=(byte[])F(F(capture,"error"),"bytes");
+            Need(leftBacking[LaneBytes]==111&&rightBacking[LaneBytes]==112,"ORIGINAL_LATE_SENTINEL_UNOBSERVED");
+            Need(aPrefix.Span.SequenceEqual(first)&&zPrefix.Span.SequenceEqual(second)&&
+                (int)F(F(capture,"output"),"calls")==2&&(int)F(F(capture,"error"),"calls")==2,
+                "NEW_DISPATCH_OR_PREFIX_MUTATION");
+        }
+        return new{mode,copiedPayload=revised?0:first.Length+second.Length,borrowedA,borrowedZ,eof,
+            timedOut=(bool)F(data,"TimedOut"),overflow,first=first.Length,second=second.Length,
+            actualCalls=(int)F(F(data,"Stdout"),"Calls")+(int)F(F(data,"Stderr"),"Calls"),
+            serializedSha=Convert.ToHexString(SHA256.HashData(trailer)).ToLowerInvariant()};
+    }
+
+    public static string Run(string prior,string revised,string image){
+        var a=Assembly.LoadFrom(prior);var z=Assembly.LoadFrom(revised);
+        var cmd=new ProcessStartInfo(image){UseShellExecute=false,CreateNoWindow=true,
+            RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true};
+        foreach(var item in new[]{"-NoLogo","-NoProfile","-NonInteractive","-Command",
+            "if ([Console]::ReadLine() -ceq 'release') { exit 0 }; exit 23"})cmd.ArgumentList.Add(item);
+        using var child=Process.Start(cmd);
+        long birth=child.StartTime.ToFileTimeUtc();
+        using var original=new SafeFileHandle(child.SafeHandle.DangerousGetHandle(),false);
+        var stdout=child.StandardOutput.ReadToEndAsync();
+        var stderr=child.StandardError.ReadToEndAsync();
+        List<object> rows=new();
+        try{
+            foreach(string mode in new[]{"pending","settled","overflow"}){
+                object old=RunMode(a,original,child.Id,mode,false);
+                object next=RunMode(z,original,child.Id,mode,true);
+                Need((string)P(old,"serializedSha")== (string)P(next,"serializedSha")&&
+                    (int)P(old,"actualCalls")== (int)P(next,"actualCalls"),"RAW_SERIALIZATION_OR_R2_CHANGED");
+                rows.Add(new{mode,old,next});
+                Need(!child.HasExited,"TARGET_FAILED_BEFORE_DIAGNOSTIC_RELEASE");
+            }
+        }finally{
+            if(!child.HasExited){child.StandardInput.WriteLine("release");child.StandardInput.Close();}
+            Need(child.WaitForExit(5000),"ORIGINAL_DIAGNOSTIC_EXIT_UNKNOWN");
+        }
+        Need(child.ExitCode==0&&child.StartTime.ToFileTimeUtc()==birth&&
+            Task.WhenAll(stdout,stderr).Wait(TimeSpan.FromSeconds(4))&&stdout.Result.Length==0&&stderr.Result.Length==0,"DIAGNOSTIC_TERMINAL_OR_EOF");
+        return JsonSerializer.Serialize(new{schema="cc02-zero-copy-outer-prefix-real-pipes-v1",rows,
+            diagnosticPid=child.Id,originalTerminal=true,bothEof=true,formalStarts=0,credentialReads=0,protectedWrites=0});
+    }
+}

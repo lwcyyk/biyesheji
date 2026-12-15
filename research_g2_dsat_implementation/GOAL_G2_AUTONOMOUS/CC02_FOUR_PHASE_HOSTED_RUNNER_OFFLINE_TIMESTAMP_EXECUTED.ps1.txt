@@ -1,0 +1,62 @@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$evidence=Get-Content -LiteralPath 'CC02_FOUR_PHASE_HOSTED_RUNNER_OFFLINE_SIGNATURE_ACTUAL_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$f=[IO.FileStream]::new($evidence.path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+try{
+    if($f.Length -ne $evidence.readBytes){throw 'Installed signature changed'}
+    $p7x=[byte[]]::new($evidence.readBytes);$f.ReadExactly($p7x)
+    $hex=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($p7x)).ToLowerInvariant()
+    if($hex -cne $evidence.signatureSha256){throw 'Installed CMS SHA changed'}
+}finally{$f.Dispose()}
+$cms=[Security.Cryptography.Pkcs.SignedCms]::new()
+$cms.Decode([byte[]]$p7x[4..($p7x.Length-1)])
+$cms.CheckSignature($true)
+function Offline-Chain($cert,$extra,[datetime]$time,[string]$purpose){
+    $chain=[Security.Cryptography.X509Certificates.X509Chain]::new()
+    try{
+        $policy=$chain.ChainPolicy
+        $policy.DisableCertificateDownloads=$true
+        $policy.RevocationMode=[Security.Cryptography.X509Certificates.X509RevocationMode]::Offline
+        $policy.VerificationTime=$time
+        $policy.UrlRetrievalTimeout=[TimeSpan]::FromSeconds(2)
+        $policy.ExtraStore.AddRange($extra)
+        [void]$policy.ApplicationPolicy.Add([Security.Cryptography.Oid]::new($purpose))
+        $pass=$chain.Build($cert)
+        return [ordered]@{valid=$pass;status=@($chain.ChainStatus|ForEach-Object {[string]$_.Status});
+            chain=@($chain.ChainElements|ForEach-Object {$_.Certificate.Thumbprint})}
+    }finally{$chain.Dispose()}
+}
+$all=@(foreach($signer in $cms.SignerInfos){
+    foreach($a in $signer.UnsignedAttributes){
+        if($a.Oid.Value -notin @('1.3.6.1.4.1.311.3.3.1','1.2.840.113549.1.9.16.2.14')){continue}
+        foreach($content in $a.Values){
+            $token=$null
+            $used=0
+            $bytes=[ReadOnlyMemory[byte]]::new($content.RawData)
+            if(![Security.Cryptography.Pkcs.Rfc3161TimestampToken]::TryDecode($bytes,[ref]$token,[ref]$used) -or $used -ne $content.RawData.Length){
+                throw 'Malformed installed timestamp'
+            }
+            $stamp=$token.TokenInfo.Timestamp.UtcDateTime
+            $stampCms=$token.AsSignedCms()
+            $ts=$null
+            $bound=$token.VerifySignatureForSignerInfo($signer,[ref]$ts,$stampCms.Certificates)
+            if(!$bound -or $null -eq $ts){throw 'Installed timestamp missing main signature imprint'}
+            $within=$stamp -ge $signer.Certificate.NotBefore.ToUniversalTime() -and $stamp -le $signer.Certificate.NotAfter.ToUniversalTime()
+            [ordered]@{timestamp=$stamp.ToString('o');timestampOid=$a.Oid.Value;
+                signatureImprintVerified=$bound;withinCodeSignerValidity=$within;
+                timestampSigner=$ts.Subject;
+                codeSigningOfflineChain=(Offline-Chain $signer.Certificate $cms.Certificates $stamp '1.3.6.1.5.5.7.3.3');
+                timestampOfflineChain=(Offline-Chain $ts $stampCms.Certificates $stamp '1.3.6.1.5.5.7.3.8')}
+        }
+    }
+})
+$result=[ordered]@{schema='cc02-installed-appx-offline-timestamp-v1';recordedAt=(Get-Date).ToString('o');
+    signatureSha256=$hex;actualSignedBlockMap=$evidence.previousBlockMapSha256;timestamps=$all;
+    certificateDownloadsDisabled=$true;revocationPolicy='Offline';registeredStatus=$evidence.installedStatus;
+    prepSignatureReadBytes=$p7x.Length;formalDependencyAdmission='INCOMPLETE';formalStarts=0;protectedWrites=0;credentialReads=0}
+$p=Join-Path $root 'CC02_FOUR_PHASE_HOSTED_RUNNER_OFFLINE_TIMESTAMP_ACTUAL_V1.json'
+$out=[IO.FileStream]::new($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$b=$utf8.GetBytes(($result|ConvertTo-Json -Depth 14 -Compress)+[char]10);$out.Write($b);$out.Flush($true)}finally{$out.Dispose()}
+$result|ConvertTo-Json -Depth 14 -Compress

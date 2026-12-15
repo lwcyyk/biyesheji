@@ -1,0 +1,150 @@
+class Native:
+    """Owned Win32 operations; constructed only after independent policy admission."""
+    def __init__(self, budget, policy):
+        require(os.name == "nt" and ctypes.sizeof(ctypes.c_void_p) == 8, "WINDOWS_AMD64_REQUIRED")
+        self.budget, self.policy, self.handles = budget, policy, set()
+        self.close_attempted = set()
+        H, D, Q = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64
+        S, L = ctypes.c_size_t, ctypes.c_int64
+        class SA(ctypes.Structure):
+            _fields_ = [("length", D), ("descriptor", H), ("inherit", ctypes.c_int32)]
+        class FT(ctypes.Structure):
+            _fields_ = [("low", D), ("high", D)]
+        class IO(ctypes.Structure):
+            _fields_ = [("v" + str(i), Q) for i in range(6)]
+        class BASIC(ctypes.Structure):
+            _fields_ = [("process_time", L), ("job_time", L), ("flags", D),
+                        ("min_ws", S), ("max_ws", S), ("active", D),
+                        ("affinity", S), ("priority", D), ("scheduling", D)]
+        class EXT(ctypes.Structure):
+            _fields_ = [("basic", BASIC), ("io", IO), ("process_memory", S),
+                        ("job_memory", S), ("peak_process", S), ("peak_job", S)]
+        class SI(ctypes.Structure):
+            _fields_ = [("cb", D), ("reserved", ctypes.c_wchar_p), ("desktop", ctypes.c_wchar_p),
+                        ("title", ctypes.c_wchar_p), ("x", D), ("y", D), ("xs", D), ("ys", D),
+                        ("xc", D), ("yc", D), ("fill", D), ("flags", D),
+                        ("show", ctypes.c_uint16), ("reserved2n", ctypes.c_uint16),
+                        ("reserved2", H), ("stdin", H), ("stdout", H), ("stderr", H)]
+        class SIX(ctypes.Structure):
+            _fields_ = [("base", SI), ("attributes", H)]
+        class PI(ctypes.Structure):
+            _fields_ = [("process", H), ("thread", H), ("pid", D), ("tid", D)]
+        for structure, size in ((SA, 24), (FT, 8), (IO, 48), (BASIC, 64), (EXT, 144),
+                                (SI, 104), (SIX, 112), (PI, 24)):
+            require(ctypes.sizeof(structure) == size, "WIN32_ABI_SIZE")
+        self.SA, self.FT, self.EXT, self.SIX, self.PI = SA, FT, EXT, SIX, PI
+        self.dll = ctypes.WinDLL("kernel32.dll", use_last_error=True, winmode=0x800)
+        ptr = ctypes.POINTER
+        signatures = {
+            "CreatePipe": ([ptr(H), ptr(H), ptr(SA), D], ctypes.c_int32),
+            "SetHandleInformation": ([H, D, D], ctypes.c_int32),
+            "CreateJobObjectW": ([H, ctypes.c_wchar_p], H),
+            "SetInformationJobObject": ([H, ctypes.c_int32, H, D], ctypes.c_int32),
+            "QueryInformationJobObject": ([H, ctypes.c_int32, H, D, ptr(D)], ctypes.c_int32),
+            "GetCurrentProcess": ([], H),
+            "GetProcessId": ([H], D),
+            "GetProcessTimes": ([H, ptr(FT), ptr(FT), ptr(FT), ptr(FT)], ctypes.c_int32),
+            "QueryFullProcessImageNameW": ([H, D, ctypes.c_wchar_p, ptr(D)], ctypes.c_int32),
+            "InitializeProcThreadAttributeList": ([H, D, D, ptr(S)], ctypes.c_int32),
+            "UpdateProcThreadAttribute": ([H, D, S, H, S, H, H], ctypes.c_int32),
+            "DeleteProcThreadAttributeList": ([H], None),
+            "CreateProcessW": ([ctypes.c_wchar_p, ctypes.c_wchar_p, H, H, ctypes.c_int32,
+                                D, H, ctypes.c_wchar_p, H, ptr(PI)], ctypes.c_int32),
+            "AssignProcessToJobObject": ([H, H], ctypes.c_int32),
+            "IsProcessInJob": ([H, H, ptr(ctypes.c_int32)], ctypes.c_int32),
+            "ResumeThread": ([H], D),
+            "WaitForSingleObject": ([H, D], D),
+            "GetExitCodeProcess": ([H, ptr(D)], ctypes.c_int32),
+            "TerminateJobObject": ([H, D], ctypes.c_int32),
+            "TerminateProcess": ([H, D], ctypes.c_int32),
+            "CloseHandle": ([H], ctypes.c_int32),
+            "PeekNamedPipe": ([H, H, D, H, ptr(D), H], ctypes.c_int32),
+            "ReadFile": ([H, H, D, ptr(D), H], ctypes.c_int32),
+            "WriteFile": ([H, H, D, ptr(D), H], ctypes.c_int32),
+            "GetFileType": ([H], D),
+        }
+        self.functions = {}
+        for name, (args, returns) in signatures.items():
+            function = getattr(self.dll, name)
+            function.argtypes, function.restype = args, returns
+            self.functions[name] = function
+        self.calls = {}
+
+    def call(self, name, *args, cleanup=False):
+        require(time.monotonic() < self.budget.hard_deadline, "NATIVE_HARD_CUTOFF_UNCONFIRMED")
+        if not cleanup:
+            self.budget.admit()
+            require(self.budget.used["win32"] + 64 < self.budget.limits["win32"], "CLEANUP_RESERVE")
+        self.budget.take("win32", 1)
+        ctypes.set_last_error(0)
+        result = self.functions[name](*args)
+        code = ctypes.get_last_error()
+        key = name + "/" + str(code) + ("/cleanup" if cleanup else "/work")
+        self.calls[key] = self.calls.get(key, 0) + 1
+        return result, code
+
+    def good(self, name, *args, cleanup=False):
+        value, error = self.call(name, *args, cleanup=cleanup)
+        if not value:
+            raise OSError(error, "R53_WIN32_" + name)
+        return value
+
+    def own(self, handle):
+        require(handle and handle != ctypes.c_void_p(-1).value, "INVALID_OWNED_HANDLE")
+        self.handles.add(int(handle))
+        require(len(self.handles) <= 16, "OWNED_HANDLE_LIMIT")
+        return int(handle)
+
+    def close(self, handle):
+        require(handle in self.handles, "HANDLE_NOT_OWNED")
+        require(handle not in self.close_attempted, "HANDLE_CLOSE_UNCONFIRMED_NO_RETRY")
+        self.close_attempted.add(handle)
+        self.good("CloseHandle", handle, cleanup=True)
+        self.handles.remove(handle)
+
+    def pipe(self, size, child_read=False):
+        reader, writer = ctypes.c_void_p(), ctypes.c_void_p()
+        sa = self.SA(ctypes.sizeof(self.SA), None, 1)
+        self.good("CreatePipe", ctypes.byref(reader), ctypes.byref(writer), ctypes.byref(sa), size)
+        r, w = self.own(reader.value), self.own(writer.value)
+        self.good("SetHandleInformation", w if child_read else r, 1, 0)
+        return r, w
+
+    def identity(self, process):
+        pid = self.good("GetProcessId", process)
+        times = [self.FT() for _ in range(4)]
+        self.good("GetProcessTimes", process, *(ctypes.byref(x) for x in times))
+        image, length = ctypes.create_unicode_buffer(32768), ctypes.c_uint32(32768)
+        self.good("QueryFullProcessImageNameW", process, 0, image, ctypes.byref(length))
+        require(Path(image.value) == Path(PYTHON), "PROCESS_IMAGE_CHANGED")
+        return {"pid": pid, "creation_ticks": times[0].low + (times[0].high << 32), "image": image.value}
+
+    def make_job(self):
+        job = self.own(self.good("CreateJobObjectW", None, None))
+        info = self.EXT()
+        info.basic.flags, info.basic.active = 0x2000 | 0x8 | 0x100 | 0x200, 1
+        limit = self.policy["resources"][4]["approved_maximum"]["worker_process_commit_bytes"]
+        require(limit > 0, "WORKER_COMMIT_LIMIT")
+        info.process_memory = info.job_memory = limit
+        self.good("SetInformationJobObject", job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        return job
+
+    def in_job(self, process, job):
+        answer = ctypes.c_int32()
+        self.good("IsProcessInJob", process, job, ctypes.byref(answer))
+        require(answer.value == 1, "JOB_MEMBERSHIP_UNCONFIRMED")
+
+
+    def drain(self, handle, target):
+        available = ctypes.c_uint32()
+        ok, error = self.call("PeekNamedPipe", handle, None, 0, None, ctypes.byref(available), None)
+        if not ok:
+            require(error == 109, "PIPE_OBSERVATION_FAILED")
+            return False
+        if available.value:
+            amount = min(4096, available.value)
+            data, count = ctypes.create_string_buffer(amount), ctypes.c_uint32()
+            self.good("ReadFile", handle, data, amount, ctypes.byref(count), None)
+            require(count.value <= amount and len(target) + count.value <= 65536, "RAW_PIPE_CAP_EXCEEDED")
+            target.extend(data.raw[:count.value])
+        return bool(available.value)

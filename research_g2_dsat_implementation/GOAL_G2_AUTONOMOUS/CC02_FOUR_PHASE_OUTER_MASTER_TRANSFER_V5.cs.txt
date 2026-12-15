@@ -1,0 +1,129 @@
+using System;
+using System.Buffers.Binary;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+internal static class CC02OuterMasterTransferV4
+{
+    internal const int FrameBytes=112;
+    const uint MasterAccess=0x00120087;
+    static ReadOnlySpan<byte> Magic=>"CC02MSH1"u8;
+
+    [StructLayout(LayoutKind.Sequential,Size=56)]
+    struct ObjectBasic { internal uint Attribute,GrantedAccess,Handles,References; }
+
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern uint GetProcessId(SafeFileHandle process);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetProcessTimes(SafeFileHandle process,out long born,out long gone,out long kernel,out long user);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool DuplicateHandle(IntPtr local,SafeFileHandle source,SafeFileHandle target,out IntPtr remote,
+        uint rights,bool inherit,uint options);
+    [DllImport("ntdll.dll",ExactSpelling=true)]
+    static extern int NtQueryObject(SafeFileHandle file,int kind,out ObjectBasic value,int capacity,out int used);
+
+    static void Need(bool c,string issue){if(!c)throw new InvalidOperationException(issue);}
+    static void Win(bool c){if(!c)throw new Win32Exception(Marshal.GetLastWin32Error());}
+
+    internal sealed class Target
+    {
+        internal SafeFileHandle OriginalProcess => process;
+        readonly SafeFileHandle process;
+        internal readonly int Pid;
+        internal readonly long Created;
+
+        Target(SafeFileHandle process,int pid,long created){this.process=process;Pid=pid;Created=created;}
+
+        // Callers pass their original creation reference, never a reopened handle obtained from a pid.
+        internal static Target Bind(CC02ArmedSourceEnvelopeV4.Meter meter,SafeFileHandle original,int expectedPid)
+        {
+            Need(expectedPid>0&&expectedPid!=Environment.ProcessId&&original!=null&&!original.IsClosed&&!original.IsInvalid,
+                "OUTER_TARGET_CREATION_REFERENCE");
+            meter.Read(4);Need(GetProcessId(original)==(uint)expectedPid,"OUTER_TARGET_PID");
+            return ObserveBirth(meter,original,expectedPid);
+        }
+
+        internal static Target BindCreated(CC02ArmedSourceEnvelopeV4.Meter meter,CC02OuterSupervisorCreationV1.Created created)
+        {
+            Need(created!=null&&created.Tid>0&&created.Thread!=null&&!created.Thread.IsClosed&&!created.Thread.IsInvalid&&
+                created.Pid>0&&created.Pid<=int.MaxValue&&created.Pid!=Environment.ProcessId&&
+                created.Process!=null&&!created.Process.IsClosed&&!created.Process.IsInvalid,
+                "OUTER_TARGET_CREATED_PAIR");
+            Need(created.TakeTarget(),"OUTER_TARGET_CREATED_PAIR_REUSED");
+            return ObserveBirth(meter,created.Process,checked((int)created.Pid));
+        }
+
+        static Target ObserveBirth(CC02ArmedSourceEnvelopeV4.Meter meter,SafeFileHandle original,int pid)
+        {
+            meter.Read(32);Win(GetProcessTimes(original,out long created,out long gone,out _,out _));
+            Need(created>0&&gone==0,"OUTER_TARGET_NOT_LIVE");
+            return new Target(original,pid,created);
+        }
+
+        internal byte[] Offer(CC02ArmedSourceEnvelopeV4.Meter meter,FileStream originalMaster,
+            CC02ArmedSourceEnvelopeV4.Reservation reservation,byte[] scopeSha)
+        {
+            Need(scopeSha?.Length==32&&originalMaster!=null&&reservation!=null,"OUTER_OFFER_BIND_WIDTH");
+            Need(reservation.BoundTo(Pid,Created,scopeSha),"OUTER_OFFER_TARGET_OR_SCOPE");
+            Need(reservation.TryConsume(originalMaster),"OUTER_OFFER_ALREADY_ATTEMPTED_OR_WRONG_MASTER");
+            var frame=new byte[FrameBytes];
+            Magic.CopyTo(frame);BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(8),1);
+            reservation.CopyFileId().CopyTo(frame,24);reservation.CopyCatalog().CopyTo(frame,48);scopeSha.CopyTo(frame,80);
+            meter.Operation();
+            Win(DuplicateHandle(new IntPtr(-1),originalMaster.SafeFileHandle,process,out IntPtr alias,MasterAccess,false,0));
+            Need(alias.ToInt64()>0,"OUTER_OFFER_EFFECT_UNKNOWN");
+            BinaryPrimitives.WriteInt64LittleEndian(frame.AsSpan(16),alias.ToInt64());
+            return frame;
+        }
+    }
+
+    internal sealed class Adoption : CC02RunReceiverV18.IVerifiedMaster
+    {
+        readonly byte[] fileId,catalog,scopeSha,joint;
+        int attempted;
+        FileStream accepted;
+
+        // Commitments come from the independently authenticated launch exchange.
+        internal Adoption(byte[] fileId,byte[] catalog,byte[] scopeSha,byte[] joint)
+        {
+            Need(fileId?.Length==24&&catalog?.Length==32&&scopeSha?.Length==32&&joint?.Length==32,"OUTER_ADOPT_BIND_WIDTH");
+            this.fileId=(byte[])fileId.Clone();this.catalog=(byte[])catalog.Clone();
+            this.scopeSha=(byte[])scopeSha.Clone();this.joint=(byte[])joint.Clone();
+        }
+
+        internal bool Matches(byte[] scope,byte[] expectedJoint)=>scopeSha.AsSpan().SequenceEqual(scope)&&joint.AsSpan().SequenceEqual(expectedJoint);
+        bool CC02RunReceiverV18.IVerifiedMaster.MatchesAdopted(FileStream actual,byte[] expectedId) =>
+            accepted!=null&&ReferenceEquals(actual,accepted)&&fileId.AsSpan().SequenceEqual(expectedId);
+        internal byte[] CopyId()=>(byte[])fileId.Clone();
+        internal byte[] CopyCatalog()=>(byte[])catalog.Clone();
+
+        internal FileStream Accept(CC02ArmedSourceEnvelopeV4.Meter meter,byte[] frame,long actualCreated,out SafeFileHandle uncertain)
+        {
+            uncertain=null;
+            Need(Interlocked.CompareExchange(ref attempted,1,0)==0,"OUTER_ADOPTION_ALREADY_ATTEMPTED");
+            Need(actualCreated>0&&frame?.Length==FrameBytes&&frame.AsSpan(0,8).SequenceEqual(Magic)&&
+                BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(8))==1&&BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(12))==0&&
+                frame.AsSpan(24,24).SequenceEqual(fileId)&&frame.AsSpan(48,32).SequenceEqual(catalog)&&frame.AsSpan(80,32).SequenceEqual(scopeSha),
+                "OUTER_OFFER_FRAME_SCOPE");
+            long numeric=BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(16));
+            Need(numeric>0,"OUTER_OFFER_HANDLE");
+            using var pending=new SafeFileHandle(new IntPtr(numeric),false);
+            meter.Read(56);
+            Need(NtQueryObject(pending,0,out var facts,56,out int used)==0&&used==56&&facts.GrantedAccess==MasterAccess,
+                "OUTER_MASTER_CAPABILITY");
+            Need(CC02ArmedSourceEnvelopeV4.Inspect(meter,pending,fileId,scopeSha,catalog,joint,Environment.ProcessId,actualCreated)==
+                "ARMED_OUTCOME_UNKNOWN","OUTER_MASTER_ARM");
+            meter.Read(8);
+            Need(RandomAccess.GetLength(pending)==CC02ArmedSourceEnvelopeV4.BodyStart,"OUTER_MASTER_RESERVATION");
+
+            uncertain=new SafeFileHandle(pending.DangerousGetHandle(),true);
+            var stream=new FileStream(uncertain,FileAccess.ReadWrite,1,false);
+            accepted=stream;
+            uncertain=null;
+            return stream;
+        }
+    }
+}

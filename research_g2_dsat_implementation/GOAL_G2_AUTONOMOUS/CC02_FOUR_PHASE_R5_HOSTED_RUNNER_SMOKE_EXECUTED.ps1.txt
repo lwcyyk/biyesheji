@@ -1,0 +1,53 @@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$build=Get-Content -LiteralPath 'CC02_FOUR_PHASE_R5_HOSTED_RUNNER_BUILD_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$held=[Collections.Generic.List[IO.FileStream]]::new()
+$p=$null
+try{
+    foreach($item in $build.artifacts){
+        $path=Join-Path $root $item.leaf
+        $f=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+        $held.Add($f)
+        if($f.Length -ne $item.bytes -or
+            [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($f)).ToLowerInvariant() -cne $item.sha256){
+            throw 'Hosted diagnostic asset changed'
+        }
+    }
+    $plan=[Diagnostics.ProcessStartInfo]::new((Join-Path $root $build.artifacts[0].leaf))
+    $plan.ArgumentList.Add((Join-Path $root $build.artifacts[2].leaf))
+    $plan.ArgumentList.Add((Join-Path $root $build.artifacts[1].leaf))
+    $plan.Environment['PSModulePath']=Join-Path $PSHOME 'Modules'
+    $plan.WorkingDirectory=$root
+    $plan.UseShellExecute=$false
+    $plan.CreateNoWindow=$true
+    $plan.RedirectStandardInput=$true
+    $plan.RedirectStandardOutput=$true
+    $plan.RedirectStandardError=$true
+    $p=[Diagnostics.Process]::Start($plan)
+    $initial=$p.StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture)
+    $stdout=$p.StandardOutput.ReadLineAsync()
+    $stderr=$p.StandardError.ReadToEndAsync()
+    if(!$stdout.Wait(10000)){throw 'Hosted child ready timeout'}
+    $line=$stdout.GetAwaiter().GetResult()
+    if($line){$ready=$line|ConvertFrom-Json -AsHashtable}else{$ready=$null}
+    if(!$p.HasExited){$p.StandardInput.WriteLine('release');$p.StandardInput.Close()}
+    $more=$p.StandardOutput.ReadToEndAsync()
+    if(!$p.WaitForExit(7000)){throw 'Hosted child original terminal unknown'}
+    if(![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($more,$stderr),2000)){throw 'Hosted child EOF unknown'}
+    $result=[ordered]@{schema='cc02-r5-hosted-runner-smoke-v1';recordedAt=(Get-Date).ToString('o');pid=$p.Id;birth=$initial;
+        exit=$p.ExitCode;firstLine=$ready;remainingStdout=$more.Result;stderr=$stderr.Result;bothEof=$true;originalTerminal=$true;
+        hostLoaded=$p.ExitCode -eq 0 -and $ready.state -ceq 'READY' -and $ready.managed -ceq '10.0.14';
+        testOnly=$true;formalStarts=0;credentialReads=0;protectedWrites=0}
+    $path=Join-Path $root 'CC02_FOUR_PHASE_R5_HOSTED_RUNNER_SMOKE_ACTUAL_V1.json'
+    $out=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$b=$utf8.GetBytes(($result|ConvertTo-Json -Depth 10 -Compress)+[char]10);$out.Write($b);$out.Flush($true)}finally{$out.Dispose()}
+    $result|ConvertTo-Json -Depth 10 -Compress
+}finally{
+    if($null -ne $p){
+        if(!$p.HasExited){try{$p.StandardInput.Close()}catch{};if(!$p.WaitForExit(3000)){$p.Kill();$null=$p.WaitForExit(3000)}}
+        if($p.HasExited){$p.Dispose()}
+    }
+    foreach($f in $held){$f.Dispose()}
+}

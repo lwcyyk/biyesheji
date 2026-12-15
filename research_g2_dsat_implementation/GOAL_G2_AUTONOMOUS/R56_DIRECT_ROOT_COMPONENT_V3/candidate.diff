@@ -1,0 +1,168 @@
+--- candidate_v2/root_provider.py
++++ candidate_v3/root_provider.py
+@@ -111,25 +111,24 @@
+ 
+ class Protection:
+     def __init__(self, reader, budget, counter, native, admission, recipient=None, direct_components=None):
+-        need(type(direct_components) is tuple and len(direct_components) == 3, "DIRECT_COMPONENTS_UNBOUND")
+-        self._direct_backend, self._direct_directory, self._direct_files = direct_components
++        need(type(direct_components) is tuple and len(direct_components) == 4, "DIRECT_COMPONENTS_UNBOUND")
++        self._direct_backend, self._direct_directory, self._direct_files, self.sdk = direct_components
+         need(admission.get("authority_mode") == "ELEVATED_ADMIN_TCB"
+              and admission.get("trusted_principals") == ["S-1-5-18", "S-1-5-32-544"]
+              and type(admission.get("parent_objects")) is dict,
+              "R56_AUTHORITY_MODE_REQUIRED")
+         raw = reader(SDK, SDK_BYTES)
+         need(len(raw) == SDK_BYTES and hashlib.sha256(raw).hexdigest() == SDK_SHA, "SDK_SOURCE")
+-        self.sdk = loaded(raw, SDK, "_r56_qualified_sdk_" + str(os.getpid()))
++        # The original SDK bytes remain a source pin; direct SDK loading is an external prerequisite.
+         self.ledger = Bridge(budget, counter, native, {"handles": budget.limits.get("handles", 16)})
+-        self.api = self.sdk.Win32(self.ledger)
++        self.api = self.sdk.Win32(self.ledger, self._direct_backend)
+         self._guard_sdk_creation_methods()
+         self._guard_native_creation_methods(native)
+         # Reuse the observed Win32 queries with this contract's exact Py312
+         # image; the CC02 convenience guard is fixed to its own Py314 image.
+         with self.ledger._lock:
+             self.ledger.admit_native(1)
+-            self.ledger.charge("open_R56_actual_self_query")
+-            process = self.sdk.OwnedHandle(self.api, self.api.OpenProcess(0x1000, False, os.getpid()), "R56_self")
++            process = self.api.open_process(0x1000, os.getpid(), operation="open_R56_actual_self_query")
+         try:
+             facts = self.api.fingerprint(process, expected_pid=os.getpid())
+             token = self.api.token(process)
+@@ -144,7 +143,7 @@
+         self.pending_files = []
+         self.recipient, self.exports = recipient, []
+         self.parent_objects = admission["parent_objects"]
+-        self.ordinary = self.api.linked_ordinary_token()
++        self.ordinary = self.api.linked_ordinary_token(self.actor)
+ 
+     def _guard_sdk_creation_methods(self):
+         # RLock spans each existing SDK method and all of its handle adoption.
+@@ -189,7 +188,7 @@
+     def protected(self, handle, path, directory=False):
+         facts = self.api.identity(handle, Path(path), directory=directory)
+         descriptor = self.api.descriptor(handle)
+-        granted = self.api.allowed_mask(descriptor["raw"], self.ordinary)
++        granted = self.api.allowed_mask(handle, descriptor["raw"], self.ordinary)
+         need(descriptor["owner"] in ("S-1-5-18", "S-1-5-32-544", self.sdk.TRUSTED_INSTALLER_SID)
+              and descriptor["protected"] and not (granted & MUTATION), "R56_OBJECT_AUTHORITY")
+         self.records.append({"path": str(path), "object": facts,
+@@ -224,19 +223,15 @@
+         target = self.recipient
+         with self.ledger._lock:
+             self.ledger.admit_native(1)
+-            self.ledger.charge("open_original_ROOT_query_duplicate")
+-            process = self.sdk.OwnedHandle(self.api, self.api.OpenProcess(0x1040, False, target["pid"]), "ROOT_recipient")
++            process = self.api.open_process(0x1040, target["pid"], operation="open_original_ROOT_query_duplicate")
+         try:
+             actual = self.api.fingerprint(process, expected_pid=target["pid"])
+             need(actual["created"] == target["creation_ticks"] and actual["exited"] == 0
+                  and Path(actual["image"]) == Path(target["image"]), "OUTPUT_PIN_ROOT_BIRTH")
+-            duplicate = ctypes.c_void_p()
+-            self.ledger.charge("DuplicateHandle_directory_to_ROOT")
+-            self.api.win(self.api.DuplicateHandle(ctypes.c_void_p(-1), handle.value, process.value,
+-                ctypes.byref(duplicate), 0x120081, False, 0), "directory handoff to original ROOT")
+-            need(duplicate.value, "OUTPUT_PIN_DUPLICATE_UNKNOWN")
++            duplicate, remote_record = self.api.duplicate_remote(handle, process, 0x120081)
++            need(duplicate and remote_record["state"] == "REMOTE_ISSUED_UNCONFIRMED", "OUTPUT_PIN_DUPLICATE_UNKNOWN")
+             self.exports.append({"path": str(path), "identity": facts["identity"],
+-                                 "handle": int(duplicate.value), "ROOT_identity": target})
++                                 "handle": int(duplicate), "ROOT_identity": target})
+         finally:
+             process.close()
+ 
+@@ -308,6 +303,7 @@
+                  (r["state"] == "RETURNED" and r["status"] < 0 and not r["returned"].value)
+                  for r in self.pending_creations), "DIRECTORY_RETURN_SLOT_UNKNOWN")
+         self._direct_files.check_file_states(self)
++        self.direct_local_resolution = self.api.local_resolution(self.exports)
+ 
+ 
+ def provider(reference, reader):
+@@ -543,12 +539,22 @@
+     raw = canonical({"schema": "r56-successor-final-counters/1", "role": role,
+         "usage_before_report": dict(budget.used), "report_io_calls": 2,
+         "exported_directory_pins": protection.exports,
+-        "io_after_report": budget.used["io"] + 2, "protection_close_confirmed": True})
++        "io_after_report": budget.used["io"] + 2, "protection_close_confirmed": True,
++        "direct_local_resolution": protection.direct_local_resolution})
+     need(len(raw) <= 4096, "FINAL_ACCOUNT_CAP")
+     budget.take("payload", len(raw))
+     returned = io("suite.final_stdout.close", sys.stdout.buffer.write, raw)
+     need(returned == len(raw), "FINAL_ACCOUNT_SHORT_WRITE")
+     io("suite.final_flush.close", sys.stdout.buffer.flush)
++
++
++def validate_direct_final(final):
++    status = final.get("direct_local_resolution")
++    exports = final.get("exported_directory_pins")
++    need(type(status) is dict and type(exports) is list and status.get("local") == "RELEASED"
++         and status.get("remote_count") == len(exports)
++         and status.get("remote") == ("ROOT_CONFIRMATION_PENDING" if exports else "NONE"),
++         "DIRECT_FINAL_PENDING")
+ 
+ 
+ class RootBudget:
+@@ -609,6 +615,7 @@
+     final = json.loads(raw)
+     need(final["schema"] == "r56-successor-final-counters/1" and final["role"] == "L"
+          and final["protection_close_confirmed"] is True, "ROOT_L_FINAL_ACCOUNT")
++    validate_direct_final(final)
+     protection.adopt_exports(final["exported_directory_pins"], root_identity,
+                              (str(base.parent), str(base)))
+     files = []
+@@ -738,7 +745,7 @@
+     budget.take("read_bytes", counter["read_bytes"])
+     bootstrap_budget = budget
+     native = types.SimpleNamespace(handles=set(), calls={})
+-    protection = Protection(initial_read, budget, counter, native, manifest["authority"], direct_components=_DIRECT_COMPONENTS)
++    protection = Protection(initial_read, budget, counter, native, manifest["authority"], direct_components=_DIRECT_COMPONENTS["root"])
+     protection.ledger.pending_remote = 4
+     # The SDK bootstrap read happened after RootBudget creation; import its
+     # previously uncharged delta exactly once.
+@@ -802,6 +809,7 @@
+         _, hraw = protection.api.file_bytes(Path(HOST), sources[HOST]["bytes"])
+         need(hashlib.sha256(hraw).hexdigest() == sources[HOST]["sha256"], "ROOT_H_SOURCE")
+         h = loaded(hraw, HOST, "_r56_trusted_h_root")
++        h._DIRECT_COMPONENTS = _DIRECT_COMPONENTS
+         h.runtime()
+         h.IO_STATE.update(calls=0, read_bytes=0, budget=budget)
+         manifest["_capacity"] = {"successor_native_cleanup_reserve": manifest["root_native_cleanup_reserve"]}
+@@ -843,14 +851,9 @@
+         digest_path = Path(ROOT) / "bootstrap.sha256"
+         digest_writer = protection.open_direct_file(digest_path, PROTECTED_SD)
+         digest_identity = protection.protected(digest_writer, digest_path)
+-        duplicate = ctypes.c_void_p()
+         with protection.ledger._lock:
+             protection.ledger.admit_native(1)
+-            protection.ledger.charge("DuplicateHandle_readonly_digest")
+-            current = protection.api.GetCurrentProcess()
+-            protection.api.win(protection.api.DuplicateHandle(current, digest_writer.value, current,
+-                ctypes.byref(duplicate), 0x120089, True, 0), "readonly bootstrap duplicate")
+-            digest_reader = protection.sdk.OwnedHandle(protection.api, duplicate.value, "digest_readonly")
++            digest_reader = protection.api.duplicate_local(digest_writer, 0x120089, inherit=True)
+             protection.pins.append(digest_reader)
+         stdout_r, stdout_w = create_root_pipe(native, protection, state, "stdout", 32768)
+         stderr_r, stderr_w = create_root_pipe(native, protection, state, "stderr", 32768)
+@@ -897,10 +900,7 @@
+         protection.api.write(digest_writer, digest)
+         protection.api.flush(digest_writer)
+         need(protection.api.identity(digest_writer, digest_path)["bytes"] == 64, "ROOT_DIGEST_LENGTH")
+-        seek = ctypes.WinDLL("kernel32.dll", use_last_error=True).SetFilePointerEx
+-        seek.argtypes, seek.restype = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int32
+-        protection.ledger.charge("SetFilePointerEx_shared_digest_zero")
+-        protection.api.win(seek(digest_writer.value, 0, None, 0), "shared digest seek")
++        protection.api.seek_zero(digest_writer)
+         digest_writer.close()
+         need(digest_writer.closed, "LAST_DIGEST_WRITER_CLOSE_UNKNOWN")
+         digest_reader.close()
+@@ -929,6 +929,7 @@
+         final = json.loads(bytes(streams["ROOT_STDOUT.raw"]))
+         need(final["schema"] == "r56-successor-final-counters/1" and final["role"] == "H"
+              and final["protection_close_confirmed"] is True, "ROOT_H_FINAL_ACCOUNT")
++        validate_direct_final(final)
+         state["H_final_account"] = final
+         protection.adopt_exports(final["exported_directory_pins"], self_identity,
+                                  (str(Path(h.HOST_OUTPUT).parent), h.HOST_OUTPUT))

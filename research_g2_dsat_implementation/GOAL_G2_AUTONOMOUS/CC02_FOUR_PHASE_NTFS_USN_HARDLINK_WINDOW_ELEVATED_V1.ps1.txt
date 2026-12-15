@@ -1,0 +1,197 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+$expectedRoot='D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS'
+if($root -cne $expectedRoot){throw 'Fixed USN evidence root'}
+$who=[Security.Principal.WindowsIdentity]::GetCurrent()
+try{
+    $admin=[Security.Principal.WindowsPrincipal]::new($who).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if(!$admin -or $who.User.Value -cne 'S-1-5-21-3999791725-3004789629-844009965-1001'){
+        throw 'Exact read-only diagnostic subject'
+    }
+    $sid=$who.User.Value
+}finally{$who.Dispose()}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02ReadUsnInterval
+{
+    const uint QueryUsn=0x000900f4, ReadUsn=0x000900bb;
+    const int ReadBytes=65536,MaximumReads=4;
+
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string name,uint access,uint share,IntPtr attributes,uint mode,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,[Out]byte[] data,int length);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool DeviceIoControl(SafeFileHandle file,uint code,byte[] input,int inputLength,
+        [Out]byte[] output,int outputLength,out int returned,IntPtr overlapped);
+
+    static void Win(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidOperationException(issue);}
+    public static SafeFileHandle OpenC()
+    {
+        var h=CreateFileW(@"\\.\C:",0x80000000,3,IntPtr.Zero,3,0,IntPtr.Zero);
+        if(h.IsInvalid){int err=Marshal.GetLastWin32Error();h.Dispose();throw new Win32Exception(err);}
+        return h;
+    }
+    public static byte[] FileIdentity(SafeFileHandle file)
+    {
+        var data=new byte[24];Win(GetFileInformationByHandleEx(file,18,data,data.Length));return data;
+    }
+    public sealed record Journal(ulong Id,long First,long Next,long LowestValid);
+    public sealed record Change(string Role,int Version,long Usn,string Reason);
+    public sealed record Window(int Calls,int Requested,long Cursor,int RecordsParsed,Change[] Matching);
+    public static Journal Query(SafeFileHandle volume)
+    {
+        var data=new byte[256];
+        Win(DeviceIoControl(volume,QueryUsn,null,0,data,data.Length,out int observed,IntPtr.Zero));
+        Need(observed>=56&&observed<=data.Length,"USN_QUERY_WIDTH");
+        ulong id=BitConverter.ToUInt64(data,0);
+        long first=BitConverter.ToInt64(data,8),next=BitConverter.ToInt64(data,16),lowest=BitConverter.ToInt64(data,24);
+        Need(id!=0&&first>=0&&lowest>=0&&next>=first&&next>=lowest,"USN_QUERY_STATE");
+        return new Journal(id,first,next,lowest);
+    }
+    static bool SameId(ReadOnlySpan<byte> row,byte[] id,int version)
+    {
+        if(version==3)return row.Slice(8,16).SequenceEqual(id.AsSpan(8,16));
+        return row.Slice(8,8).SequenceEqual(id.AsSpan(8,8))&&
+            BinaryPrimitives.ReadUInt64LittleEndian(id.AsSpan(16,8))==0;
+    }
+    public static Window Read(SafeFileHandle volume,Journal begin,Journal end,byte[] target,byte[] control)
+    {
+        Need(target?.Length==24&&control?.Length==24&&target.AsSpan(0,8).SequenceEqual(control.AsSpan(0,8))&&
+            !target.AsSpan().SequenceEqual(control),"USN_FIXTURE_ID_SCOPE");
+        Need(begin.Id==end.Id&&begin.Next>=end.First&&begin.Next>=end.LowestValid&&begin.Next<=end.Next,
+            "USN_EPOCH_OR_WINDOW_LOST");
+        long cursor=begin.Next;
+        var input=new byte[48];
+        BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(8),uint.MaxValue);
+        BinaryPrimitives.WriteUInt64LittleEndian(input.AsSpan(32),begin.Id);
+        BinaryPrimitives.WriteUInt16LittleEndian(input.AsSpan(40),2);
+        BinaryPrimitives.WriteUInt16LittleEndian(input.AsSpan(42),3);
+        var output=new byte[ReadBytes];
+        var matching=new List<Change>();
+        int calls=0,records=0;
+        while(cursor<end.Next){
+            Need(calls<MaximumReads,"USN_WINDOW_OVER_BUDGET");
+            BinaryPrimitives.WriteInt64LittleEndian(input,cursor);
+            calls++;
+            Win(DeviceIoControl(volume,ReadUsn,input,input.Length,output,output.Length,out int used,IntPtr.Zero));
+            Need(used>=8&&used<=output.Length,"USN_BLOCK_WIDTH");
+            long next=BinaryPrimitives.ReadInt64LittleEndian(output);
+            Need(next>cursor,"USN_CURSOR_NOT_ADVANCING");
+            for(int at=8;at<used;){
+                Need(used-at>=8,"USN_ENTRY_HEADER");
+                int width=BinaryPrimitives.ReadInt32LittleEndian(output.AsSpan(at));
+                int version=BinaryPrimitives.ReadUInt16LittleEndian(output.AsSpan(at+4));
+                Need((version==2||version==3)&&width>=(version==2?60:76)&&width<=used-at,
+                    "USN_RECORD_WIDTH_OR_VERSION");
+                var row=output.AsSpan(at,width);
+                int usnAt=version==2?24:40;
+                long number=BinaryPrimitives.ReadInt64LittleEndian(row.Slice(usnAt));
+                Need(number>=cursor&&number<next,"USN_RECORD_CURSOR");
+                if(number<end.Next){
+                    records++;
+                    string role=SameId(row,target,version)?"target":SameId(row,control,version)?"decoy":null;
+                    if(role!=null){
+                        uint reason=BinaryPrimitives.ReadUInt32LittleEndian(row.Slice(version==2?40:56));
+                        matching.Add(new Change(role,version,number,"0x"+reason.ToString("x8")));
+                    }
+                }
+                at+=width;
+            }
+            cursor=next;
+        }
+        var after=Query(volume);
+        Need(after.Id==end.Id&&begin.Next>=after.First&&begin.Next>=after.LowestValid,
+            "USN_WINDOW_REPLACED");
+        return new Window(calls,calls*ReadBytes,cursor,records,matching.ToArray());
+    }
+}
+'@ -ErrorAction Stop
+function Hash-Bytes([byte[]]$bytes){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()}
+function Fact([string]$path){
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try{
+        $id=[CC02ReadUsnInterval]::FileIdentity($f.SafeFileHandle)
+        $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($f)).ToLowerInvariant()
+        [ordered]@{rawId=$id;id=[Convert]::ToHexString($id).ToLowerInvariant();bytes=$f.Length;sha=$hash}
+    }finally{$f.Dispose()}
+}
+function Overwrite-Seven([string]$ownedPath,[byte]$first){
+    $f=[IO.FileStream]::new($ownedPath,[IO.FileMode]::Open,[IO.FileAccess]::Write,[IO.FileShare]::Read,1)
+    try{
+        $bytes=[byte[]]@($first,89,78,45,65,33,10)
+        $f.Write($bytes);$f.Flush($true)
+    }finally{$f.Dispose()}
+}
+$volume=$null;$ownedRoot=$null;$sub=$null;$target=$null;$alias=$null;$decoy=$null
+$state='UNKNOWN';$issue=$null;$quiet=$null;$changed=$null;$before=$null;$after=$null;$sameId=$false;$journalId=$null
+try{
+    $volume=[CC02ReadUsnInterval]::OpenC()
+    $pre=[CC02ReadUsnInterval]::Query($volume)
+    $journalId=$pre.Id.ToString([Globalization.CultureInfo]::InvariantCulture)
+    $temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    if([IO.Path]::GetPathRoot($temp) -ine 'C:\'){throw 'Scope requires a C volume fixture'}
+    $ownedRoot=Join-Path $temp ('cc02-usn-window-'+[guid]::NewGuid().ToString('N'))
+    if([IO.Directory]::Exists($ownedRoot)){throw 'Fixture collision'}
+    $null=[IO.Directory]::CreateDirectory($ownedRoot)
+    $sub=Join-Path $ownedRoot 'sibling'
+    $null=[IO.Directory]::CreateDirectory($sub)
+    $target=Join-Path $ownedRoot 'original.data'
+    $alias=Join-Path $sub 'alias.data'
+    $decoy=Join-Path $ownedRoot 'unrelated.data'
+    $seed=[byte[]]@(83,89,78,45,65,33,10)
+    foreach($name in @($target,$decoy)){
+        $f=[IO.FileStream]::new($name,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read,1)
+        try{$f.Write($seed);$f.Flush($true)}finally{$f.Dispose()}
+    }
+    $null=New-Item -ItemType HardLink -Path $alias -Value $target
+    $before=Fact $target
+    $other=Fact $alias
+    $decoyBefore=Fact $decoy
+    if($before.id -cne $other.id -or $before.sha -cne $other.sha -or $before.id -ceq $decoyBefore.id){throw 'Same hard-link object proof'}
+    $quietStart=[CC02ReadUsnInterval]::Query($volume)
+    Overwrite-Seven $decoy 68
+    $quietEnd=[CC02ReadUsnInterval]::Query($volume)
+    $quiet=[CC02ReadUsnInterval]::Read($volume,$quietStart,$quietEnd,$before.rawId,$decoyBefore.rawId)
+    $changeStart=[CC02ReadUsnInterval]::Query($volume)
+    Overwrite-Seven $alias 72
+    $changeEnd=[CC02ReadUsnInterval]::Query($volume)
+    $changed=[CC02ReadUsnInterval]::Read($volume,$changeStart,$changeEnd,$before.rawId,$decoyBefore.rawId)
+    $after=Fact $target
+    $sameId=$before.id -ceq $after.id
+    if(@($quiet.Matching|Where-Object Role -CEQ 'target').Count -or
+        !@($quiet.Matching|Where-Object Role -CEQ 'decoy').Count -or
+        !@($changed.Matching|Where-Object {$_.Role -ceq 'target' -and
+            ([Convert]::ToUInt32($_.Reason.Substring(2),16) -band 7)}).Count -or
+        !$sameId -or $after.bytes -ne $before.bytes -or $after.sha -ceq $before.sha){
+        throw 'USN controlled differential did not hold'
+    }
+    $state='OBSERVED'
+}catch{
+    $errorBase=$_.Exception.GetBaseException()
+    $issue=if($errorBase -is [ComponentModel.Win32Exception]){'win32-'+$errorBase.NativeErrorCode}else{$errorBase.Message}
+}finally{
+    if($volume){$volume.Dispose()}
+    foreach($name in @($alias,$decoy,$target)){if($name){[IO.File]::Delete($name)}}
+    if($sub -and [IO.Directory]::Exists($sub)){[IO.Directory]::Delete($sub,$false)}
+    if($ownedRoot -and [IO.Directory]::Exists($ownedRoot)){[IO.Directory]::Delete($ownedRoot,$false)}
+}
+foreach($f in @($before,$after)){if($f){$f.Remove('rawId')}}
+$row=[ordered]@{schema='cc02-ntfs-usn-same-object-public-window-v1';recordedAt=(Get-Date).ToString('o');pid=$PID;
+    created=(Get-Process -Id $PID).StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture);
+    sid=$sid;administrator=$admin;state=$state;issue=$issue;journalId=$journalId;
+    stableCanonicalFileId=$sameId;before=$before;after=$after;quiet=$quiet;changed=$changed;
+    queryBufferBytes=256;readBytesPerCall=65536;maxReadsPerWindow=4;unrelatedNamesPersisted=0;
+    tempRemoved=(!$ownedRoot -or ![IO.Directory]::Exists($ownedRoot));formalStarts=0;protectedWrites=0;credentialReads=0}
+$f=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_NTFS_USN_HARDLINK_WINDOW_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$raw=$enc.GetBytes(($row|ConvertTo-Json -Depth 12 -Compress)+[char]10);$f.Write($raw);$f.Flush($true)}finally{$f.Dispose()}

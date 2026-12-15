@@ -1,0 +1,342 @@
+$ErrorActionPreference='Stop'
+$source='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V9.ps1'
+$leaf=[IO.Path]::GetFullPath($source)
+$u=[Text.UTF8Encoding]::new($false,$true)
+$raw=[IO.File]::ReadAllText($leaf,$u)
+function Parse([string]$body){
+    $t=$null;$e=$null
+    $tree=[Management.Automation.Language.Parser]::ParseInput($body,[ref]$t,[ref]$e)
+    if($e.Count){throw ($e -join [Environment]::NewLine)}
+    [pscustomobject]@{tree=$tree;tokens=$t}
+}
+function Cut([string]$body,$ranges) {
+    foreach($r in @($ranges|Sort-Object -Property @{Expression={$_.from};Descending=$true})){
+        $body=$body.Remove($r.from,$r.until-$r.from).Insert($r.from,[string]$r.body)
+    }
+    return $body
+}
+function Commands($tree,$rootOnly){
+    $items=$tree.FindAll({param($n)$n -is [Management.Automation.Language.CommandAst]},$true)
+    foreach($item in $items){
+        if($rootOnly){
+            $parent=$item.Parent
+            while($null -ne $parent -and $parent -isnot [Management.Automation.Language.FunctionDefinitionAst]){$parent=$parent.Parent}
+            if($null -ne $parent){continue}
+        }
+        $n=$item.GetCommandName()
+        if($null -eq $n){throw 'DYNAMIC_COMMAND_NEEDS_MANUAL_ANALYSIS'}
+        $n
+    }
+}
+$initial=Parse $raw
+$comm=@($initial.tokens|Where-Object {$_.Kind -eq 'Comment' -and $_.Extent.Text -notmatch '(?i)\A#requires\b'})
+$commentRanges=@($comm|ForEach-Object{@{from=$_.Extent.StartOffset;until=$_.Extent.EndOffset;body=''}})
+$undoc=Cut $raw $commentRanges
+$bodyAst=(Parse $undoc).tree
+$switches=@($bodyAst.FindAll({param($a)$a -is [Management.Automation.Language.SwitchStatementAst]},$true))
+if($switches.Count -ne 1 -or $switches[0].Condition.Extent.Text -cne '$Phase'){throw 'PHASE_SWITCH_DRIFT'}
+$sw=$switches[0]
+if(@($sw.FindAll({param($n)
+    $n -is [Management.Automation.Language.BreakStatementAst] -or $n -is [Management.Automation.Language.ContinueStatementAst]
+},$true)).Count){throw 'SWITCH_JUMP_REQUIRES_MANUAL_PROJECTION'}
+$projectedBytes=[ordered]@{}
+$plans=@(foreach($phase in 'ObserverBefore','Writer','Recovery','ObserverAfter'){
+    $selected=$sw.Default
+    foreach($clause in $sw.Clauses){
+        if($clause.Item1.Value -ceq $phase){$selected=$clause.Item2;break}
+    }
+    $block=$selected.Extent.Text
+    if($block[0] -ne '{' -or $block[$block.Length-1] -ne '}'){throw 'CLAUSE_EXTENT'}
+    $projected=$undoc.Remove($sw.Extent.StartOffset,$sw.Extent.EndOffset-$sw.Extent.StartOffset).Insert($sw.Extent.StartOffset,$block.Substring(1,$block.Length-2))
+    $parsed=(Parse $projected).tree
+    $decls=@($parsed.FindAll({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst]},$true))
+    $byName=@{}
+    foreach($f in $decls){
+        if($byName.ContainsKey($f.Name)){throw 'FUNCTION_REDECLARATION'}
+        $byName[$f.Name]=$f
+    }
+    $reachable=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $todo=[Collections.Generic.Queue[string]]::new()
+    foreach($name in (Commands $parsed $true)){$todo.Enqueue($name)}
+    while($todo.Count -gt 0){
+        $name=$todo.Dequeue()
+        if($byName.ContainsKey($name) -and $reachable.Add($name)){
+            foreach($next in (Commands $byName[$name] $false)){$todo.Enqueue($next)}
+        }
+    }
+    $pruned=@($decls|Where-Object{-not $reachable.Contains($_.Name)})
+    $ranges=@($pruned|ForEach-Object{@{from=$_.Extent.StartOffset;until=$_.Extent.EndOffset;body=''}})
+    $candidate=Cut $projected $ranges
+    $expanded=Parse $candidate
+    $null=Commands $expanded.tree $false
+    $ascii=$candidate -cnotmatch '[^\u0000-\u007f]'
+    $bytes=$u.GetByteCount($candidate)
+    $projectedBytes[$phase]=$u.GetBytes($candidate)
+    [pscustomobject]@{phase=$phase;selectedBlockChars=$block.Length;withoutBranchRemovedFunctionChars=$projected.Length;
+        selectedSourceBytes=$bytes;selectedSourceUtf16Units=$candidate.Length;ascii=$ascii;
+        selectedSha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($u.GetBytes($candidate))).ToLowerInvariant();
+        omittedFunctions=@($pruned|ForEach-Object{$_.Name});parseErrors=0;
+        modeledWithRawFrameAndSourceOverlap=73730+12849+46104+$bytes+2*$candidate.Length}
+})
+$witness=[IO.Path]::GetFullPath('CC02_FOUR_PHASE_COMPACT_BOOTSTRAP_ACTUAL_V1.json')
+if([IO.File]::Exists($witness)){throw 'MEMBER_FIXTURE_ALREADY_RECORDED'}
+$prior=Get-Content -Raw -LiteralPath 'CC02_FOUR_PHASE_PROBE_MEMBER_SHAPE_ACTUAL_V1.json'|ConvertFrom-Json -AsHashtable -Depth 10
+for($i=0;$i -lt $plans.Count;$i++){
+    if($prior.plans[$i].selectedSha256 -cne $plans[$i].selectedSha256){throw 'PROJECTION_DIGEST_DRIFT'}
+}
+if($plans[2].selectedSha256 -cne $plans[3].selectedSha256){throw 'RECOVERY_SOURCE_REUSE_DRIFT'}
+$runtime='C:\Program Files\dotnet\shared\Microsoft.NETCore.App\9.0.10'
+$refs=[Collections.Generic.List[Microsoft.CodeAnalysis.MetadataReference]]::new()
+foreach($file in [IO.Directory]::EnumerateFiles($runtime,'*.dll')){
+    try{[void][Reflection.AssemblyName]::GetAssemblyName($file)}catch [BadImageFormatException]{continue}
+    $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($file))
+}
+$fixture='CC02_FOUR_PHASE_BOUNDED_PE_MEMBER_FIXTURE.cs.txt'
+$source=[IO.File]::ReadAllText([IO.Path]::GetFullPath($fixture),$u)
+[Microsoft.CodeAnalysis.SyntaxTree[]]$trees=@([Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($source))
+$opts=[Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::ConsoleApplication)
+$opts=$opts.WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release).WithDeterministic($true)
+$c=[Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('CC02PublicMemberCarrier',$trees,$refs,$opts)
+$bin=[IO.MemoryStream]::new()
+try{
+    $ok=$c.Emit($bin)
+    $compileIssues=@($ok.Diagnostics|Where-Object {$_.Severity -in 'Warning','Error'}|ForEach-Object {$_.ToString()})
+    if(-not $ok.Success){throw ($compileIssues -join [Environment]::NewLine)}
+    $pe=$bin.ToArray()
+}finally{$bin.Dispose()}
+$reader=[Reflection.Assembly]::Load($pe).GetType('CC02PublicMemberCarrier',$true)
+function Digest([byte[]]$raw) {
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant()
+}
+function Deflate([byte[]]$bytes) {
+    $out=[IO.MemoryStream]::new()
+    try{
+        $z=[IO.Compression.DeflateStream]::new($out,[IO.Compression.CompressionLevel]::SmallestSize,$true)
+        try{$z.Write($bytes,0,$bytes.Length)}finally{$z.Dispose()}
+        return ,$out.ToArray()
+    }finally{$out.Dispose()}
+}
+$payloads=[ordered]@{
+    ObserverBefore=$projectedBytes.ObserverBefore
+    Writer=$projectedBytes.Writer
+    RecoveryAndObserverAfter=$projectedBytes.Recovery
+    Runner=[IO.File]::ReadAllBytes([IO.Path]::GetFullPath('CC02_SYNTHETIC_SLOT_RUNNER_V14.ps1'))
+    Native=[IO.File]::ReadAllBytes([IO.Path]::GetFullPath('CC02_RUNNER_V12_NATIVE.dll'))
+}
+$table=[byte[]]::new(432)
+([Text.Encoding]::ASCII.GetBytes('CC02MEM1')).CopyTo($table,0)
+[BitConverter]::GetBytes([int]$payloads.Count).CopyTo($table,8)
+$assembled=[IO.MemoryStream]::new()
+$assembled.Write($pe,0,$pe.Length)
+$memberNumber=0
+$catalog=@(foreach($entry in $payloads.GetEnumerator()){
+    [byte[]]$plain=$entry.Value
+    [byte[]]$compressed=Deflate $plain
+    $at=12+$memberNumber*84
+    $memberNumber++
+    $bodyStart=$assembled.Position
+    [BitConverter]::GetBytes([int]$memberNumber).CopyTo($table,$at)
+    [BitConverter]::GetBytes([long]$bodyStart).CopyTo($table,$at+4)
+    [BitConverter]::GetBytes([int]$compressed.Length).CopyTo($table,$at+12)
+    [BitConverter]::GetBytes([int]$plain.Length).CopyTo($table,$at+16)
+    ([Security.Cryptography.SHA256]::HashData($plain)).CopyTo($table,$at+20)
+    ([Security.Cryptography.SHA256]::HashData($compressed)).CopyTo($table,$at+52)
+    $assembled.Write($compressed,0,$compressed.Length)
+    [pscustomobject]@{slot=$memberNumber;name=$entry.Key;raw=$plain.Length;deflate=$compressed.Length;offset=$bodyStart;sha256=(Digest $plain)}
+})
+$tableStart=[int]$assembled.Position
+$assembled.Write($table,0,$table.Length)
+[byte[]]$carrier=$assembled.ToArray()
+$assembled.Dispose()
+$tableSha=Digest $table
+$carrierSha=Digest $carrier
+$boot=@'
+param([IO.FileStream]$Held)
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+function Need($ok,$why){if(-not $ok){throw $why}}
+function Hex([byte[]]$x){[BitConverter]::ToString($x).Replace('-','').ToLowerInvariant()}
+$module=[AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]::new('Public.Compact.Member'),[Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('Data')
+$type=$module.DefineType('CompactIdentity',[Reflection.TypeAttributes]'Public,Abstract,Sealed')
+$call=$type.DefinePInvokeMethod('GetFileInformationByHandleEx','kernel32.dll',[Reflection.MethodAttributes]'Public,Static,PinvokeImpl',
+    [Reflection.CallingConventions]::Standard,[int],[type[]]@([IntPtr],[int],[byte[]],[uint32]),
+    [Runtime.InteropServices.CallingConvention]::Winapi,[Runtime.InteropServices.CharSet]::Unicode)
+$call.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
+[void]$call.DefineParameter(3,[Reflection.ParameterAttributes]::Out,'bytes')
+$Native=$type.CreateType()
+function FileId {
+    $id=[byte[]]::new(24)
+    Need ($Native::GetFileInformationByHandleEx($Held.SafeFileHandle.DangerousGetHandle(),18,$id,24) -ne 0) 'FILE_ID_UNKNOWN'
+    return (Hex $id)
+}
+if((FileId) -cne $env:CC02_ID){[Console]::WriteLine('CARRIER_IDENTITY');exit 24}
+$position=$Held.Seek($Held.Length-432,[IO.SeekOrigin]::Begin)
+$script:reads=0;$script:received=0
+function Exact([byte[]]$bytes) {
+    $soFar=0
+    while($soFar -lt $bytes.Length) {
+        $ask=[Math]::Min(4096,$bytes.Length-$soFar)
+        $script:reads++
+        $n=$Held.Read($bytes,$soFar,$ask)
+        Need ($n -eq $ask) 'SHORT_RANGE'
+        $soFar+=$n;$script:received+=$n
+    }
+}
+$hasher=[Security.Cryptography.SHA256]::Create()
+try{
+    $table=[byte[]]::new(432)
+    Exact $table
+    Need ((Hex ($hasher.ComputeHash($table))) -ceq $env:CC02_TABLE) 'TABLE_DIGEST'
+    $row=96
+    $o=[BitConverter]::ToInt64($table,$row+4)
+    $z=[BitConverter]::ToInt32($table,$row+12)
+    $n=[BitConverter]::ToInt32($table,$row+16)
+    Need ([BitConverter]::ToInt32($table,$row) -eq 2 -and $o -ge 512 -and $z -gt 0 -and $z -le 32768 -and
+         $n -gt 0 -and $n -le 65536 -and $o -le $position-$z) 'MEMBER_EXTENT'
+    $compressed=[byte[]]::new($z)
+    Need ($Held.Seek($o,[IO.SeekOrigin]::Begin) -eq $o) 'MEMBER_POSITION'
+    Exact $compressed
+    Need ((Hex ($hasher.ComputeHash($compressed))) -ceq (Hex ($table[($row+52)..($row+83)]))) 'COMPRESSED_DIGEST'
+    $plain=[byte[]]::new($n)
+    $ms=[IO.MemoryStream]::new($compressed,$false)
+    $d=[IO.Compression.DeflateStream]::new($ms,[IO.Compression.CompressionMode]::Decompress,$true)
+    try{
+        $got=0
+        while($got -lt $plain.Length) {
+            $r=$d.Read($plain,$got,$plain.Length-$got)
+            Need ($r -gt 0) 'PLAIN_SHORT'
+            $got+=$r
+        }
+        Need ($d.ReadByte() -eq -1) 'PLAIN_LONG'
+    }finally{$d.Dispose();$ms.Dispose();$d=$null;$ms=$null}
+    $compressed=$null
+    $digest=Hex ($hasher.ComputeHash($plain))
+    Need ($digest -ceq (Hex ($table[($row+20)..($row+51)]))) 'PLAIN_DIGEST'
+    Need ((FileId) -ceq $env:CC02_ID) 'FILE_ID_CHANGED'
+}finally{$hasher.Dispose()}
+$text=[Text.UTF8Encoding]::new($false,$true).GetString($plain)
+$plain=$null
+$parsed=[ScriptBlock]::Create($text)
+[Console]::WriteLine(([ordered]@{success=$true;commandLineCharacters=[Environment]::CommandLine.Length;
+    scope='PUBLIC_WRITER_PARSE_ONLY';plainUnits=$text.Length;plainSha=$digest;astFile=$parsed.Ast.Extent.File;
+    probeInvoked=$false;tableAndMemberReads=$script:reads;tableAndMemberRequestBytes=$script:received;
+    tableSeeks=1;memberSeeks=1;runtime=$PSVersionTable.PSVersion.ToString()}|ConvertTo-Json -Compress))
+'@
+$bootBytes=$u.GetBytes($boot)
+$bootHash=Digest $bootBytes
+if($bootBytes.Length -gt 8192 -or $bootBytes.Length -ne $boot.Length){throw 'BOOT_SOURCE_WIDTH'}
+$body=[byte[]]$carrier[$pe.Length..($tableStart-1)]
+$adjusted=[byte[]]$table.Clone()
+foreach($row in $catalog){
+    [BitConverter]::GetBytes([long]($row.offset+$bootBytes.Length)).CopyTo($adjusted,12+($row.slot-1)*84+4)
+}
+$actualTableHash=Digest $adjusted
+$assembled=[IO.MemoryStream]::new()
+try{
+    foreach($part in @($pe,$bootBytes,$body,$adjusted)){$assembled.Write($part,0,$part.Length)}
+    $resultBytes=$assembled.ToArray()
+}finally{$assembled.Dispose()}
+$actualCarrierHash=Digest $resultBytes
+$compact=@'
+$ErrorActionPreference='Stop';$n=[int]$env:CC02_N;$o=[long]$env:CC02_O;if($n -lt 1 -or $n -gt 8192 -or $o -lt 512){exit 21};$f=[IO.File]::OpenRead($env:CC02_FILE);try{if($o -gt $f.Length-$n){exit 21};$f.Position=$o;$b=[byte[]]::new($n);if($f.Read($b,0,$n)-ne $n){exit 22};$h=[Security.Cryptography.SHA256]::Create();try{$x=[BitConverter]::ToString($h.ComputeHash($b))}finally{$h.Dispose()};if($x -cne $env:CC02_HASH){exit 23};$s=[ScriptBlock]::Create([Text.UTF8Encoding]::new($false,$true).GetString($b));$b=$null;& $s $f}finally{$f.Dispose()}
+'@
+$null=Parse $compact
+$null=Parse $boot
+$root=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$dir=[IO.Path]::Combine($root,'CC02_PUBLIC_COMPACT_'+[Guid]::NewGuid().ToString('N'))
+if([IO.Directory]::Exists($dir)){throw 'TEMP_EXISTS'}
+$null=[IO.Directory]::CreateDirectory($dir)
+$leaf=[IO.Path]::Combine($dir,'CC02PublicMemberCarrier.dll')
+$holder=$null;$made=$false
+$stop=$false
+$rows=[Collections.Generic.List[object]]::new()
+$record=[ordered]@{schema='cc02-public-compact-carrier-bootstrap-v1';carrierSha=$actualCarrierHash;carrierBytes=$resultBytes.Length;
+    bootstrapBytes=$bootBytes.Length;bootstrapSha=$bootHash;compactCommandSourceChars=$compact.Length;
+    oldArgCharactersCap=700;publicStarts=0;divertedProductionMembersExecuted=0;actualFourPhaseStarts=0;credentialReads=0;protectedWrites=0;
+    issue=$null;pass=$false}
+function Drain($stream,[byte[]]$bytes,$first) {
+    if(-not $first.Wait(2500)){throw 'PIPE_FIRST_READ'}
+    $used=$first.Result
+    if($used -eq 0){return ''}
+    while($used -lt $bytes.Length){
+        $next=$stream.ReadAsync($bytes,$used,$bytes.Length-$used)
+        if(-not $next.Wait(2500)){throw 'PIPE_DRAIN_DEADLINE'}
+        if($next.Result -eq 0){return [Text.Encoding]::UTF8.GetString($bytes,0,$used)}
+        $used+=$next.Result
+    }
+    throw 'PIPE_DRAIN_CAP'
+}
+try{
+    $new=[IO.FileStream]::new($leaf,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read,1,[IO.FileOptions]::WriteThrough)
+    $made=$true
+    try{$new.Write($resultBytes,0,$resultBytes.Length);$new.Flush($true)}finally{$new.Dispose()}
+    $holder=[IO.FileStream]::new($leaf,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    $original=$holder.SafeFileHandle
+    $expectedId=$reader::FileIdentity($original)
+    if((Get-FileHash -InputStream $holder).Hash.ToLowerInvariant() -cne $actualCarrierHash){throw 'PUBLIC_OUTER_PIN'}
+    $wireHealthy=[BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($bootBytes))
+    $record.filesBefore=@([IO.Directory]::GetFiles($dir)|ForEach-Object{[IO.Path]::GetFileName($_)})
+    foreach($mode in @('good','wrong-bootstrap-sha','wrong-file-id')){
+        $process=$null
+        $row=[ordered]@{mode=$mode;started=$false;waited=$false;issue=$null}
+        try{
+            $psi=[Diagnostics.ProcessStartInfo]::new('C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe')
+            $psi.WorkingDirectory=$dir;$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+            $psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true
+            $psi.Environment.Clear()
+            $childEnv=[ordered]@{
+                PATH='C:\Windows\System32;C:\Windows';PSModulePath='C:\Windows\System32\WindowsPowerShell\v1.0\Modules'
+                SystemDrive='C:';SystemRoot='C:\Windows';WINDIR='C:\Windows';CC02_FILE=$leaf;CC02_N=[string]$bootBytes.Length
+                CC02_O=[string]$pe.Length;CC02_HASH=$wireHealthy;CC02_ID=$expectedId;CC02_TABLE=$actualTableHash
+            }
+            if($mode -eq 'wrong-bootstrap-sha'){$childEnv.CC02_HASH='0'*95}
+            if($mode -eq 'wrong-file-id'){$childEnv.CC02_ID='0'*48}
+            foreach($p in $childEnv.GetEnumerator()){$psi.Environment[$p.Key]=[string]$p.Value}
+            $units=1
+            foreach($p in $childEnv.GetEnumerator()){$units+=$p.Key.Length+([string]$p.Value).Length+2}
+            $row.explicitEnvironmentBytes=$units*2
+            foreach($arg in '-NoLogo','-NoProfile','-NonInteractive','-Command',$compact){$psi.ArgumentList.Add($arg)}
+            $process=[Diagnostics.Process]::Start($psi);$row.started=$true;$row.pid=$process.Id
+            $record.publicStarts++
+            $processHandle=$process.SafeHandle
+            $send=$process.StandardOutput.BaseStream;$err=$process.StandardError.BaseStream
+            $partOut=[byte[]]::new(2048);$partErr=[byte[]]::new(4096)
+            $startedOut=$send.ReadAsync($partOut,0,$partOut.Length);$startedErr=$err.ReadAsync($partErr,0,$partErr.Length)
+            $row.waited=$process.WaitForExit(30000)
+            if(-not $row.waited){$stop=$true;throw 'PUBLIC_CHILD_RUNNING_UNKNOWN'}
+            $row.exit=$process.ExitCode
+            $row.stdout=Drain $send $partOut $startedOut
+            $row.stderr=Drain $err $partErr $startedErr
+            $row.stdoutEof=$true;$row.stderrEof=$true
+            $row.originalChildHandle=[Object]::ReferenceEquals($processHandle,$process.SafeHandle) -and -not $processHandle.IsClosed
+            if($mode -eq 'good' -and $row.exit -eq 0){$row.observed=$row.stdout|ConvertFrom-Json -AsHashtable -Depth 8}
+        }catch{$row.issue=$_.Exception.GetBaseException().Message}
+        finally {if($null -ne $process -and $row.waited){$process.Dispose()}}
+        $rows.Add($row)
+        if($stop){break}
+    }
+    $record.fileIdUnchanged=[Object]::ReferenceEquals($original,$holder.SafeFileHandle) -and $reader::FileIdentity($original) -ceq $expectedId
+    $record.filesAfter=@([IO.Directory]::GetFiles($dir)|ForEach-Object{[IO.Path]::GetFileName($_)})
+    $record.rows=$rows
+    if($rows.Count -eq 3 -and $rows[0].Contains('observed')){
+        $good=$rows[0].observed
+        $record.pass=$rows[0].exit -eq 0 -and $rows[0].stderr.Length -eq 0 -and $good.commandLineCharacters -le 700 -and
+            $good.plainSha -ceq $catalog[1].sha256 -and -not $good.probeInvoked -and [string]::IsNullOrEmpty($good.astFile) -and
+            $rows[1].exit -eq 23 -and $rows[1].stdout.Length -eq 0 -and
+            $rows[2].exit -eq 24 -and $rows[2].stdout.Trim() -ceq 'CARRIER_IDENTITY' -and
+            $record.fileIdUnchanged -and $record.filesBefore.Count -eq 1 -and $record.filesAfter.Count -eq 1 -and
+            @($rows|Where-Object {-not $_.stdoutEof -or -not $_.stderrEof -or -not $_.originalChildHandle}).Count -eq 0
+    }
+}catch{$record.issue=$_.Exception.GetBaseException().Message}
+finally {
+    if($null -ne $holder){$holder.Dispose()}
+    if($made -and -not $stop){[IO.File]::Delete($leaf)}
+    if([IO.Directory]::GetFileSystemEntries($dir).Length -eq 0){[IO.Directory]::Delete($dir,$false)}
+    $record.tempRemoved=-not [IO.Directory]::Exists($dir)
+    if(-not $record.tempRemoved){$record.retained=$dir}
+}
+$j=$record|ConvertTo-Json -Depth 12 -Compress
+$data=$u.GetBytes($j+([string][char]10))
+$out=[IO.FileStream]::new($witness,[IO.FileMode]::CreateNew)
+try{$out.Write($data,0,$data.Length);$out.Flush($true)}finally{$out.Dispose()}
+$j

@@ -1,0 +1,84 @@
+
+param([string]$Role,[string]$FixtureRoot)
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$root='D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS'
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function Bytes([string]$path,[int]$size,[string]$sha){
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try{
+        if($f.Length -ne $size){throw 'Loaded source width'}
+        $raw=[byte[]]::new($size+1)
+        $got=$f.Read($raw,0,$size+1)
+        if($got -ne $size){throw 'Loaded source read'}
+        $hash=[Security.Cryptography.SHA256]::Create()
+        try{$actual=([BitConverter]::ToString($hash.ComputeHash($raw,0,$got))).Replace('-','').ToLowerInvariant()}
+        finally{$hash.Dispose()}
+        if($actual -cne $sha){throw 'Loaded source SHA'}
+        $exact=[byte[]]::new($got)
+        [Array]::Copy($raw,$exact,$got)
+        return ,$exact
+    }finally{$f.Dispose()}
+}
+function Body-FromAst($rootAst,[string]$name){
+    $node=$rootAst.Find({param($item) $item -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $item.Name -ceq $name},$true)
+    if(!$node){throw "Function missing $name"}
+    $node.Extent.Text
+}
+if($Role -ceq 'runner'){
+    if($PSVersionTable.PSVersion.Major -ne 7){throw 'Runner estimator host'}
+    $sha='5c0d7dec513dfa1dc1751b2e70c05ba5c9a94767264963fed9f56cf156607af4'
+    $source=$utf8.GetString((Bytes (Join-Path $root 'CC02_SYNTHETIC_SLOT_RUNNER_V27.ps1') 23797 $sha))
+    $scriptObject=[ScriptBlock]::Create($source)
+    $native=[Reflection.Assembly]::Load((Bytes (Join-Path $root 'CC02_RUNNER_V24_NATIVE.dll') 46592 'd792513aace6f3429e30566e2189ad3ece8f6986cf1843b48dc89b4d189913c5'))
+    $frame=[CC02SyntheticRunner.Native+Frame]::new()
+    $budget=[CC02SyntheticRunner.Budget]::new(54892)
+    [Console]::WriteLine(([ordered]@{state='READY';role=$Role;pid=$PID;sha256=$sha;
+        mvid=$native.ManifestModule.ModuleVersionId.ToString('D')}|ConvertTo-Json -Compress))
+    if([Console]::ReadLine() -cne 'release'){exit 2}
+    [GC]::KeepAlive($scriptObject);[GC]::KeepAlive($frame);[GC]::KeepAlive($budget)
+    exit 0
+}
+if($Role -cne 'probe' -or $PSVersionTable.PSVersion.Major -ne 5){throw 'Probe estimator host'}
+$sha='c398e8f55b114a0c44d407b91808b4232959ec62629b93be389a4878ca96c1ba'
+$probe='C:\ProgramData\G2-CC02-SlotQualification-V1\tool\CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V11.ps1'
+$source=$utf8.GetString((Bytes $probe 54892 $sha))
+$tokens=$null
+$errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw 'Probe estimator parse'}
+foreach($name in @('New-NativeMethods','New-ProbeFailure','Require','Use-Budget','Use-Tail','Use-CloseBudget',
+    'Hold-Handle','Close-Owned','Race-ClaimOpen')){
+    . ([scriptblock]::Create((Body-FromAst $ast $name)))
+}
+$Native=New-NativeMethods
+[Console]::WriteLine(([ordered]@{state='READY';role=$Role;pid=$PID;sha256=$sha}|ConvertTo-Json -Compress))
+if([Console]::ReadLine() -cne 'warm'){exit 2}
+$leaf=Join-Path $FixtureRoot 'public-r5-only.claim'
+if(Test-Path -LiteralPath $leaf){throw 'Owned race fixture occupied'}
+$freq=[Diagnostics.Stopwatch]::Frequency
+$WorkDeadlineTicks=[Diagnostics.Stopwatch]::GetTimestamp()+7*$freq
+$CleanupDeadlineTicks=$WorkDeadlineTicks+3*$freq
+$WorkCloseLimit=10
+$PhaseCallLimit=128
+$PhaseTailLimit=25
+$script:Counts=[ordered]@{calls=0;reads=0;writes=0;closeCalls=0;tailCalls=0;live=0;peak=0;last='initial'}
+$script:Held=[Collections.Generic.List[IntPtr]]::new()
+$script:ClosingIssues=[Collections.Generic.List[string]]::new()
+$script:movedWorkCloses=0
+try {
+    $result=@(Race-ClaimOpen $leaf)
+    $win=@($result|Where-Object {$_.error -eq 0})
+    $lose=@($result|Where-Object {$_.error -in @(80,183)})
+    if($result.Count -ne 2 -or $win.Count -ne 1 -or $lose.Count -ne 1 -or $script:ClosingIssues.Count){throw 'Public race'}
+    Close-Owned $win[0].h
+    [Console]::WriteLine(([ordered]@{state='WARMED';role=$Role;pid=$PID;winners=1;
+        loserCode=$lose[0].error;work=$script:Counts.calls;tail=$script:Counts.tailCalls}|ConvertTo-Json -Compress))
+    if([Console]::ReadLine() -cne 'release'){exit 2}
+}finally{
+    foreach($original in $script:Held.ToArray()){[void]$Native::CloseHandle($original)}
+    [IO.File]::Delete($leaf)
+    [GC]::KeepAlive($ast)
+}
+exit 0

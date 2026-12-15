@@ -1,0 +1,57 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$scopeLeaf='CC02_PROBE_V19_PROTECTED_PUBLICATION_EXECUTION_SCOPE_V1.json'
+$expected='0b312420d16446e11c89d576f6cb127cf51bc66b814b109f793906e6c6afb372'
+$scopeBytes=[IO.File]::ReadAllBytes((Join-Path $root $scopeLeaf))
+$sha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($scopeBytes)).ToLowerInvariant()
+if($sha -cne $expected -or $scopeBytes.Length -ne 3275){throw 'Publication execution contract mismatch'}
+$plan=ConvertFrom-Json -InputObject $utf8.GetString($scopeBytes) -AsHashtable
+if($plan.workdir -cne $root -or $plan.maxDispatches -ne 1 -or $plan.fourPhaseStarts -ne 0){throw 'Publication execution bounds mismatch'}
+function Write-NewReceipt([string]$leaf,$row){
+    $data=$utf8.GetBytes(($row|ConvertTo-Json -Depth 10 -Compress)+[char]10)
+    $file=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$file.Write($data);$file.Flush($true)}finally{$file.Dispose()}
+}
+$heldImage=[IO.FileStream]::new($plan.image,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+try{
+    if($heldImage.Length -ne $plan.imageBytes){throw 'Image length mismatch'}
+    $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($heldImage)).ToLowerInvariant()
+    if($hash -cne $plan.imageSha){throw 'Image digest mismatch'}
+    $loader=$plan.loaderTemplate.Replace('__CC02_SCOPE_SHA__',$sha)
+    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($loader))
+    $dispatch='CC02_PROBE_V19_PUBLICATION_DISPATCH_V1.json'
+    $terminal='CC02_PROBE_V19_PUBLICATION_TERMINAL_V1.json'
+    if((Test-Path -LiteralPath $terminal) -or (Test-Path -LiteralPath 'CC02_PROBE_V19_PUBLICATION_ORIGINAL_PROCESS_V1.json')){
+        throw 'Publication attempt already has terminal or process evidence'
+    }
+    Write-NewReceipt $dispatch ([ordered]@{recordedAt=(Get-Date).ToString('o');scopeSha256=$sha;intendedDispatches=1;
+        mechanism='Start-Process RunAs';firstProtectedAction='create-new';formalStarts=0;automaticReruns=0})
+    $proc=$null
+    try{
+        $launchArgs=@('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$encoded)
+        $proc=Start-Process -FilePath $plan.image -WorkingDirectory $root -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList $launchArgs
+    }catch {
+        Write-NewReceipt $terminal ([ordered]@{recordedAt=(Get-Date).ToString('o');scopeSha256=$sha;state='LAUNCH_FAILED';
+            apiDispatches=1;pid=$null;formalStarts=0;issue=$_.Exception.Message})
+        throw
+    }
+    $handle=$proc.SafeHandle
+    try{
+        if($handle.IsInvalid -or $handle.IsClosed){throw 'Publication original process handle missing'}
+        $birth=$proc.StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture)
+        Write-NewReceipt 'CC02_PROBE_V19_PUBLICATION_ORIGINAL_PROCESS_V1.json' ([ordered]@{
+            scopeSha256=$sha;pid=$proc.Id;creationFiletime=$birth;originalProcessHandleRetained=$true
+        })
+        if(!$proc.WaitForExit(35000)){
+            Write-NewReceipt 'CC02_PROBE_V19_PUBLICATION_TIMEOUT_OBSERVATION_V1.json' ([ordered]@{
+                scopeSha256=$sha;pid=$proc.Id;creationFiletime=$birth;state='UNKNOWN_TIMEOUT';formalStarts=0;retainingOriginal=$true
+            })
+            while(!$proc.WaitForExit(5000)){}
+        }
+        $receipt=[ordered]@{recordedAt=(Get-Date).ToString('o');scopeSha256=$sha;state='TERMINAL';apiDispatches=1;
+            pid=$proc.Id;creationFiletime=$birth;exitCode=$proc.ExitCode;originalProcessHandleTerminal=$true;formalStarts=0}
+        Write-NewReceipt $terminal $receipt
+        $receipt|ConvertTo-Json -Compress
+    }finally{$proc.Dispose()}
+}finally{$heldImage.Dispose()}

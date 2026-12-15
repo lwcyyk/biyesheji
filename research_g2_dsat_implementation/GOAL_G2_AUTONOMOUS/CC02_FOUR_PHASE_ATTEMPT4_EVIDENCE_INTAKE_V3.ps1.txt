@@ -1,0 +1,215 @@
+param([switch]$HistoricalFixture,[switch]$ThirdAttempt,[switch]$FourthAttempt)
+$ErrorActionPreference = 'Stop'
+$root = (Get-Location).ProviderPath
+$utf8 = [Text.UTF8Encoding]::new($false,$true)
+function Need([bool]$condition,[string]$reason) {
+    if (-not $condition) { throw $reason }
+}
+function Local([string]$leaf) { [IO.Path]::Combine($root,$leaf) }
+function ReadJson([string]$leaf) {
+    [IO.File]::ReadAllText((Local $leaf),$utf8)|ConvertFrom-Json -AsHashtable
+}
+function Hex([byte[]]$bytes) { [Convert]::ToHexStringLower($bytes) }
+function Digest([byte[]]$bytes,[int]$offset,[int]$length) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { Hex ($sha.ComputeHash($bytes,$offset,$length)) } finally { $sha.Dispose() }
+}
+function Segment([byte[]]$bytes,[int]$offset,[int]$length) {
+    Need ($offset -ge 0 -and $length -ge 0 -and [long]$offset+$length -le $bytes.Length) 'Evidence segment width'
+    $out = [byte[]]::new($length)
+    [Buffer]::BlockCopy($bytes,$offset,$out,0,$length)
+    return ,$out
+}
+function Text([byte[]]$bytes,[int]$offset,[int]$length) {
+    $utf8.GetString($bytes,$offset,$length).TrimEnd([char]0)
+}
+function U32([byte[]]$bytes,[int]$offset) { [BitConverter]::ToUInt32($bytes,$offset) }
+function U64([byte[]]$bytes,[int]$offset) { [BitConverter]::ToUInt64($bytes,$offset) }
+function ReadStable([string]$path,[int]$max) {
+    $file = [IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try {
+        Need ($file.Length -le $max) 'Original evidence exceeded intake width'
+        $bytes = [byte[]]::new([int]$file.Length)
+        $file.ReadExactly($bytes,0,$bytes.Length)
+        Need ($file.Length -eq $bytes.Length) 'Unstable original evidence length'
+        return ,$bytes
+    } finally { $file.Dispose() }
+}
+function Terminal([byte[]]$bytes,[int]$offset) {
+    $mark = U32 $bytes $offset
+    Need ($mark -in 0,1) 'Original terminal marker'
+    if ($mark -eq 0) { return [ordered]@{confirmed=$false} }
+    $created = Text $bytes ($offset+8) 20
+    $exited = Text $bytes ($offset+28) 20
+    Need ($created -match '^[1-9][0-9]{1,18}$' -and $exited -match '^[1-9][0-9]{1,18}$' -and
+        [uint64]$exited -ge [uint64]$created) 'Original terminal timestamps'
+    return [ordered]@{confirmed=$true;created=$created;exited=$exited;exitCode=U32 $bytes ($offset+4)}
+}
+function ReadRawTrailer([byte[]]$bytes,[int]$offset,[int]$max) {
+    $tag = Text $bytes $offset 8
+    Need ($tag -in 'CC02RAW1','CC02RAW2') 'Outer raw trailer magic'
+    $outWidth = U32 $bytes ($offset+8)
+    $errWidth = U32 $bytes ($offset+12)
+    Need ($outWidth -le 4096 -and $errWidth -le 4096 -and $outWidth+$errWidth -le $max) 'Outer raw trailer widths'
+    $word = U64 $bytes ($offset+16)
+    $value = [ordered]@{codec=$tag;flags=[int]($word-band 255);stdoutBytes=$outWidth;stderrBytes=$errWidth;accounting=$null}
+    if ($tag -ceq 'CC02RAW1') {
+        Need (($word-shr 8) -eq 0) 'Legacy raw flags width'
+    } else {
+        $wc = [int](($word-shr 8)-band 63)
+        $tc = [int](($word-shr 14)-band 63)
+        $wr = [int](($word-shr 20)-band 262143)
+        $tr = [int](($word-shr 38)-band 262143)
+        Need (($word-shr 56) -eq 0 -and $wc+$tc -le 32 -and $wr -ge $wc -and $tr -ge $tc -and
+             $wr -le 4097*$wc -and $tr -le 4097*$tc) 'Raw2 request accounting width'
+        $value.accounting = [ordered]@{workCalls=$wc;workRequests=$wr;tailCalls=$tc;tailRequests=$tr}
+    }
+    return $value
+}
+
+if(@($HistoricalFixture,$ThirdAttempt,$FourthAttempt|Where-Object {$_}).Count -gt 1){throw 'Only one input selection'}
+if ($FourthAttempt) {
+    $manifest = $null
+    $package = ReadJson 'CC02_FOUR_PHASE_V35_ATTEMPT4_FORMAL_PACKAGE_STATIC_ACCEPTANCE_V1.json'
+    $packageSha = $package.package.sha256
+    $parentPath = Local 'CC02_FOUR_PHASE_ADMIN_OBSERVER_ACTUAL_V4.bin'
+    $masterPath = 'C:\ProgramData\G2-CC02-SlotQualification-V1\verifier\after.attempt4.json'
+} elseif ($ThirdAttempt) {
+    $manifest = $null
+    $package = ReadJson 'CC02_FOUR_PHASE_V34_ATTEMPT3_FORMAL_PACKAGE_STATIC_ACCEPTANCE_V1.json'
+    $packageSha = $package.package.sha256
+    $parentPath = Local 'CC02_FOUR_PHASE_ADMIN_OBSERVER_ACTUAL_V3.bin'
+    $masterPath = 'C:\ProgramData\G2-CC02-SlotQualification-V1\verifier\after.attempt3.json'
+} elseif ($HistoricalFixture) {
+    $manifest = ReadJson 'CC02_FOUR_PHASE_ONE_RUN_RAW_ARCHIVE_MANIFEST_V1.json'
+    $parentPath = $manifest.parent.archive
+    $masterPath = $manifest.master.archive
+    $packageSha = (ReadJson 'CC02_FOUR_PHASE_V31_FORMAL_PACKAGE_STATIC_ACCEPTANCE_V1.json').package.sha256
+} else {
+    $manifest = $null
+    $package = ReadJson 'CC02_FOUR_PHASE_V33_ATTEMPT2_FORMAL_PACKAGE_STATIC_ACCEPTANCE_V1.json'
+    $packageSha = $package.package.sha256
+    $parentPath = Local 'CC02_FOUR_PHASE_ADMIN_OBSERVER_ACTUAL_V2.bin'
+    $masterPath = 'C:\ProgramData\G2-CC02-SlotQualification-V1\verifier\after.attempt2.json'
+}
+try { $p = ReadStable $parentPath 9544 } catch [IO.FileNotFoundException] {
+    [ordered]@{state='NO_PARENT_EVIDENCE';formalResult='NOT_ESTABLISHED';candidateInvocationsByAudit=0}|ConvertTo-Json -Compress
+    return
+}
+Need ($p.Length -ge 256) 'Parent arm prefix incomplete'
+Need ((Text $p 0 224) -ceq ("CC02PA01"+[char]10+"ARMED_OUTCOME_UNKNOWN"+[char]10+$packageSha+[char]10) -and
+    (Digest $p 0 224) -ceq (Hex (Segment $p 224 32))) 'Parent arm package digest or record identity'
+if ($p.Length -eq 256) {
+    [ordered]@{state='ARM_ONLY';formalResult='UNKNOWN';packageSha=$packageSha;candidateInvocationsByAudit=0}|ConvertTo-Json -Compress
+    return
+}
+Need ($p.Length -ge 1352) 'Parent terminal record shorter than envelope'
+$parent = (Text $p 256 1024)|ConvertFrom-Json -AsHashtable
+$parentLength = 1024+[int]$parent.out+[int]$parent.err+32
+Need ($parent.schema -ceq 'cc02-admin-observer-1' -and $parent.out -ge 0 -and $parent.err -ge 0 -and
+    $parent.out -le 4096 -and $parent.err -le 4096 -and $p.Length -eq 256+$parentLength+40) 'Parent record width'
+$parentBodySha = Digest $p 256 ($parentLength-32)
+Need ($parentBodySha -ceq (Hex (Segment $p (256+$parentLength-32) 32)) -and
+    (Text $p ($p.Length-40) 8) -ceq 'CC02PC01' -and
+    $parentBodySha -ceq (Hex (Segment $p ($p.Length-32) 32))) 'Parent terminal digest or physical commit'
+try { $m = ReadStable $masterPath 262144 } catch [IO.FileNotFoundException] {
+    [ordered]@{state='PARENT_COMMIT_NO_MASTER';formalResult='EARLY_PREFIX_ONLY';parent=$parent;packageSha=$packageSha;candidateInvocationsByAudit=0}|ConvertTo-Json -Depth 8 -Compress
+    return
+}
+Need ($m.Length -ge 131072 -and (Text $m 15360 8) -ceq 'CC02ARM1' -and
+    (Digest $m 15360 224) -ceq (Hex (Segment $m 15584 32)) -and
+    (Text $m 16384 8) -ceq 'CC02SRC2' -and (U32 $m 16392) -eq 3 -and
+    (Digest $m 16384 136) -ceq (Hex (Segment $m 15432 32))) 'Master arm or source catalog proof'
+$masterFileIdFromArm = Hex (Segment $m 15376 24)
+if ($HistoricalFixture) {
+    Need ($masterFileIdFromArm -ceq $manifest.master.sourceFileId -and
+        (Digest $m 0 $m.Length) -ceq $manifest.master.sha256 -and
+        (Digest $p 0 $p.Length) -ceq $manifest.parent.sha256) 'Historical bytes disagree with independent archive manifest'
+}
+$nextOffset = 16520
+$members = @(for ($index=0; $index -lt 3; $index++) {
+    $at = 16400+40*$index
+    $offset = U32 $m $at
+    $width = U32 $m ($at+4)
+    Need ($offset -eq $nextOffset -and $width -gt 0 -and $offset+$width -le 65536) 'Source catalog contiguous fit'
+    $hash = Digest $m $offset $width
+    Need ($hash -ceq (Hex (Segment $m ($at+8) 32))) 'Source catalog member digest'
+    $nextOffset += $width
+    [ordered]@{index=$index;offset=$offset;bytes=$width;sha256=$hash}
+})
+Need ($members[0].sha256 -ceq (Hex (Segment $m 15400 32))) 'Master scope digest'
+$offset = 15616
+$kind = Text $m $offset 8
+if ((Text $m 122600 8) -ceq 'CC02ORC6') { $offset=122600; $kind='CC02ORC6' }
+if ($kind -cnotin @('CC02ORC4','CC02ORC6')) {
+    [ordered]@{state='NO_AUTHENTICATED_OUTER_STREAM_RECORD';formalResult='UNKNOWN';parent=$parent;masterSha=(Digest $m 0 $m.Length);candidateInvocationsByAudit=0}|ConvertTo-Json -Depth 7 -Compress
+    return
+}
+$raw = ReadRawTrailer $m ($offset+256) $(if($kind -ceq 'CC02ORC4'){488}else{8192})
+$trailWidth = 24+$raw.stdoutBytes+$raw.stderrBytes
+$trail = Segment $m ($offset+256) $trailWidth
+$hasher = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+try {
+    $hasher.AppendData($m,$offset,224)
+    $hasher.AppendData($trail)
+    $recordSHA = Hex ($hasher.GetHashAndReset())
+} finally { $hasher.Dispose() }
+Need ($recordSHA -ceq (Hex (Segment $m ($offset+224) 32))) 'Outer terminal digest'
+Need ((Hex (Segment $m ($offset+64) 24)) -ceq $masterFileIdFromArm -and
+    (Hex (Segment $m ($offset+88) 32)) -ceq $members[0].sha256 -and
+    (U32 $m ($offset+20)) -eq (U32 $m 15496) -and
+    (U64 $m ($offset+32)) -eq (U64 $m 15504) -and
+    (U32 $m ($offset+188)) -eq $parent.pid -and
+    [string](U64 $m ($offset+192)) -ceq $parent.born) 'Original process and source correlation'
+$rx = [ordered]@{state='RECEIPT_NOT_IDENTIFIED';worker=$null;phases=@()}
+if ((U32 $m 0) -eq 0x43325234) {
+    $version = U32 $m 4
+    $frames = U32 $m 12
+    $offers = U32 $m 108
+    Need ($version -in 9,10 -and $frames -le 10 -and $offers -le 4) 'Receiver header bounds'
+    $reportedInnerWidth = U32 $m ($offset+28)
+    if ($reportedInnerWidth -ne 0) {
+        Need ($reportedInnerWidth -ge 984 -and $reportedInnerWidth -le 12768 -and
+            (Digest $m 0 $reportedInnerWidth) -ceq (Hex (Segment $m ($offset+152) 32))) 'Independent digest of Receiver success body'
+    }
+    $worker = Terminal $m 32
+    $worker.pid = if($version -eq 10){U32 $m 156}else{$null}
+    if (($ThirdAttempt -or $FourthAttempt) -and $worker.confirmed) {
+        $labels = @{20='MANAGED_TICKET_PARSE';21='MANAGED_HOST_QUALIFICATION';22='MANAGED_RUNSPACE_INIT';23='MANAGED_STARTUP_BIND';24='MANAGED_RUNNER_INVOCATION'}
+        $worker.diagnosticStage = $labels[[int]$worker.exitCode]
+        if (-not $worker.diagnosticStage) { $worker.diagnosticStage='NO_MANAGED_STAGE_CODE' }
+    }
+    $names = @('ObserverBefore','Writer','Recovery','ObserverAfter')
+    $offerFrames = @(for ($i=0; $i -lt $frames; $i++) {
+        $frameOffset = 160+48*$i
+        Need ((U32 $m $frameOffset) -eq 0x43325234 -and (U32 $m ($frameOffset+8)) -eq $i+1) 'Receiver control sequence'
+        if ((U32 $m ($frameOffset+4)) -eq 30) { $frameOffset }
+    })
+    Need ($offerFrames.Count -ge $offers) 'Receiver adopted-offer count'
+    $phaseRows = @(for ($i=0; $i -lt 4; $i++) {
+        if ($i -ge $offers) {
+            [ordered]@{phase=$names[$i];state='NO_VERIFIED_OFFER_IN_FIXED_PREFIX'}
+            continue
+        }
+        $frameOffset = $offerFrames[$i]
+        Need ((U32 $m ($frameOffset+12)) -eq $i+1) 'Receiver phase sequence'
+        $terminal = Terminal $m (640+56*$i)
+        $born = [string](U64 $m ($frameOffset+32))
+        Need (-not $terminal.confirmed -or $terminal.created -ceq $born) 'Original phase birth correlation'
+        [ordered]@{phase=$names[$i];state='OFFER_RECORDED';pid=U64 $m ($frameOffset+24);created=$born;terminal=$terminal}
+    })
+    $rx = [ordered]@{
+        state='RECEIPT_PRESENT';version=$version;resultCode=U32 $m 8;frames=$frames;verifiedOffers=$offers
+        flags=U32 $m 24;worker=$worker;phases=$phaseRows
+        metered=[ordered]@{workCalls=U32 $m 88;workRead=U32 $m 92;workWrite=U32 $m 96;tailCalls=U32 $m 28;tailRead=U32 $m 100;tailWrite=U32 $m 104}
+    }
+}
+$result=[ordered]@{
+    schema='cc02-formal-evidence-intake-v3';fourthAttempt=[bool]$FourthAttempt;historicalFixture=[bool]$HistoricalFixture;thirdAttempt=[bool]$ThirdAttempt;state='PARSED_TERMINAL_PREFIX'
+    packageSha=$packageSha;parent=$parent;parentSha=(Digest $p 0 $p.Length)
+    masterSha=(Digest $m 0 $m.Length);internalMasterFileId=$masterFileIdFromArm
+    masterPhysicalFileId='REQUIRES_SEPARATE_SAME_HANDLE_ARCHIVE_PROOF';scopeSha=$members[0].sha256
+    supervisor=[ordered]@{pid=U32 $m ($offset+20);created=[string](U64 $m ($offset+32));exitCode=U32 $m ($offset+24);flags=U32 $m ($offset+16);raw=$raw}
+    receiver=$rx;formalAcceptance='REQUIRES_INDEPENDENT_FULL_JOIN';candidateInvocationsByAudit=0
+}
+$result|ConvertTo-Json -Depth 15 -Compress

@@ -1,0 +1,132 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$arm=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_ARMED_SOURCE_ENVELOPE_V2.cs.txt'))
+$outer=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V1.cs.txt'))
+$a=$arm.IndexOf('internal static class CC02ArmedSourceEnvelopeV2',[StringComparison]::Ordinal)
+$b=$outer.IndexOf('internal sealed class CC02OuterTerminalWitnessV1',[StringComparison]::Ordinal)
+if($a -le 0 -or $b -le 0){throw 'FIXTURE_SOURCE_BIND'}
+$imports=(($arm.Substring(0,$a)+$outer.Substring(0,$b)) -split '\r?\n'|Where-Object {$_ -match '^using '}|Sort-Object -Unique) -join "`n"
+$fixture=@'
+public static class CC02OuterWitnessPublicFixture
+{
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetProcessTimes(SafeFileHandle p,out long born,out long gone,out long kernel,out long user);
+    static void Need(bool yes,string cause){if(!yes)throw new InvalidOperationException(cause);}
+    static void I(Span<byte> b,int at,int value)=>BinaryPrimitives.WriteInt32LittleEndian(b.Slice(at),value);
+    static void U(Span<byte> b,int at,ulong value)=>BinaryPrimitives.WriteUInt64LittleEndian(b.Slice(at),value);
+    static int I(ReadOnlySpan<byte> b,int at)=>BinaryPrimitives.ReadInt32LittleEndian(b.Slice(at));
+
+    static byte[] Read(SafeFileHandle master,int position,int length){
+        var data=new byte[length];Need(RandomAccess.Read(master,data,position)==length,"FIXTURE_READBACK");return data;
+    }
+    static byte[] Inner(bool overPeak){
+        var data=new byte[991];I(data,0,0x43325234);I(data,4,9);I(data,12,6);I(data,16,7);I(data,20,40);
+        I(data,24,867);I(data,32,1);I(data,108,4);
+        for(int phase=0;phase<4;phase++)I(data,640+phase*56,1);
+        for(int i=0;i<5;i++){
+            int at=864+24*i;I(data,at,1);
+            U(data,at+8,overPeak&&i==0?268435456UL:1048576UL);U(data,at+16,1048576);
+        }
+        "FIXTURE"u8.CopyTo(data.AsSpan(984));return data;
+    }
+
+    static object Exercise(string mode,string image){
+        string id=Guid.NewGuid().ToString("N"),eventName=@"Local\cc02-outer-witness-"+id;
+        string path=Path.Combine(Path.GetTempPath(),"cc02-outer-witness-"+id);
+        object row;
+        using(var file=new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,FileOptions.DeleteOnClose|FileOptions.WriteThrough))
+        using(var release=new EventWaitHandle(false,EventResetMode.ManualReset,eventName)){
+            int expectedExit=mode=="nonzero"?37:0;
+            string body="$g=[Threading.EventWaitHandle]::OpenExisting('"+eventName+"'); if(!$g.WaitOne(9000)){exit 99}; "+
+                "[Console]::Out.Write('out'); [Console]::Error.Write('err');$g.Dispose();exit "+expectedExit;
+            var start=new ProcessStartInfo(image,"-NoLogo -NoProfile -NonInteractive -EncodedCommand "+
+                Convert.ToBase64String(Encoding.Unicode.GetBytes(body))){UseShellExecute=false,CreateNoWindow=true,
+                RedirectStandardOutput=true,RedirectStandardError=true};
+            using var child=Process.Start(start);
+            using var original=new SafeFileHandle(child.SafeHandle.DangerousGetHandle(),false);
+            var stdout=child.StandardOutput.ReadToEndAsync();var stderr=child.StandardError.ReadToEndAsync();
+            bool waited=false;
+            void Finish(){
+                release.Set();Need(child.WaitForExit(10000),"FIXTURE_EXIT_UNKNOWN");waited=true;
+                Need(System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[]{stdout,stderr},3000)&&
+                    stdout.Result=="out"&&stderr.Result=="err"&&child.ExitCode==expectedExit,"FIXTURE_REAL_EOF_AND_EXIT");
+            }
+            try {
+                Need(GetProcessTimes(original,out long birth,out long gone,out _,out _)&&birth>0&&gone==0,"FIXTURE_LIVE_ORIGINAL");
+                byte[] scope="{\"mode\":\"public-outer-witness\"}"u8.ToArray(),runner={5,6,7},native={8,9,10};
+                byte[][] sources={scope,runner,native};byte[][] digests={SHA256.HashData(scope),SHA256.HashData(runner),SHA256.HashData(native)};
+                byte[] joint=SHA256.HashData("fixture-joint-proof"u8);
+                long deadline=Stopwatch.GetTimestamp()+20*Stopwatch.Frequency;
+                var armed=CC02ArmedSourceEnvelopeV2.Arm(new CC02ArmedSourceEnvelopeV2.Meter(deadline),file,sources,digests,joint,child.Id,birth);
+                byte[] fileId=armed.CopyFileId(),catalog=armed.CopyCatalog();
+                var syntheticInner=Inner(mode=="peak-limit");
+                RandomAccess.Write(file.SafeFileHandle,syntheticInner,0);RandomAccess.FlushToDisk(file.SafeFileHandle);
+                byte[] early=Read(file.SafeFileHandle,15360,256),originalSources=Read(file.SafeFileHandle,16384,81920);
+                var bindMeter=new CC02ArmedSourceEnvelopeV2.Meter(deadline);
+                var witness=CC02OuterTerminalWitnessV1.Bind(bindMeter,file,original,child.Id,birth,fileId,digests[0],catalog,joint);
+                Need(bindMeter.Operations==3&&bindMeter.ReadRequests==284,"FIXTURE_BIND_COST");
+
+                bool rejectedSelf=false,rejectedOther=false;
+                var selfMeter=new CC02ArmedSourceEnvelopeV2.Meter(deadline);
+                try{CC02OuterTerminalWitnessV1.Bind(selfMeter,file,original,Environment.ProcessId,birth,fileId,digests[0],catalog,joint);}
+                catch(InvalidOperationException error) when(error.Message=="OUTER_INDEPENDENT_PROCESS"){ rejectedSelf=true; }
+                var bad=(byte[])fileId.Clone();bad[0]^=1;
+                try{CC02OuterTerminalWitnessV1.Bind(new CC02ArmedSourceEnvelopeV2.Meter(deadline),file,original,child.Id,birth,bad,digests[0],catalog,joint);}
+                catch(InvalidOperationException error) when(error.Message=="OUTER_ARM_NOT_BOUND"){ rejectedOther=true; }
+                Need(rejectedSelf&&rejectedOther&&selfMeter.Operations==0,"UNTRUSTED_WITNESS_INPUT");
+
+                bool isLive=mode=="live";
+                if(!isLive)Finish();
+                bool outEof=!isLive,errEof=!isLive&&mode!="missing-eof";
+                var result=witness.Seal(outEof,errEof,mode=="expired"?Stopwatch.GetTimestamp()-1:deadline);
+                var expected=mode=="positive"?CC02OuterTerminalWitnessV1.State.EvidenceReady:mode=="nonzero"?
+                    CC02OuterTerminalWitnessV1.State.SupervisorFailed:CC02OuterTerminalWitnessV1.State.Unknown;
+                Need(result.State==expected,"FIXTURE_STATE_"+mode+"_"+result.Issue);
+                var replay=witness.Seal(outEof,errEof,deadline);
+                Need(replay.Calls==0&&replay.Issue=="OUTER_RECEIPT_ALREADY_ATTEMPTED","OUTER_ONE_SEAL");
+                byte[] durable=Read(file.SafeFileHandle,15616,256);
+                if(mode=="expired"){
+                    Need(result.Calls==0&&!result.WriteIssued&&!result.InnerRead&&durable.AsSpan().IndexOfAnyExcept((byte)0)<0,
+                        "EXPIRED_NOT_DISPATCHED");
+                } else {
+                    Need(result.ReadBack&&I(durable,12)==(int)expected&&
+                        SHA256.HashData(durable.AsSpan(0,224)).AsSpan().SequenceEqual(durable.AsSpan(224)),"OUTER_DURABLE_RECORD");
+                }
+                if(mode=="positive"||mode=="peak-limit"){
+                    Need(result.InnerRead&&result.Terminal&&result.PeakKnown&&result.Calls==8,"POSITIVE_PHYSICAL_READ");
+                } else Need(!result.InnerRead,"NO_PREFIX_READ_WITH_MISSING_EVIDENCE");
+                if(mode=="positive"){
+                    Need(I(durable,28)==syntheticInner.Length&&
+                        durable.AsSpan(152,32).SequenceEqual(SHA256.HashData(syntheticInner)),"EXACT_RECEIVER_CONTENT_HASH");
+                    var again=CC02OuterTerminalWitnessV1.Bind(new CC02ArmedSourceEnvelopeV2.Meter(deadline),file,original,child.Id,birth,
+                        fileId,digests[0],catalog,joint);
+                    var collision=again.Seal(true,true,deadline);
+                    Need(collision.Issue=="OUTER_SLOT_OCCUPIED"&&!collision.WriteIssued&&
+                        Read(file.SafeFileHandle,15616,256).AsSpan().SequenceEqual(durable),"EXISTING_CELL_UNCHANGED");
+                }
+                Need(Read(file.SafeFileHandle,0,syntheticInner.Length).AsSpan().SequenceEqual(syntheticInner)&&
+                    Read(file.SafeFileHandle,15360,256).AsSpan().SequenceEqual(early)&&
+                    Read(file.SafeFileHandle,16384,81920).AsSpan().SequenceEqual(originalSources),"SIBLING_CELLS_PRESERVED");
+                if(isLive){Need(!child.HasExited&&!result.Terminal,"RETAIN_UNKNOWN_WHILE_LIVE");Finish();}
+                row=new {mode,state=result.State.ToString(),result.Issue,result.Calls,result.ReadRequests,result.WriteRequests,
+                    result.InnerRead,result.Terminal,result.PeakKnown,result.ReadBack,result.Exit,actualFixtureExit=child.ExitCode,
+                    stdoutEof=outEof,stderrEof=errEof,sameBindingReplayCalls=replay.Calls,bindCalls=bindMeter.Operations};
+            } finally { release.Set();if(!waited)child.WaitForExit(12000); }
+        }
+        Need(!File.Exists(path),"PUBLIC_WITNESS_CLEANUP");
+        return row;
+    }
+    public static string Run(string image){
+        var names=new[]{"positive","live","missing-eof","nonzero","peak-limit","expired"};
+        var rows=new object[names.Length];for(int i=0;i<names.Length;i++)rows[i]=Exercise(names[i],image);
+        return System.Text.Json.JsonSerializer.Serialize(new {rows,physicalOriginalHandleTests=6,originalsRemoved=true,
+            fourPhaseStarts=0,credentialReads=0,protectedWrites=0});
+    }
+}
+'@
+Add-Type -TypeDefinition ("using System.Text;`n"+$imports+"`n"+$arm.Substring($a)+"`n"+$outer.Substring($b)+"`n"+$fixture)
+$result=[CC02OuterWitnessPublicFixture]::Run([Environment]::ProcessPath)
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$out.Write([Text.UTF8Encoding]::new($false).GetBytes($result+"`n"));$out.Flush($true)}finally{$out.Dispose()}
+$result

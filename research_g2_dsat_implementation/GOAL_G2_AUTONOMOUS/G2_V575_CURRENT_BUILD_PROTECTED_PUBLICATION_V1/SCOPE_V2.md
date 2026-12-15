@@ -1,0 +1,9 @@
+V575 V2 保留 SCOPE.md 的五件输入、目标目录、每叶一次 CREATE_NEW及零角色启动。旧发布稿保持原字节，实际发布仍未发起。
+
+新稿先完成所有来源／目标检查并关闭 journal，确认零live／零retained后才产生发布PASS前缀。关闭准入拒绝、API关闭不明、最终记录失败和诊断stdout失败均处于最外层保管边界；有未确认资源时进入保管等待，自动重试0。原生子进程返回0才支持其最终记录已flush／close，完整发布主张需额外绑定管理员窗口实测的原生命令退出码。
+
+现场命令仍由既有PID30756窗口运行，在前台Python真实返回后立刻读取LASTEXITCODE，以CREATE_NEW写一份publisher.exit.actual.json，绑定发布稿SHA、输入SHA及实际父窗口身份。该记录仅声明其自己写入前已经观察的原生子进程退出事实，自己的收尾回报另外保留；独立读回强制要求其中native_exit=0。源码自述PASS文件无法单独赋予完整发布资格。
+
+显式Path.exists、读回的publication/exit记录open-read-close、正常stdout print/flush现已入具名计量；最终记录后缀单列4次记录操作和2次stdout操作。源码自摘要读取至多32769字节，Python导入、SDK五个库的绑定及控制台内部原生I/O继续单列为未定价边界，准备账限所声明的具名API／Python包装层。独立控制台退出记录额外新增1个工作区证据文件，其open/write/flush/close上界4次、正文至多4096字节，独立读回计入另一准备主体。正式全部R1–R8预算继续开放。
+
+异常注入模型只验证Python控制流：journal关闭失败、关闭费用准入拒绝、最终记录close/fsync失败、stdout断开及读回上下文关闭失败。模型无真实保护写入、无真实未知句柄关闭，不据此宣称Windows故障实测。

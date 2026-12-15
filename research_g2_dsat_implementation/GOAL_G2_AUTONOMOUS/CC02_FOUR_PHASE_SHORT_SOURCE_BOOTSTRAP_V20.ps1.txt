@@ -1,0 +1,50 @@
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$work=[long]'@@WORK_DEADLINE@@'
+$expectedSupervisor=[int]'@@SUPERVISOR_PID@@'
+if ([Environment]::ProcessPath -cne '@@WORKER_IMAGE@@' -or [Diagnostics.Stopwatch]::GetTimestamp() -ge $work) {
+    throw 'SOURCE_BOOT_HOST_OR_DEADLINE'
+}
+$bootPipes=[Collections.Generic.List[IO.Pipes.NamedPipeClientStream]]::new()
+try {
+    foreach ($entry in @(@('raw',[IO.Pipes.PipeDirection]::Out),@('ctl',[IO.Pipes.PipeDirection]::InOut))) {
+        $left=$work-[Diagnostics.Stopwatch]::GetTimestamp()
+        if ($left -le 0) {throw 'SOURCE_BOOT_CONNECT_LATE'}
+        $pipe=[IO.Pipes.NamedPipeClientStream]::new('.','cc02-slot-@@EVIDENCE_ID@@-'+$entry[0],$entry[1],
+            [IO.Pipes.PipeOptions]::Asynchronous,[Security.Principal.TokenImpersonationLevel]::Identification)
+        $bootPipes.Add($pipe)
+        $pipe.Connect([int][Math]::Min(2000,[Math]::Max(1,[Math]::Floor(1000.0*$left/[Diagnostics.Stopwatch]::Frequency))))
+    }
+    $first=$bootPipes[0]
+    $bootPipes[0]=$bootPipes[1]
+    $bootPipes[1]=$first
+    $first=$null
+    $control=$bootPipes[0]
+    $control.ReadMode=[IO.Pipes.PipeTransmissionMode]::Message
+    $length=9728
+    $packet=[byte[]]::new($length+8)
+    $left=$work-[Diagnostics.Stopwatch]::GetTimestamp()
+    if ($left -le 0) {throw 'SOURCE_BOOT_READ_LATE'}
+    $stop=[Threading.CancellationTokenSource]::new([int][Math]::Min(2000,[Math]::Max(1,[Math]::Floor(1000.0*$left/[Diagnostics.Stopwatch]::Frequency))))
+    try {
+        $got=$control.ReadAsync($packet,0,$packet.Length,$stop.Token).GetAwaiter().GetResult()
+        if ($got -ne $packet.Length -or !$control.IsMessageComplete) {throw 'SOURCE_BOOT_MESSAGE_BOUNDARY'}
+    } finally {$stop.Dispose()}
+    if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $work) {throw 'SOURCE_BOOT_FRAME_LATE'}
+    $binder=[byte[]]::new($length)
+    [Buffer]::BlockCopy($packet,0,$binder,0,$length)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($binder)).ToLowerInvariant() -cne
+        'bffc21f3cb27fa3e9f0cbe812111bc57726c2166e0e261467d3b7fce1c37ded5') {throw 'SOURCE_BOOT_BINDER_SHA'}
+    $null=[Reflection.Assembly]::Load($binder)
+    $binder=$null
+    $offer=[IO.MemoryStream]::new($packet,$length,8,$false)
+    try {
+        $picked=[CC02ShortSourceBinderV18]::Read($control,$expectedSupervisor,$offer,'@@FILE_ID@@','@@CATALOG_SHA@@',
+            '@@SCOPE_SHA@@','@@RUNNER_SHA@@','@@NATIVE_SHA@@')
+    } finally {$offer.Dispose();$offer=$null;$packet=$null}
+    if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $work) {throw 'SOURCE_BOOT_MEMBERS_LATE'}
+} catch {
+    foreach ($pipe in $bootPipes) {$pipe.Dispose()}
+    $bootPipes.Clear()
+    throw
+}

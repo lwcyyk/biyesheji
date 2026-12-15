@@ -1,0 +1,129 @@
+--- V1389/source_batch.py
++++ V1396/fixed_source_view.py
+@@ -42,3 +42,3 @@
+ 
+-def verify_only(group,rows,packed,expected,check_original):
++def verify_only(group,rows,packed,expected,check_original,*,fixed=None):
+     validate(group,rows)
+@@ -73,2 +73,3 @@
+             need(fact==(row['identity'],row['bytes'],1),'ORIGINAL_BINDING')
++            if fixed is not None:fixed.enter(group,row,fact)
+             h=sha256()
+@@ -79,2 +80,3 @@
+                 h.update(data)
++                if fixed is not None:fixed.update(row,data)
+                 left-=len(data)
+@@ -82,2 +84,3 @@
+             need(h.hexdigest()==row['sha256'],'FILE_DIGEST')
++            if fixed is not None:fixed.leave(row)
+         with_verified+=1
+@@ -167,3 +170,3 @@
+         self.ids.append(row['identity'])
+-    def packed(self,codec,group,records,archive):
++    def packed(self,codec,group,records,archive,*,fixed=None):
+         p=TEST/(group+'.zlib')
+@@ -172,3 +175,3 @@
+             raw=self.bytes_of(h,archive['bytes'])
+-            stats=codec.verify_only(group,records,raw,archive['sha256'],self.check_source)
++            stats=codec.verify_only(group,records,raw,archive['sha256'],self.check_source,fixed=fixed)
+         self.count['logical_hashed']=stats['logical_bytes']
+@@ -196,3 +199,3 @@
+         self.table=group_table
+-    def run(self,check):
++    def run(self,check,*,fixed=None):
+         need(self.state=='CREATED','SOURCE_BATCH_SPENT')
+@@ -210,3 +213,3 @@
+             self.current=Window(self.api,self.until)
+-            stats=self.current.packed(self.table,key,inputs,pack)
++            stats=self.current.packed(self.table,key,inputs,pack,fixed=fixed)
+             need(self.current.ids==[r['identity'] for r in inputs] and self.current.live==0,'GROUP_ITEM_ORDER')
+@@ -233 +236,89 @@
+     return answer
++
++# A data-only digest observer. Never hands out any decoded bytes.
++_FIXED_BINDING='4c2cf8ea315a59f94e417af48df153e53906877fb101ae411cc5c06fc629b00f'
++
++def live_pair(value):
++    need(type(value)is dict and set(value)=={'recipient','holder'},'PROCESS_SET')
++    for v in value.values():
++        need(type(v)is dict and set(v)=={'pid','created'} and type(v['pid'])is int and 0<v['pid']<2**32
++             and type(v['created'])is str and 0<len(v['created'])<=20 and v['created'].isascii() and
++             v['created'].isdecimal() and 0<int(v['created'])<2**64 and str(int(v['created']))==v['created'],'PROCESS_INSTANCE')
++    need(value['recipient']['pid']!=value['holder']['pid'],'DISTINCT_HOLDER')
++    return canonical(value)
++
++class FixedDataSession:
++    """One ordinary consumer under a live holder. Never an approval or code loader."""
++    def __init__(self,batch,role,certificate,holder_pair,rows,channel_pin,path_probe):
++        need(type(batch) is SourceBatch and role in ('H','L','W') and batch.role==role and batch.state=='CREATED',
++             'FIXED_MEMBER')
++        need(type(certificate)is bytes and 0<len(certificate)<=49152 and
++             type(channel_pin)is str and sha(certificate)==channel_pin,'FIXED_CONFIGURATION')
++        report=json.loads(certificate,object_pairs_hook=unique)
++        need(type(report)is dict and set(report)=={'schema','data_only','role','process','batch','fixed'} and
++             report['schema']=='g2-v1396-data-digests/1' and report['data_only']is True and report['role']==role
++             and report['batch']==batch.ctl,'FIXED_SCOPE')
++        self.instances=live_pair(holder_pair)
++        need(live_pair(report['process'])==self.instances and report['process']['holder']==batch.data['holder'],'FIXED_IDENTITY')
++        need(type(rows)is list and canonical(rows)==canonical(report['fixed']) and sha(canonical(rows))==_FIXED_BINDING,
++             'FIXED_ROWS')
++        need(all(r in batch.data['groups']['A']and r not in batch.data['groups']['B']for r in rows),'MEMBERSHIP')
++        self.batch=batch
++        self.pin=channel_pin
++        self.rows={r['path']:dict(r) for r in rows}
++        self.path_probe=path_probe
++        self.state='INITIAL'
++        self.inflight=None
++        self.counters=[]
++        self.closed=set()
++    def enter(self,key,row,evidence):
++        need(self.state=='VERIFYING' and self.inflight is None,'FIXED_ORDER')
++        if row['path']not in self.rows:return
++        path=row['path']
++        need(key=='A' and row==self.rows[path] and path not in self.closed,'FIXED_SOURCE')
++        need(evidence==(row['identity'],row['bytes'],1),'FIXED_ORIGINAL')
++        # Use the caller's current path predicate, including parent metadata checks.
++        observed=self.path_probe(path,True)
++        need(observed[2]==row['bytes'] and observed[4]==1,'FIXED_INITIAL_SHAPE')
++        self.inflight=(path,observed,sha256(),0)
++    def update(self,row,part):
++        if self.inflight is None:
++            need(row['path']not in self.rows,'FIXED_UNTRACKED')
++            return
++        path,observed,h,n=self.inflight
++        need(row==self.rows[path] and type(part)is bytes and 0<len(part)<=BLOCK and n+len(part)<=row['bytes'],'FIXED_CHUNK')
++        h.update(part)
++        self.inflight=(path,observed,h,n+len(part))
++    def leave(self,row):
++        if self.inflight is None:
++            need(row['path']not in self.rows,'FIXED_MISSING')
++            return
++        path,observed,h,n=self.inflight
++        need(row==self.rows[path] and self.path_probe(path,False)==observed,'FIXED_PATH_DRIFT')
++        need(n==row['bytes'] and h.hexdigest()==row['sha256'],'FIXED_DIGEST')
++        self.closed.add(path)
++        self.counters.append(dict(path=path,identity=row['identity'],bytes=n,sha256=h.hexdigest()))
++        self.inflight=None
++    def check_once(self,observe):
++        need(self.state=='INITIAL','FIXED_ONCE')
++        self.state='VERIFYING'
++        def actual():
++            v=observe()
++            need(live_pair(v)==self.instances,'FIXED_PAIR_CHANGED')
++            return v
++        try:
++            result=self.batch.run(actual,fixed=self)
++            need(self.inflight is None and self.closed==set(self.rows) and
++                 sha(canonical(self.counters))==_FIXED_BINDING,'FIXED_INCOMPLETE')
++            end=self.batch.finish(actual,json.loads(self.instances))
++            need(self.batch.state=='DATA_VERIFIED_ONLY','FIXED_END')
++            receipt=dict(role=self.batch.role,channel=self.pin,proof=result,last=end,
++                process=json.loads(self.instances),verified=[dict(t) for t in self.counters],
++                data_only=True,formal_credit=0)
++            self.state='COMPLETE_DATA_ONLY'
++            return receipt
++        except BaseException:
++            self.inflight=None
++            self.counters.clear()
++            self.state='UNKNOWN_NO_RETRY'
++            raise

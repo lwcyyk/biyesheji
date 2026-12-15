@@ -1,0 +1,178 @@
+"""Local application glue. Existing authority and planner engines remain unmodified."""
+import os, sys, json, base64, hashlib, hmac, secrets, datetime as dt
+import tempfile, subprocess, re, time, shutil, threading, webbrowser, argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
+import workbench as wb
+from auth_lifecycle.online_state.services import SingleActive
+from auth_lifecycle.online_state.lab import protect_directory
+
+HERE=Path(__file__).resolve().parent
+PREFIX=b"LCVAULT1"
+TTL=600
+GIT=shutil.which("git")
+def now():return dt.datetime.now().astimezone().isoformat(timespec='seconds')
+def uid():return secrets.token_hex(12)
+def make_password(n=26):
+    return ''.join(secrets.choice('abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$+-_') for _ in range(n))
+def need(test,msg):
+    if not test:raise ValueError(msg)
+def derive(pw,salt):
+    need(isinstance(pw,str) and 1<=len(pw)<=512,'请填写主密码')
+    return Scrypt(salt=salt,length=32,n=2**17,r=8,p=1).derive(pw.encode())
+def seal(data,key,salt):
+    nonce=secrets.token_bytes(12)
+    return PREFIX+salt+nonce+AESGCM(key).encrypt(nonce,json.dumps(data,ensure_ascii=False,separators=(',',':')).encode(),PREFIX+salt)
+def unseal(raw,pw):
+    need(len(raw)>=52 and raw.startswith(PREFIX),'文件不是本系统的有效备份')
+    salt=raw[8:24];key=derive(pw,salt)
+    try:return json.loads(AESGCM(key).decrypt(raw[24:36],raw[36:],raw[:24])),key,salt
+    except InvalidTag:raise ValueError('主密码不正确，或文件完整性校验失败')
+def atomic(file,raw):
+    f=file.with_name('.pending-'+uid())
+    try:
+        with f.open("xb") as z:
+            z.write(raw);z.flush();os.fsync(z.fileno())
+        os.replace(f,file)
+    finally:
+        f.unlink(missing_ok=True)
+
+# One ordinary, private bare Git repository. Its commits contain references only.
+def git(repo,*args,data=None,empty_ok=False):
+    need(GIT,'未找到 Git，请先安装 Git for Windows。')
+    env={k:v for k,v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,GIT_TERMINAL_PROMPT="0",
+        GIT_AUTHOR_NAME='Local Vault',GIT_AUTHOR_EMAIL='vault@localhost',
+        GIT_COMMITTER_NAME='Local Vault',GIT_COMMITTER_EMAIL='vault@localhost')
+    cmd=[GIT,'--no-pager','-c','core.hooksPath='+os.devnull,'-c','commit.gpgSign=false','--git-dir='+str(repo),*args]
+    x=subprocess.run(cmd,input=data,capture_output=True,env=env,cwd=repo.parent,timeout=12,
+        creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+    if empty_ok and x.returncode==1:return ''
+    need(x.returncode==0,'本机 Git 操作失败或引用已改变，请检查本地仓库。')
+    return x.stdout.decode('utf8').strip()
+def ref(i):return 'refs/heads/item-'+i
+def head(repo,i):return git(repo,'rev-parse','--verify','--quiet',ref(i),empty_ok=True)
+def publish(repo,i,v,previous):
+    need(head(repo,i)==previous,'引用已变化，请先核对当前版本。')
+    payload={'item':i,'version':v['n'],'write':v['write']}
+    blob=git(repo,'hash-object','-w','--stdin',data=json.dumps(payload,sort_keys=True).encode())
+    tree=git(repo,'mktree',data=('100644 blob '+blob+'\treference.json\n').encode())
+    commit=git(repo,'commit-tree',tree,*(['-p',previous] if previous else []),'-m','Publish v'+str(v['n']))
+    git(repo,'update-ref',ref(i),commit,previous or '0'*len(commit))
+    return commit
+
+class Manager:
+    def __init__(self,root):
+        self.root=root;self.path=root/'vault.bin'
+        if not root.exists():
+            root.mkdir(parents=True);protect_directory(root)
+        self.guard=SingleActive(root/'instance.lock')
+        self.temp=None;self.lab=None;self.data=None;self.key=None;self.salt=None
+        self.mode='locked';self.session=None;self.runtime={};self.last=0;self.fail_until=0;self.failed=0
+    def lock(self):
+        self.data=self.session=self.key=self.salt=None;self.mode='locked'
+        self.runtime.clear()
+        try:
+            if self.lab:self.lab.close()
+        finally:
+            self.lab=None
+            if self.temp:
+                self.temp.cleanup();self.temp=None
+    def fresh(self,kind,pw):
+        need(self.data is None,'请先锁定当前会话。')
+        if kind=='demo':
+            self.temp=tempfile.TemporaryDirectory(prefix="lc-trial-")
+            self.place=Path(self.temp.name)
+            self.salt=secrets.token_bytes(16);self.key=secrets.token_bytes(32)
+            self.data={'items':{},'history':[]}
+        else:
+            self.place=self.root
+            if kind=='open':
+                need(self.path.is_file(),'尚未创建本地库。')
+                need(time.monotonic()>=self.fail_until,'请稍后重试。')
+                try:self.data,self.key,self.salt=unseal(self.path.read_bytes(),pw)
+                except ValueError:
+                    self.failed+=1;self.fail_until=time.monotonic()+min(10,self.failed);raise
+                self.failed=0
+            else:
+                need(not self.path.exists(),'本地库已存在。')
+                need(isinstance(pw,str) and len(pw)>=12 and pw.strip(),'主密码至少 12 个字符。')
+                self.salt=secrets.token_bytes(16);self.key=derive(pw,self.salt)
+                self.data={'items':{},'history':[]}
+        self.repo=self.place/'references.git'
+        self.session=uid();self.mode='demo' if kind=='demo' else 'local';self.last=time.monotonic()
+        try:
+            if not self.repo.exists():
+                need(not self.data['items'],'缺少原 Git 引用库。请先找回原数据目录或使用备份。')
+                git(self.repo,'init','--bare','--quiet')
+            if kind=='demo':
+                for name,account,typ,site in [('项目发布服务','release-bot','API 密钥','deploy.example.test'),
+                        ('团队知识库','researcher','密码','wiki.example.test'),
+                        ('实验数据服务','lab-reader','令牌','data.example.test')]:
+                    x=self.add(dict(name=name,account=account,kind=typ,site=site))
+                    self.send(x,'本人');self.consume(x,'本人')
+            self.record(None,'打开示例库' if kind=='demo' else '解锁本地库','本人')
+            self.save()
+        except Exception:self.lock();raise
+    def save(self):
+        try:atomic(self.place/'vault.bin',seal(self.data,self.key,self.salt))
+        except Exception:
+            self.lock()
+            raise
+    def record(self,x,op,actor,detail=''):
+        self.data['history'].append(dict(at=now(),item=x['id'] if x else '',action=op,actor=actor,detail=detail))
+    def add(self,b):
+        def field(k,m):
+            v=b.get(k,'')
+            need(isinstance(v,str) and v.strip() and len(v)<=m,'请完整填写名称、账户和服务标识。')
+            return v.strip()
+        i=uid();kind=field('kind',16)
+        need(kind in ('密码','API 密钥','令牌'),'凭据类型不支持。')
+        site=field('site',120)
+        need('://' not in site and not any(q in site for q in ['?','#','@','/','\\']),'请输入域名或服务名，不含路径与参数。')
+        name=field('name',64);account=field('account',90)
+        secret=b.get('secret','') or make_password()
+        need(isinstance(secret,str) and 1<=len(secret)<=1024,'凭据长度应在 1 到 1024 字符之间。')
+        x=dict(id=i,name=name,site=site,account=account,kind=kind,archived=False,versions=[],head='',applied='',pub=0,assign={},pending=[],created=now())
+        self.data['items'][i]=x
+        self.stage(x,'本人',secret);return x
+    def stage(self,x,actor,secret=None):
+        need(len(x['versions'])==x['pub'],'已有待发布版本，先处理它。')
+        n=x['pub']+1
+        v=dict(n=n,write=uid(),value=secret or make_password(),by=actor,at=now())
+        x['versions'].append(v);self.record(x,'保存新版本',actor,'v'+str(n)+' · '+v['write'][:10])
+    def send(self,x,actor):
+        need(len(x['versions'])>x['pub'],'当前没有待发布版本。')
+        v=x['versions'][-1]
+        # A durable draft exists before an independent repository change.
+        self.save()
+        x['head']=publish(self.repo,x['id'],v,x['head'])
+        x['pub']=v['n'];self.record(x,'发布非秘密引用',actor,'v%d · %s'%(v['n'],x['head'][:10]))
+        self.save()
+    def consume(self,x,actor):
+        need(x['pub']>0,'请先发布版本引用。')
+        v=x['versions'][x['pub']-1]
+        need(head(self.repo,x['id'])==x['head'],'外部引用已变化，请核对。')
+        # Only a local trusted child, never an agent or an external site.
+        nonce=secrets.token_hex(16)
+        data=dict(secret=v['value'],nonce=nonce,commit=x['head'],item=x['id'],version=v['n'],write=v['write'])
+        proc=subprocess.run([sys.executable,'-I','-B',str(HERE/'local_reader.py'),str(self.repo),GIT],
+          input=json.dumps(data).encode(),capture_output=True,timeout=12,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        need(proc.returncode==0 and hmac.compare_digest(proc.stdout.strip(),hmac.digest(v['value'].encode(),nonce.encode(),'sha256').hex().encode()),
+             '测试进程未确认此版本。')
+        x['applied']=x['head']
+        self.record(x,'本机测试应用已读取',actor,'v%d · %s'%(v['n'],x['head'][:10]))
+    def check_head(self,x):
+        tip=head(self.repo,x['id'])
+        if tip==x['head']:return '当前记录与 Git 一致'
+        need(tip and len(x['versions'])>x['pub'],'引用分支不一致，请保留现场核对。')
+        v=x['versions'][-1]
+        found=json.loads(git(self.repo,'show',tip+':reference.json'))
+        parents=git(self.repo,'show','-s','--format=%P',tip)
+        need(parents==x['head'] and found=={'item':x['id'],'version':v['n'],'write':v['write']},'写入来源不一致，暂缓接管。')
+        x['pub']=v['n'];x['head']=tip
+        self.record(x,'核对并认领已发布引用','本人',tip[:10])
+        return '已核对原发布记录'

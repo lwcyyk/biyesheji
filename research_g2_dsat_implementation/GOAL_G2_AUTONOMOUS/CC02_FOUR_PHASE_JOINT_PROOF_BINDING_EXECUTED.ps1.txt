@@ -1,0 +1,105 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$read={param($name) [IO.File]::ReadAllText((Join-Path $root $name))}
+function Sha([byte[]]$bytes){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()}
+function Clone-Json($value){($value|ConvertTo-Json -Depth 12 -Compress)|ConvertFrom-Json -AsHashtable}
+function Json-Bytes($value){return ,$utf8.GetBytes(($value|ConvertTo-Json -Depth 12 -Compress))}
+$rx=[regex]::Match((& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V14.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$rx){throw 'RECEIVER_BOUNDARY'}
+$parts=@(
+    (& $read 'CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V21.cs'),$rx,
+    (& $read 'CC02_FOUR_PHASE_PROTECTED_MASTER_PROVIDER_V1.cs.txt'),
+    (& $read 'CC02_FOUR_PHASE_ARMED_SOURCE_ENVELOPE_V2.cs.txt'),
+    (& $read 'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V1.cs.txt'),
+    (& $read 'CC02_FOUR_PHASE_JOINT_ADMISSION_V1.cs.txt')
+)
+$runtime='C:\Program Files\dotnet\shared\Microsoft.NETCore.App\9.0.10'
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $PSHOME 'Microsoft.CodeAnalysis.dll'))
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $PSHOME 'Microsoft.CodeAnalysis.CSharp.dll'))
+$refs=[Collections.Generic.List[Microsoft.CodeAnalysis.MetadataReference]]::new()
+foreach($file in [IO.Directory]::EnumerateFiles($runtime,'*.dll')){
+    try{[void][Reflection.AssemblyName]::GetAssemblyName($file)}catch [BadImageFormatException]{continue}
+    $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($file))
+}
+[Microsoft.CodeAnalysis.SyntaxTree[]]$trees=@(foreach($member in $parts){[Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($member)})
+$opts=[Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary)
+$opts=$opts.WithAllowUnsafe($true).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release).WithDeterministic($true)
+$compiler=[Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('CC02FourPhaseSupervisorCandidateV21',$trees,$refs,$opts)
+$stream=[IO.MemoryStream]::new()
+try {
+    $emit=$compiler.Emit($stream)
+    $errors=@($emit.Diagnostics|Where-Object Severity -In 'Warning','Error')
+    if(!$emit.Success -or $errors.Count){$errors|ForEach-Object ToString;throw 'V21_COMPILE'}
+    $bytes=$stream.ToArray()
+}finally{$stream.Dispose()}
+$module=[Reflection.Assembly]::Load($bytes)
+$entry=$module.GetType('CC02FourPhaseEntryV21',$true)
+$run=$entry.GetMethod('RunPrepared',[Reflection.BindingFlags]'Static,NonPublic')
+$mvid=$entry.Module.ModuleVersionId.ToString('D')
+$runner=[IO.File]::ReadAllBytes((Join-Path $root 'CC02_SYNTHETIC_SLOT_RUNNER_V23.ps1'))
+$actual=((& $read 'CC02_PROBE_V9_PROTECTED_PUBLICATION_ORDINARY_ACTUAL_V1.json')|ConvertFrom-Json -AsHashtable).independentInspect
+$scopeTemplate=[ordered]@{mode='run';runnerBytes=$runner.Length;runnerSha=(Sha $runner);probeBytes=53713;probeSha=$actual.targetSha;
+    probeFileId=$actual.targetObjectId;probePublicationDaclSha256=$actual.targetSdSha;supervisorBuildMvid=$mvid;
+    desktopPid=42;desktopCreated='134000000000000000';evidenceId=('a'*32);jointAdmissionSha256=('0'*64);
+    budget=[ordered]@{workCalls=896;workRead=3670016;tailCalls=128;tailRead=524288;peakProcesses=3;peakHandles=48;
+        namedBufferBytes=262144;workWrite=393216;tailWrite=131072;persistBytes=524288;peakWorkingSet=268435456;
+        peakPrivateCommit=268435456;combinedProofComplete=$true}}
+$binding=[ordered]@{}
+foreach($name in @('evidenceId','runnerSha','probeSha','probeFileId','probePublicationDaclSha256','supervisorBuildMvid','desktopPid','desktopCreated')){
+    $binding[$name]=$scopeTemplate[$name]
+}
+$binding.supervisorPid=$PID
+$binding.supervisorCreated='134000000000000001'
+$evidence=[ordered]@{}
+foreach($i in 1..8){$evidence['R'+$i]=@{state='VERIFIED';sha256=(Sha ($utf8.GetBytes('public-fixture-'+$i)))}}
+$proofTemplate=[ordered]@{schema='cc02-four-phase-joint-admission-v1';binding=$binding;budget=$scopeTemplate.budget;evidence=$evidence}
+$rows=foreach($case in @('absent-bytes','absent-expected-hash','digest-mismatch','duplicate-proof-key','duplicate-scope-key','missing-r8',
+    'unknown-r8','zero-evidence-digest','different-budget','different-artifact','different-host','shape-complete')){
+    $sc=Clone-Json $scopeTemplate
+    $proof=Clone-Json $proofTemplate
+    $expected=switch($case){
+        'absent-bytes'{'JOINT_PROOF_BYTES_REQUIRED'}
+        'absent-expected-hash'{'JOINT_INDEPENDENT_DIGEST_REQUIRED'}
+        'digest-mismatch'{'JOINT_PROOF_DIGEST'}
+        'duplicate-proof-key'{'JOINT_DUPLICATE_PROPERTY'}
+        'duplicate-scope-key'{'JOINT_DUPLICATE_PROPERTY'}
+        'missing-r8'{[void]$proof.evidence.Remove('R8');'JOINT_EVIDENCE_SET'}
+        'unknown-r8'{$proof.evidence.R8.state='UNKNOWN';'JOINT_EVIDENCE_INCOMPLETE'}
+        'zero-evidence-digest'{$proof.evidence.R1.sha256='0'*64;'JOINT_EVIDENCE_INCOMPLETE'}
+        'different-budget'{$proof.budget.workCalls=895;'JOINT_BUDGET_BINDING'}
+        'different-artifact'{
+            $sc.supervisorBuildMvid='11111111-1111-1111-1111-111111111111';$proof.binding.supervisorBuildMvid=$sc.supervisorBuildMvid
+            'JOINT_SUPERVISOR_BUILD'
+        }
+        'different-host'{$proof.binding.supervisorPid=$PID+1;'JOINT_HOST_PID'}
+        'shape-complete'{'PREPARED_VERIFIER'}
+    }
+    $proofBytes=Json-Bytes $proof
+    if($case -eq 'duplicate-proof-key'){
+        $proofBytes=$utf8.GetBytes('{"schema":"cc02-four-phase-joint-admission-v1",'+$utf8.GetString($proofBytes).Substring(1))
+    }
+    $proofSha=Sha $proofBytes
+    $sc.jointAdmissionSha256=$proofSha
+    if($case -eq 'absent-bytes'){$proofBytes=$null}
+    if($case -eq 'absent-expected-hash'){$proofSha=$null}
+    if($case -eq 'digest-mismatch'){$proofBytes=$utf8.GetBytes($utf8.GetString($proofBytes)+' ')}
+    $scopeBytes=Json-Bytes $sc
+    if($case -eq 'duplicate-scope-key'){$scopeBytes=$utf8.GetBytes('{"mode":"run",'+$utf8.GetString($scopeBytes).Substring(1))}
+    $inputArgs=[object[]]@($null,$scopeBytes,(Sha $scopeBytes),$proofBytes,$proofSha,
+        $null,$null,$null,$null,$null,$null,$null,$null,$null,$null)
+    $result=$run.Invoke($null,$inputArgs)
+    if($result -ne 2 -or $inputArgs[9] -cne ('PREPARED_SCOPE:'+$expected) -or $inputArgs[10].Calls -ne 0 -or
+        $null -ne $inputArgs[11] -or $null -ne $inputArgs[14]){throw ('WRONG_ACTUAL_GATE '+$case+'/'+$inputArgs[9])}
+    [ordered]@{case=$case;expected=$expected;observed=$inputArgs[9];explicitCalls=$inputArgs[10].Calls;createdMaster=$false}
+}
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_SUPERVISOR_CANDIDATE_V21.dll'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$out.Write($bytes);$out.Flush($true)}finally{$out.Dispose()}
+$result=([ordered]@{schema='cc02-joint-admission-gate-public-v1';targetRuntime='.NET 9.0.10';candidateBytes=$bytes.Length;
+    candidateSha=(Sha $bytes);mvid=$mvid;compilationWarningsOrErrors=$errors.Count;rows=$rows;
+    formalProofCreated=$false;fourPhaseStarts=0;credentialReads=0;protectedWrites=0}|ConvertTo-Json -Depth 6 -Compress)
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_JOINT_PROOF_BINDING_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$out.Write($utf8.GetBytes($result+[char]10));$out.Flush($true)}finally{$out.Dispose()}
+$result

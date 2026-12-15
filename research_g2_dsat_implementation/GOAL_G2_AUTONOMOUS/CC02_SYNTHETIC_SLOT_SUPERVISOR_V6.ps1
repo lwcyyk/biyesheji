@@ -1,0 +1,438 @@
+#requires -Version 7.0
+# Run protocol 3 receiver. The elevated caller owns the actual returned Runner handle.
+# This file consumes a precreated protected receipt stream and does not dispatch the suite.
+param(
+    [Parameter(Mandatory)][Microsoft.Win32.SafeHandles.SafeFileHandle]$OriginalWorker,
+    [Parameter(Mandatory)][Microsoft.Win32.SafeHandles.SafeFileHandle]$OriginalWorkerThread,
+    [Parameter(Mandatory)][IO.FileStream]$Receipt,
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{32}\z')][string]$EvidenceId,
+    [Parameter(Mandatory)][ValidateRange(1,2147483647)][int]$WorkerPid,
+    [Parameter(Mandatory)][ValidateRange(1,[long]::MaxValue)][long]$WorkerCreated,
+    [Parameter(Mandatory)][ValidateLength(1,511)][string]$WorkerImage,
+    [Parameter(Mandatory)][long]$WorkDeadline,
+    [Parameter(Mandatory)][long]$TailDeadline
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'
+if (-not $IsWindows -or -not [Environment]::Is64BitProcess -or ('CC02RunReceiverV6' -as [type])) {throw 'FRESH_RECEIPT_HOST'}
+
+$code=@'
+using System;
+using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02RunReceiverV6 {
+    const int Magic=0x43325234, Width=48, Frames=10, Head=160, Terminal=56;
+    const int PeakWidth=24, PeakTable=Head+Frames*Width+4*Terminal, Record=PeakTable+5*PeakWidth;
+    const ulong MemoryLimit=268435456;
+    const uint QueryWait=0x101000;
+    const string Sid="S-1-5-21-3999791725-3004789629-844009965-1001";
+    const string Custodian="S-1-5-21-3999791725-3004789629-844009965-1008";
+    const string Journal=@"C:\ProgramData\G2-CC02-SlotQualification-V1\verifier\after.json";
+    const string Output=@"C:\ProgramData\G2-CC02-SlotQualification-V1\verifier\four-phase-supervisor.bin";
+
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern uint GetProcessId(SafeFileHandle p);
+    [DllImport("kernel32.dll",SetLastError=true,EntryPoint="GetProcessId")]
+    static extern uint GetProcessIdRaw(IntPtr p);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetProcessTimes(SafeFileHandle p,out long c,out long e,out long k,out long u);
+    [DllImport("kernel32.dll",SetLastError=true,EntryPoint="GetProcessTimes")]
+    static extern bool GetProcessTimesRaw(IntPtr p,out long c,out long e,out long k,out long u);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern uint WaitForSingleObject(SafeFileHandle p,uint ms);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetExitCodeProcess(SafeFileHandle p,out uint exit);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern uint GetProcessIdOfThread(SafeFileHandle thread);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern uint ResumeThread(SafeFileHandle thread);
+    [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern bool QueryFullProcessImageNameW(SafeFileHandle p,uint flags,StringBuilder image,ref int size);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetNamedPipeClientProcessId(SafePipeHandle h,out uint pid);
+    [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr sd,uint mode,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int kind,[Out]byte[] value,int size);
+    [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,StringBuilder path,int size,int flags);
+    [DllImport("advapi32.dll",SetLastError=true)]
+    static extern bool GetKernelObjectSecurity(SafeFileHandle h,uint fields,[Out]byte[] sd,int size,out int used);
+    [DllImport("advapi32.dll",SetLastError=true)]
+    static extern bool OpenProcessToken(SafeFileHandle p,uint rights,out SafeFileHandle token);
+    [DllImport("advapi32.dll",SetLastError=true)]
+    static extern bool GetTokenInformation(IntPtr token,int kind,out int value,int size,out int used);
+    [StructLayout(LayoutKind.Sequential,Size=56)]
+    struct ObjectBasic {public uint Attributes,GrantedAccess,HandleCount,PointerCount;}
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryObject(IntPtr h,int kind,out ObjectBasic info,int size,out int used);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MemoryCounters {
+        public uint Size, Faults;
+        public UIntPtr PeakWorkingSet, WorkingSet, QuotaPeakPaged, QuotaPaged, QuotaPeakNonPaged,
+            QuotaNonPaged, Commit, PeakCommit, PrivateUsage;
+    }
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool K32GetProcessMemoryInfo(SafeFileHandle process,ref MemoryCounters counts,uint size);
+
+    public sealed class Outcome {
+        public int result=2,stage,workCalls,workReads,workWrites,tailCalls,tailReads,tailWrites,phasesObserved;
+        public bool workerTerminal,workerReleaseIssued,controlEof,rawEof,receiptFlushed,journalChecked,unadoptedHandoff;
+        // The caller must retain the original Worker and these unresolved handles.
+        // The receiver never terminates a child or treats closing a reference as a wait.
+        public SafeFileHandle pendingPhase;
+        public bool internalPeaksAccepted;
+        public string issue;
+    }
+    sealed class Meter {
+        public int Work,Read,Written,Tail,TailRead,TailWritten;
+        public bool Closing;
+        public void Charge(int calls=1,int read=0,int write=0) {
+            if(Closing) {
+                Need(Tail+calls<=19&&TailRead+read<=102400&&TailWritten+write<=13056,"RECEIVER_TAIL_BOUND");
+                Tail+=calls;TailRead+=read;TailWritten+=write;
+            } else {
+                Need(Work+calls<=78&&Read+read<=16384&&Written+write<=1024,"RECEIVER_WORK_BOUND");
+                Work+=calls;Read+=read;Written+=write;
+            }
+        }
+    }
+    static void Need(bool ok,string message){if(!ok)throw new InvalidOperationException(message);}
+    static void Win(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static int I(ReadOnlySpan<byte> b,int at)=>BinaryPrimitives.ReadInt32LittleEndian(b.Slice(at));
+    static long L(ReadOnlySpan<byte> b,int at)=>BinaryPrimitives.ReadInt64LittleEndian(b.Slice(at));
+    static void I(Span<byte> b,int at,int v)=>BinaryPrimitives.WriteInt32LittleEndian(b.Slice(at),v);
+    static void L(Span<byte> b,int at,long v)=>BinaryPrimitives.WriteInt64LittleEndian(b.Slice(at),v);
+    static int Millis(long time) {
+        long ticks=time-Stopwatch.GetTimestamp();
+        Need(ticks>0,"RECEIVER_DEADLINE");
+        return (int)Math.Min(150000,Math.Max(1,ticks*1000/Stopwatch.Frequency));
+    }
+    static void Release(Meter m,IDisposable value) {
+        if(value==null)return;
+        m.Charge();
+        value.Dispose();
+    }
+    static void Token(Meter m,WindowsIdentity who) {
+        m.Charge(read:512);
+        Need(who.User.Value==Sid&&new WindowsPrincipal(who).IsInRole(WindowsBuiltInRole.Administrator),"ELEVATED_OWNER_REQUIRED");
+        m.Charge(read:4);Win(GetTokenInformation(who.Token,8,out int type,4,out int used));
+        Need(type==1&&used==4,"PRIMARY_TOKEN_REQUIRED");
+        m.Charge(read:4);Win(GetTokenInformation(who.Token,20,out int elevation,4,out used));
+        Need(elevation==1&&used==4,"ELEVATED_TOKEN_REQUIRED");
+    }
+    static void PathAndDacl(Meter m,SafeFileHandle handle,string expected,bool journal) {
+        var name=new StringBuilder(512);
+        m.Charge(read:1024);
+        uint n=GetFinalPathNameByHandleW(handle,name,512,0);
+        Need(n>0&&n<512&&String.Equals(name.ToString(),@"\\?\"+expected,StringComparison.OrdinalIgnoreCase),"PROTECTED_FILE_PATH");
+        var attributes=new byte[8];
+        m.Charge(read:8);Win(GetFileInformationByHandleEx(handle,9,attributes,attributes.Length));
+        Need((BitConverter.ToUInt32(attributes)&0x410)==0,"PROTECTED_FILE_KIND");
+        var sd=new byte[4096];
+        m.Charge(read:4096);Win(GetKernelObjectSecurity(handle,7,sd,sd.Length,out int used));
+        Need(used>=20&&used<=sd.Length,"PROTECTED_SD_LENGTH");
+        var d=new RawSecurityDescriptor(sd,0);
+        Need(d.Owner.Value=="S-1-5-32-544"&&d.Group.Value=="S-1-5-32-544"&&
+            (d.ControlFlags&ControlFlags.DiscretionaryAclProtected)!=0,"PROTECTED_SD_OWNER");
+        var acl=d.DiscretionaryAcl;
+        Need(acl!=null&&acl.Count==(journal?4:3),"PROTECTED_SD_COUNT");
+        int seen=0;
+        foreach(var entry in acl) {
+            var ace=entry as CommonAce;
+            Need(ace!=null&&!ace.IsCallback&&ace.AceFlags==0&&ace.AceQualifier==AceQualifier.AccessAllowed,"PROTECTED_SD_ACE");
+            int bit=ace.SecurityIdentifier.Value switch {
+                "S-1-5-18"=>1, "S-1-5-32-544"=>2, Sid=>4, Custodian when journal=>8, _=>0
+            };
+            Need(bit!=0&&(seen&bit)==0&&ace.AccessMask==(bit<=2?0x1f01ff:0x120089),"PROTECTED_SD_SCOPE");
+            seen|=bit;
+        }
+        Need(seen==(journal?15:7),"PROTECTED_SD_MISSING");
+    }
+    static SafeFileHandle BindJournal(Meter m,ReadOnlySpan<byte> id) {
+        m.Charge();
+        var h=CreateFileW(Journal,0x20081,3,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
+        try {
+            Win(!h.IsInvalid);
+            PathAndDacl(m,h,Journal,true);
+            var actual=new byte[24];
+            m.Charge(read:actual.Length);Win(GetFileInformationByHandleEx(h,18,actual,actual.Length));
+            Need(actual.AsSpan().SequenceEqual(id),"PROTECTED_JOURNAL_ID");
+            return h;
+        } catch {
+            Release(m,h);
+            throw;
+        }
+    }
+    static NamedPipeServerStream Pipe(Meter m,string name,PipeDirection direction) {
+        var acl=new PipeSecurity();
+        acl.SetAccessRuleProtection(true,false);
+        acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier("S-1-5-32-544"),PipeAccessRights.FullControl,AccessControlType.Allow));
+        m.Charge();
+        return NamedPipeServerStreamAcl.Create(name,direction,1,PipeTransmissionMode.Message,PipeOptions.Asynchronous,48,48,acl);
+    }
+    static int Read(Meter m,NamedPipeServerStream pipe,byte[] target,int offset,int count,long stop) {
+        using var timer=new CancellationTokenSource(Millis(stop));
+        m.Charge(read:count);
+        return pipe.ReadAsync(target,offset,count,timer.Token).GetAwaiter().GetResult();
+    }
+    static void Reply(Meter m,NamedPipeServerStream control,byte[] frame,int kind,int seq,bool allow,long stop) {
+        Array.Clear(frame);I(frame,0,Magic);I(frame,4,-kind);I(frame,8,seq);I(frame,12,allow?1:0);
+        using var timer=new CancellationTokenSource(Millis(stop));
+        m.Charge(write:Width);
+        control.WriteAsync(frame,0,Width,timer.Token).GetAwaiter().GetResult();
+    }
+    static SafeFileHandle Adopt(Meter m,ReadOnlySpan<byte> frame,int worker,int supervisor) {
+        long value=L(frame,16),pid=L(frame,24),born=L(frame,32);
+        Need(value>0&&pid>0&&pid<=int.MaxValue&&pid!=worker&&pid!=supervisor&&born>0&&L(frame,40)==0,"PHASE_HANDLE_FORMAT");
+        var ptr=new IntPtr(value);
+        m.Charge(read:56);Need(NtQueryObject(ptr,0,out var info,56,out int used)==0&&used==56&&info.GrantedAccess==QueryWait,"PHASE_HANDLE_RIGHTS");
+        m.Charge(read:4);Need(GetProcessIdRaw(ptr)==pid,"PHASE_HANDLE_PID");
+        m.Charge(read:32);Win(GetProcessTimesRaw(ptr,out long current,out long exited,out _,out _));
+        Need(born==current&&exited==0,"PHASE_HANDLE_BIRTH");
+        return new SafeFileHandle(ptr,true);
+    }
+    static bool End(Meter m,SafeFileHandle handle,long birth,int wait,Span<byte> output) {
+        m.Charge();
+        uint signaled=WaitForSingleObject(handle,(uint)wait);
+        if(signaled==258)return false;
+        Need(signaled==0,"WAIT_STATUS");
+        m.Charge(read:32);Win(GetProcessTimes(handle,out long c,out long x,out _,out _));
+        m.Charge(read:4);Win(GetExitCodeProcess(handle,out uint exit));
+        Need(c==birth&&x>=c,"ACTUAL_EXIT_IDENTITY");
+        Need(System.Buffers.Text.Utf8Formatter.TryFormat(c,output.Slice(8,20),out _)&&
+             System.Buffers.Text.Utf8Formatter.TryFormat(x,output.Slice(28,20),out _),"ACTUAL_EXIT_WIDTH");
+        I(output,0,1);I(output,4,unchecked((int)exit));
+        return true;
+    }
+
+    static bool CapturePeak(Meter meter,SafeFileHandle process,Span<byte> row,long deadline) {
+        Need(I(row,0)==0,"PEAK_ALREADY_OBSERVED");
+        if(Stopwatch.GetTimestamp()>=deadline)return false;
+        var counts=new MemoryCounters {Size=(uint)Marshal.SizeOf<MemoryCounters>()};
+        Need(counts.Size==80,"PEAK_COUNTER_ABI");
+        meter.Charge(read:80);
+        if(!K32GetProcessMemoryInfo(process,ref counts,counts.Size)) {
+            int error=Marshal.GetLastWin32Error();
+            I(row,0,2);I(row,4,error);
+            return false;
+        }
+        ulong working=counts.PeakWorkingSet.ToUInt64(),commit=counts.PeakCommit.ToUInt64();
+        if(working==0||commit==0||working<counts.WorkingSet.ToUInt64()||commit<counts.PrivateUsage.ToUInt64()) {
+            I(row,0,3);
+            return false;
+        }
+        I(row,0,1);
+        BinaryPrimitives.WriteUInt64LittleEndian(row.Slice(8),working);
+        BinaryPrimitives.WriteUInt64LittleEndian(row.Slice(16),commit);
+        return working<=MemoryLimit&&commit<=MemoryLimit;
+    }
+    static bool InternalPeaksPass(byte[] receipt) {
+        ulong runnerWorking=0,runnerCommit=0,maxPhaseWorking=0,maxPhaseCommit=0;
+        for(int i=0;i<5;i++) {
+            var row=receipt.AsSpan(PeakTable+i*PeakWidth,PeakWidth);
+            if(I(row,0)!=1||I(row,4)!=0)return false;
+            ulong working=BinaryPrimitives.ReadUInt64LittleEndian(row.Slice(8));
+            ulong commit=BinaryPrimitives.ReadUInt64LittleEndian(row.Slice(16));
+            if(working==0||commit==0||working>MemoryLimit||commit>MemoryLimit)return false;
+            if(i==0){runnerWorking=working;runnerCommit=commit;}
+            else {maxPhaseWorking=Math.Max(maxPhaseWorking,working);maxPhaseCommit=Math.Max(maxPhaseCommit,commit);}
+        }
+        return maxPhaseWorking<=MemoryLimit-runnerWorking&&maxPhaseCommit<=MemoryLimit-runnerCommit;
+    }
+
+    public static Outcome Run(SafeFileHandle worker,SafeFileHandle thread,FileStream output,string id,int workerPid,long workerBirth,string workerImage,
+        long work,long tail) {
+        Need(workerBirth>0,"PUBLIC_WORKER_BIRTH_REQUIRED");
+        return Receive(worker,thread,output,id,workerPid,workerBirth,workerImage,work,tail,false);
+    }
+
+    // Called by this assembly's synchronous creator with the actual CreateProcess
+    // references, a new untouched FileStream, and a validated primary owner token.
+    internal static Outcome RunCreated(SafeFileHandle worker,SafeFileHandle thread,FileStream output,string id,int workerPid,
+        string workerImage,long work,long tail) {
+        return Receive(worker,thread,output,id,workerPid,0,workerImage,work,tail,true);
+    }
+
+    static Outcome Receive(SafeFileHandle worker,SafeFileHandle thread,FileStream output,string id,int workerPid,long workerBirth,
+        string workerImage,long work,long tail,bool createdHere) {
+        var o=new Outcome();
+        var m=new Meter();
+        var receipt=new byte[Record+11784];
+        var controlFrame=new byte[Width];
+        var sentinel=new byte[1];
+        SafeFileHandle journal=null,phase=null;
+        NamedPipeServerStream control=null,raw=null;
+        int count=0,seq=0,offered=0,closed=0,requested=0,rawLen=0;
+        bool locator=false,grant=false,receiptBound=false,workerBound=false,workerWaitIssued=false;
+        bool phaseDenied=false;
+        long position=0,phaseBirth=0;
+        var digest=new byte[32];
+        try {
+            long now=Stopwatch.GetTimestamp();
+            Need(tail>work&&work>now&&tail-now<=150*Stopwatch.Frequency,"WATCHDOG_WINDOW");
+            Need(!worker.IsInvalid&&!worker.IsClosed&&!thread.IsInvalid&&!thread.IsClosed&&output.CanWrite,"ORIGINAL_RECEIVER_HANDLES");
+            if(!createdHere) {
+                m.Charge(2);Need(output.Length==0&&output.Position==0,"FRESH_RECEIPT");
+            }
+            PathAndDacl(m,output.SafeFileHandle,Output,false);
+            receiptBound=true;
+            if(!createdHere) {
+                m.Charge();var identity=WindowsIdentity.GetCurrent();
+                try {Token(m,identity);} finally {Release(m,identity);}
+            }
+            m.Charge(read:4);Need(GetProcessId(worker)==workerPid&&workerPid!=Environment.ProcessId,"WORKER_ORIGINAL_PID");
+            m.Charge(read:4);Need(GetProcessIdOfThread(thread)==workerPid,"WORKER_ORIGINAL_THREAD");
+            m.Charge(read:32);Win(GetProcessTimes(worker,out long born,out long gone,out _,out _));
+            Need(born>0&&gone==0&&(createdHere||born==workerBirth),"WORKER_ORIGINAL_BIRTH");
+            workerBirth=born;
+            var name=new StringBuilder(512);int n=512;
+            m.Charge(read:1024);Win(QueryFullProcessImageNameW(worker,0,name,ref n));
+            Need(String.Equals(name.ToString(),workerImage,StringComparison.OrdinalIgnoreCase),"WORKER_IMAGE");
+            m.Charge();Win(OpenProcessToken(worker,0xA,out var wt));
+            try {
+                m.Charge();var who=new WindowsIdentity(wt.DangerousGetHandle());
+                try {Token(m,who);} finally {Release(m,who);}
+            } finally {Release(m,wt);}
+            workerBound=true;
+            control=Pipe(m,"cc02-slot-"+id+"-ctl",PipeDirection.InOut);
+            raw=Pipe(m,"cc02-slot-"+id+"-raw",PipeDirection.In);
+            Millis(work);
+            m.Charge();o.workerReleaseIssued=true;
+            Need(ResumeThread(thread)==1,"WORKER_SUSPEND_STATE");
+            Release(m,thread);
+            using(var window=new CancellationTokenSource(Millis(work))) {
+                m.Charge();control.WaitForConnectionAsync(window.Token).GetAwaiter().GetResult();
+                m.Charge();raw.WaitForConnectionAsync(window.Token).GetAwaiter().GetResult();
+            }
+            m.Charge(read:4);Win(GetNamedPipeClientProcessId(control.SafePipeHandle,out uint ctlPid));
+            m.Charge(read:4);Win(GetNamedPipeClientProcessId(raw.SafePipeHandle,out uint rawPid));
+            Need(ctlPid==workerPid&&rawPid==workerPid,"WORKER_PIPE_PEER");
+            while(true) {
+                int got=Read(m,control,controlFrame,0,Width,work);
+                if(got==0) {
+                    o.controlEof=true;m.Closing=true;
+                    o.rawEof=Read(m,raw,sentinel,0,1,tail)==0;
+                    break;
+                }
+                Need(got==Width&&control.IsMessageComplete&&I(controlFrame,0)==Magic&&I(controlFrame,8)==++seq&&count<Frames,"CONTROL_FRAME");
+                int kind=I(controlFrame,4),mode=I(controlFrame,12),at=Head+count*Width;
+                controlFrame.AsSpan().CopyTo(receipt.AsSpan(at,Width));count++;
+                o.stage=kind;
+                if(kind==1) {
+                    Need(seq==1&&mode==3,"PROTOCOL_3_REQUIRED");
+                    Reply(m,control,controlFrame,kind,seq,true,work);
+                } else if(kind==20) {
+                    Need(seq==2&&journal==null&&offered==0&&mode==0&&L(controlFrame,40)==0,"JOURNAL_OFFER_SEQUENCE");
+                    journal=BindJournal(m,controlFrame.AsSpan(16,24));
+                    Reply(m,control,controlFrame,kind,seq,true,work);
+                } else if(kind==30) {
+                    L(receipt,at+16,0);
+                    o.unadoptedHandoff=true;
+                    Need(!phaseDenied&&journal!=null&&mode==offered+1&&mode<=4,"PHASE_OFFER_SEQUENCE");
+                    if(phase!=null) {
+                        Need(End(m,phase,phaseBirth,0,receipt.AsSpan(Head+Frames*Width+(offered-1)*Terminal,Terminal)),"PREVIOUS_PHASE_UNRESOLVED");
+                        try {phaseDenied=!CapturePeak(m,phase,receipt.AsSpan(PeakTable+offered*PeakWidth,PeakWidth),work);}
+                        finally {Release(m,phase);phase=null;closed++;}
+                    }
+                    phase=Adopt(m,controlFrame,workerPid,Environment.ProcessId);
+                    phaseBirth=L(controlFrame,32);
+                    o.unadoptedHandoff=false;offered++;
+                    Reply(m,control,controlFrame,kind,seq,!phaseDenied,work);
+                } else if(kind==40) {
+                    Need(seq>1&&(mode==0||mode==1)&&L(controlFrame,40)==0,"FINAL_FRAME_KIND");
+                    m.Closing=true;
+                    locator=mode==1;
+                    long length=L(controlFrame,16),starts=L(controlFrame,24);
+                    position=L(controlFrame,32);
+                    Need(length>0&&length<=(locator?99168:11784)&&starts>=offered&&starts<=4,"FINAL_FRAME_BOUNDS");
+                    Need(locator?journal!=null&&position>=0&&position<=262144-length:position==0,"FINAL_FRAME_LOCATION");
+                    requested=(int)length;
+                    if(phase!=null) {
+                        bool ended=End(m,phase,phaseBirth,0,receipt.AsSpan(Head+Frames*Width+(offered-1)*Terminal,Terminal));
+                        if(ended) {
+                            try {CapturePeak(m,phase,receipt.AsSpan(PeakTable+offered*PeakWidth,PeakWidth),tail);}
+                            finally {Release(m,phase);phase=null;closed++;}
+                        }
+                    }
+                    bool phasesBound=starts==offered&&closed==offered&&!o.unadoptedHandoff;
+                    grant=locator?phasesBound:phasesBound||requested<=512;
+                    Reply(m,control,controlFrame,kind,seq,grant,tail);
+                    if(grant) {
+                        int wire=locator?digest.Length:requested;
+                        int bytes=Read(m,raw,locator?digest:receipt,locator?0:Record,wire,tail);
+                        rawLen=bytes;
+                        Need(bytes==wire&&raw.IsMessageComplete,"FINAL_PAYLOAD_WIDTH");
+                    }
+                    o.rawEof=Read(m,raw,sentinel,0,1,tail)==0;
+                    o.controlEof=Read(m,control,sentinel,0,1,tail)==0;
+                    break;
+                } else throw new InvalidOperationException("CONTROL_OPERATION");
+            }
+            m.Closing=true;
+            workerWaitIssued=true;
+            o.workerTerminal=End(m,worker,workerBirth,o.rawEof&&o.controlEof?Millis(tail):0,receipt.AsSpan(32,Terminal));
+            if(o.workerTerminal)CapturePeak(m,worker,receipt.AsSpan(PeakTable,PeakWidth),tail);
+            if(grant&&locator&&o.workerTerminal&&o.rawEof&&o.controlEof) {
+                var bytes=new byte[requested+1];
+                m.Charge(read:bytes.Length);
+                int got=RandomAccess.Read(journal,bytes,position);
+                Need(got==requested&&SHA256.HashData(bytes.AsSpan(0,got)).AsSpan().SequenceEqual(digest),"JOURNAL_RANGE_DIGEST");
+                o.journalChecked=true;digest.AsSpan().CopyTo(receipt.AsSpan(120,32));L(receipt,112,position);
+            }
+            if(!locator&&grant&&rawLen==requested&&o.workerTerminal&&o.rawEof&&o.controlEof&&
+                I(receipt,36)==0&&offered==4&&closed==4&&!o.unadoptedHandoff) {
+                for(int i=0;i<4;i++)
+                    Need(I(receipt,Head+Frames*Width+i*Terminal+4)==0,"PHASE_EXIT_NONZERO");
+                o.internalPeaksAccepted=InternalPeaksPass(receipt);
+                Need(!phaseDenied&&o.internalPeaksAccepted,"R5_INTERNAL_PEAK_EVIDENCE");
+                o.result=0;
+            }
+        } catch(Exception e) {
+            o.issue=e is InvalidOperationException?e.Message:e.GetType().Name;
+        } finally {
+            m.Closing=true;
+            if(workerBound&&!workerWaitIssued&&Stopwatch.GetTimestamp()<tail) {
+                try {
+                    o.workerTerminal=End(m,worker,workerBirth,0,receipt.AsSpan(32,Terminal));
+                    if(o.workerTerminal)CapturePeak(m,worker,receipt.AsSpan(PeakTable,PeakWidth),tail);
+                }
+                catch {o.issue=o.workerTerminal?"WORKER_PEAK_UNKNOWN":"WORKER_TERMINAL_UNKNOWN";}
+            }
+            o.pendingPhase=phase;
+            foreach(var resource in new IDisposable[]{raw,control,journal}) {
+                try {Release(m,resource);} catch {o.result=2;o.issue="RECEIVER_CLOSE_UNKNOWN";}
+            }
+        }
+        try {
+            Need(receiptBound,"RECEIPT_CAPABILITY_UNKNOWN");
+            int length=Record+(locator?0:rawLen);
+            m.Charge(2,write:length);
+            I(receipt,0,Magic);I(receipt,4,4);I(receipt,8,o.result);
+            I(receipt,12,count);I(receipt,16,locator&&o.journalChecked?requested:locator?0:rawLen);
+            I(receipt,20,o.stage);I(receipt,24,(o.controlEof?1:0)|(o.rawEof?2:0)|(o.journalChecked?4:0)|
+                (o.pendingPhase!=null?8:0)|(o.unadoptedHandoff?16:0)|(o.workerReleaseIssued?32:0)|(o.internalPeaksAccepted?64:0));
+            I(receipt,28,m.Tail);I(receipt,88,m.Work);I(receipt,92,m.Read);I(receipt,96,m.Written);
+            I(receipt,100,m.TailRead);I(receipt,104,m.TailWritten);I(receipt,108,offered);
+            output.Write(receipt,0,length);output.Flush(true);o.receiptFlushed=true;
+        } catch {o.result=2;o.issue="INDEPENDENT_RECEIPT_EFFECT_UNKNOWN";}
+        o.workCalls=m.Work;o.workReads=m.Read;o.workWrites=m.Written;
+        o.tailCalls=m.Tail;o.tailReads=m.TailRead;o.tailWrites=m.TailWritten;o.phasesObserved=offered;
+        return o;
+    }
+}
+'@
+Add-Type -TypeDefinition $code -ErrorAction Stop
+[CC02RunReceiverV6]::Run($OriginalWorker,$OriginalWorkerThread,$Receipt,$EvidenceId,$WorkerPid,$WorkerCreated,$WorkerImage,$WorkDeadline,$TailDeadline)

@@ -1,0 +1,115 @@
+$leaseCode=@'
+
+static const wchar_t Manifest[]=L"D:\\毕业设计\\research_g2_dsat_implementation\\GOAL_G2_AUTONOMOUS\\CC02_FOUR_PHASE_R5_PUBLIC_CORECLR_TPA_V1.txt";
+static const wchar_t Managed[]=L"D:\\毕业设计\\research_g2_dsat_implementation\\GOAL_G2_AUTONOMOUS\\CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V1.dll";
+
+struct ReadLease
+{
+    HANDLE handle=INVALID_HANDLE_VALUE;
+    ~ReadLease(){if(handle!=INVALID_HANDLE_VALUE)CloseHandle(handle);}
+    ReadLease()=default;
+    ReadLease(const ReadLease&)=delete;
+    ReadLease& operator=(const ReadLease&)=delete;
+};
+
+static bool pinned_bytes(const wchar_t* path,DWORD width,const char* expected,ReadLease& lease,std::string& body)
+{
+    lease.handle=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(lease.handle==INVALID_HANDLE_VALUE)return false;
+    FILE_ATTRIBUTE_TAG_INFO attrs{};
+    if(!GetFileInformationByHandleEx(lease.handle,FileAttributeTagInfo,&attrs,sizeof attrs)||
+        (attrs.FileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))!=0)return false;
+    const std::wstring final=std::wstring(L"\\\\?\\")+path;
+    std::wstring read(final.size()+1,L'\0');
+    DWORD length=GetFinalPathNameByHandleW(lease.handle,read.data(),static_cast<DWORD>(read.size()),0);
+    if(length!=final.size()||read.compare(0,length,final)!=0)return false;
+
+    LARGE_INTEGER size{};
+    if(!GetFileSizeEx(lease.handle,&size)||size.QuadPart!=width)return false;
+    body.resize(width);
+    DWORD got=0;
+    if(!ReadFile(lease.handle,body.data(),width,&got,nullptr)||got!=width)return false;
+    BCRYPT_ALG_HANDLE algorithm=nullptr;
+    if(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)!=0)return false;
+    UCHAR sha[32];
+    NTSTATUS status=BCryptHash(algorithm,nullptr,0,reinterpret_cast<PUCHAR>(body.data()),width,sha,sizeof sha);
+    BCryptCloseAlgorithmProvider(algorithm,0);
+    if(status!=0)return false;
+    static const char hex[]="0123456789abcdef";
+    char digest[65]{};
+    for(unsigned i=0;i<sizeof sha;i++){digest[2*i]=hex[sha[i]>>4];digest[2*i+1]=hex[sha[i]&15];}
+    return std::string(digest)==expected;
+}
+'@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function Write-New([string]$leaf,[byte[]]$b){
+    $f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+$dependency='CC02_FOUR_PHASE_R5_PUBLIC_CORECLR_TPA_V1.txt'
+$manifest=[IO.File]::ReadAllBytes((Join-Path $root $dependency))
+$manifestSha=Sha $manifest
+if($manifestSha -cne 'f205d8d8704d17bba78a91003b8dcdf6e35fa5162d7c32eed3a1807086e46ee8'){
+    throw 'Frozen TPA identity'
+}
+$assemblyPaths=$utf8.GetString($manifest).Split([IO.Path]::PathSeparator)
+$origin=Get-Content -LiteralPath 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt' -Raw
+$i=$origin.IndexOf('$runtime=');$j=$origin.IndexOf('$test=Build ')
+if($i -lt 0 -or $j -le $i){throw 'Managed compiler extraction'}
+$compiler=$origin.Substring($i,$j-$i).Replace("[IO.Directory]::EnumerateFiles(`$runtime,'*.dll')",'$assemblyPaths').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([scriptblock]::Create($compiler))
+$managedSrc='CC02_FOUR_PHASE_HOSTED_RUNNER_FIXED_ENTRY_V1.cs'
+$managedDll='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V1.dll'
+$nativeSrc='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V1.cpp'
+$nativeExe='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V1.exe'
+$source=[IO.File]::ReadAllText((Join-Path $root $managedSrc),$utf8)
+$payload=Build 'CC02HostedRunnerEntryV1' @($source)
+$dllSha=Sha $payload
+Write-New $managedDll $payload
+$base=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_R5_PUBLIC_CORECLR_HOST_V1.cpp'),$utf8).
+    Replace('#include <windows.h>',('#include <windows.h>'+[char]10+'#include <bcrypt.h>'))
+$at=$base.IndexOf('static std::string read_manifest(')
+$end=$base.IndexOf('static bool local_manifest',$at)
+if($at -lt 0 -or $end -le $at){throw 'Protected native host source boundary'}
+$base=$base.Substring(0,$at)+$leaseCode+[char]10+[char]10+$base.Substring($end)
+$old=@'
+    if(argc!=3)return 2;
+    std::string root=utf8(Root);
+    std::string list=read_manifest(argv[1]);
+    if(!local_manifest(list,root))return 3;
+'@
+$new=@'
+    if(argc!=2)return 2;
+    std::string root=utf8(Root);
+    ReadLease tpa,managed;
+    std::string list,managedBytes;
+    if(!pinned_bytes(Manifest,__TPA_LEN__,"__TPA_SHA__",tpa,list)||!local_manifest(list,root))return 3;
+    if(!pinned_bytes(Managed,__DLL_LEN__,"__DLL_SHA__",managed,managedBytes))return 10;
+    managedBytes.clear();
+'@
+$old=$old.Replace("`r`n","`n")
+if(!$base.Contains($old)){throw 'Prior host startup boundary'}
+$base=$base.Replace($old,$new.Replace("`r`n","`n")).
+    Replace('__TPA_LEN__',[string]$manifest.Length).Replace('__TPA_SHA__',$manifestSha).
+    Replace('__DLL_LEN__',[string]$payload.Length).Replace('__DLL_SHA__',$dllSha).
+    Replace('assembly=utf8(argv[2]);','assembly=utf8(Managed);').
+    Replace('if(selfPath.empty()||assembly.empty())return 7;',
+        'std::string ticket=utf8(argv[1]); if(selfPath.empty()||assembly.empty()||ticket.empty()||ticket.size()>4096)return 7;').
+    Replace('hr=execute(instance,domain,0,nullptr,assembly.c_str(),&managedExit);',
+        'const char* forwarded[]={ticket.c_str()}; hr=execute(instance,domain,1,forwarded,assembly.c_str(),&managedExit);')
+Write-New $nativeSrc ($utf8.GetBytes($base))
+if(Test-Path -LiteralPath $nativeExe){throw 'Native production-candidate output already exists'}
+& 'C:\Strawberry\c\bin\g++.exe' '-std=c++17' '-Wall' '-Wextra' '-Wno-cast-function-type' '-Os' '-municode' '-static-libgcc' '-static-libstdc++' '-o' $nativeExe $nativeSrc '-lbcrypt'
+if($LASTEXITCODE -ne 0){throw 'Fixed native host compiler'}
+$row=[ordered]@{schema='cc02-hosted-runner-fixed-entry-build-v1';recordedAt=(Get-Date).ToString('o');
+    launcher=@(foreach($leaf in @($nativeExe,$managedDll,$dependency)){[ordered]@{
+        leaf=$leaf;bytes=(Get-Item -LiteralPath $leaf).Length;sha256=(Get-FileHash -LiteralPath $leaf).Hash.ToLowerInvariant()
+    }});sources=@($nativeSrc,$managedSrc);mode='candidate, no Supervisor dispatch';
+    runtimeDependencyAdmission='INCOMPLETE';formalStarts=0;credentialReads=0;protectedWrites=0}
+Write-New 'CC02_FOUR_PHASE_HOSTED_RUNNER_FIXED_ENTRY_BUILD_V1.json' ($utf8.GetBytes(($row|ConvertTo-Json -Depth 10 -Compress)+[char]10))
+$row|ConvertTo-Json -Depth 10 -Compress

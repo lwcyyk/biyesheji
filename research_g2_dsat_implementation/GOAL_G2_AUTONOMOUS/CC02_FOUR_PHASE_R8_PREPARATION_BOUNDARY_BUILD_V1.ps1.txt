@@ -1,0 +1,36 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$u=[Text.UTF8Encoding]::new($false,$true)
+function Once([string]$s,[string]$old,[string]$new){$i=$s.IndexOf($old,[StringComparison]::Ordinal);if($i -lt 0 -or $i -ne $s.LastIndexOf($old,[StringComparison]::Ordinal)){throw ('Preparation boundary anchor '+$old)};$s.Remove($i,$old.Length).Insert($i,$new)}
+function Save([string]$n,[string]$s){$f=[IO.FileStream]::new((Join-Path $root $n),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read);try{$f.Write($u.GetBytes($s));$f.Flush($true)}finally{$f.Dispose()}}
+$physical=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V23.cs.txt'),$u)
+$eol=if($physical.Contains("`r`n")){"`r`n"}else{"`n"}
+$physical=Once $physical '        public int Calls,ReadRequests,Closes;' ('        public int Calls,ReadRequests,Closes;'+$eol+'        internal readonly IDisposable[] PendingCloses=new IDisposable[8];'+$eol+'        internal int PendingCount;')
+$old=@'
+        internal void Close(IDisposable resource){
+            if(resource==null)return;
+            Calls++;Closes++;resource.Dispose();
+        }
+'@
+$new=@'
+        void Hold(IDisposable resource){
+            for(int i=0;i<PendingCount;i++)if(ReferenceEquals(PendingCloses[i],resource))return;
+            Need(PendingCount<PendingCloses.Length,"OUTER_PREP_OWNER_LIMIT");
+            PendingCloses[PendingCount++]=resource;
+        }
+        internal void Close(IDisposable resource){
+            if(resource==null)return;
+            if(Stopwatch.GetTimestamp()>=Deadline){Hold(resource);throw new InvalidOperationException("OUTER_PREFLIGHT_CLOSE_CUTOFF");}
+            Calls++;Closes++;
+            try{resource.Dispose();}catch{Hold(resource);throw;}
+        }
+'@
+$physical=Once $physical ($old -replace '\r?\n',$eol) ($new -replace '\r?\n',$eol)
+$entry=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V26.cs.txt'),$u)
+$entry=Once $entry '        internal int MasterRequest,SupervisorRequest;' ('        internal CC02OuterPhysicalPredispatchV1.Meter Preparation;'+$eol+'        internal int MasterRequest,SupervisorRequest;')
+$entry=Once $entry '        long cutoff=owner.Window.Start==0?long.MaxValue:owner.Window.Tail;' '        long cutoff=owner.Window.Start==0?prep.Deadline:owner.Window.Tail;'
+$entry=Once $entry '        var prep=new CC02OuterPhysicalPredispatchV1.Meter();' ('        var prep=new CC02OuterPhysicalPredispatchV1.Meter();'+$eol+'        owner.Preparation=prep;')
+$entry=Once $entry '            PreflightReport(owner,"OUTER_DISPATCH_ARGUMENTS");' '            PreflightReport(owner,"OUTER_DISPATCH_ARGUMENTS",prep.Deadline);'
+Save 'CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_R8_BOUNDARY_DRAFT_V1.cs.txt' $physical
+Save 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_R8_BOUNDARY_DRAFT_V1.cs.txt' $entry
+[ordered]@{preparationPendingSlots=8;attemptRetainsPreparation=$true;earlyReportCutoff='PREPARATION_DEADLINE';normalIoCountDelta=0;formalStarts=0;remaining=1}|ConvertTo-Json -Compress

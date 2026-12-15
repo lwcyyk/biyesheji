@@ -1,0 +1,175 @@
+using System;
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+internal sealed class CC02OuterTerminalWitnessV1
+{
+    internal const int RecordBytes=256;
+    const int OuterAt=CC02ArmedSourceEnvelopeV2.OuterResultStart;
+    const int ReceiverHeader=984, ReceiverInline=11784, PeakAt=864;
+    const ulong PeakLimit=268435456;
+
+    internal enum State { Unknown, SupervisorFailed, EvidenceReady }
+
+    internal sealed class Result
+    {
+        internal State State;
+        internal string Issue;
+        internal bool Terminal,PeakKnown,InnerRead,WriteIssued,SyncIssued,ReadBack;
+        internal uint Exit=uint.MaxValue;
+        internal long Exited;
+        internal ulong PeakWorkingSet,PeakCommit;
+        internal int Calls,ReadRequests,WriteRequests;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Memory
+    {
+        internal uint Width,Faults;
+        internal UIntPtr PeakWorkingSet,WorkingSet,PeakPaged,Paged,PeakNonPaged,NonPaged,Commit,PeakCommit,PrivateUsage;
+    }
+
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern uint GetProcessId(SafeFileHandle process);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern uint WaitForSingleObject(SafeFileHandle process,uint ms);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetProcessTimes(SafeFileHandle process,out long born,out long gone,out long kernel,out long user);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetExitCodeProcess(SafeFileHandle process,out uint exit);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool K32GetProcessMemoryInfo(SafeFileHandle process,ref Memory memory,uint width);
+
+    readonly FileStream master;
+    readonly SafeFileHandle masterHandle,supervisor;
+    readonly byte[] fileId,scopeSha,catalogSha;
+    readonly int pid;
+    readonly long birth;
+    int tried;
+
+    CC02OuterTerminalWitnessV1(FileStream master,SafeFileHandle masterHandle,SafeFileHandle supervisor,
+        byte[] id,byte[] scope,byte[] catalog,int pid,long birth)
+    {
+        this.master=master;this.masterHandle=masterHandle;this.supervisor=supervisor;
+        fileId=(byte[])id.Clone();scopeSha=(byte[])scope.Clone();catalogSha=(byte[])catalog.Clone();
+        this.pid=pid;this.birth=birth;
+    }
+
+    // The outer provides its actual creation reference, the original protected file, and independent commitments.
+    internal static CC02OuterTerminalWitnessV1 Bind(CC02ArmedSourceEnvelopeV2.Meter meter,FileStream master,
+        SafeFileHandle originalSupervisor,int expectedPid,long created,byte[] fileId,byte[] scope,byte[] catalog,byte[] joint)
+    {
+        Need(expectedPid>0&&expectedPid!=Environment.ProcessId&&created>0,"OUTER_INDEPENDENT_PROCESS");
+        Need(originalSupervisor!=null&&!originalSupervisor.IsInvalid&&!originalSupervisor.IsClosed&&
+            master!=null&&master.CanRead&&master.CanWrite,"OUTER_ORIGINAL_HANDLES");
+        meter.Read(4);
+        Need(GetProcessId(originalSupervisor)==(uint)expectedPid,"OUTER_SUPERVISOR_PID");
+        var original=master.SafeFileHandle;
+        Need(CC02ArmedSourceEnvelopeV2.Inspect(meter,original,fileId,scope,catalog,joint,expectedPid,created)==
+            "ARMED_OUTCOME_UNKNOWN","OUTER_ARM_NOT_BOUND");
+        return new CC02OuterTerminalWitnessV1(master,original,originalSupervisor,fileId,scope,catalog,expectedPid,created);
+    }
+
+    static void Need(bool yes,string issue){if(!yes)throw new InvalidOperationException(issue);}
+    static int I(ReadOnlySpan<byte> b,int at)=>BinaryPrimitives.ReadInt32LittleEndian(b.Slice(at));
+    static void I(Span<byte> b,int at,int n)=>BinaryPrimitives.WriteInt32LittleEndian(b.Slice(at),n);
+    static ulong U(ReadOnlySpan<byte> b,int at)=>BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(at));
+    static void U(Span<byte> b,int at,ulong n)=>BinaryPrimitives.WriteUInt64LittleEndian(b.Slice(at),n);
+
+    static void Charge(Result r,long deadline,int read=0,int write=0)
+    {
+        Need(Stopwatch.GetTimestamp()<deadline,"OUTER_DEADLINE");
+        Need(r.Calls<8,"OUTER_TAIL_LIMIT");
+        r.Calls++;r.ReadRequests+=read;r.WriteRequests+=write;
+    }
+
+    void ObserveSupervisor(Result r,long deadline)
+    {
+        Charge(r,deadline);
+        if(WaitForSingleObject(supervisor,0)!=0){r.Issue="OUTER_SUPERVISOR_TERMINAL_UNKNOWN";return;}
+        Charge(r,deadline,read:32);
+        if(!GetProcessTimes(supervisor,out long born,out long gone,out _,out _)||born!=birth||gone<born){
+            r.Issue="OUTER_SUPERVISOR_CREATION_OR_EXIT";return;
+        }
+        Charge(r,deadline,read:4);
+        if(!GetExitCodeProcess(supervisor,out uint exit)){r.Issue="OUTER_SUPERVISOR_EXIT_UNKNOWN";return;}
+        r.Terminal=true;r.Exited=gone;r.Exit=exit;
+        var peak=new Memory{Width=(uint)Marshal.SizeOf<Memory>()};
+        Need(peak.Width==80,"OUTER_PEAK_ABI");
+        Charge(r,deadline,read:80);
+        if(!K32GetProcessMemoryInfo(supervisor,ref peak,peak.Width))return;
+        ulong working=peak.PeakWorkingSet.ToUInt64(),commit=peak.PeakCommit.ToUInt64();
+        if(working==0||commit==0||working<peak.WorkingSet.ToUInt64()||commit<peak.PrivateUsage.ToUInt64())return;
+        r.PeakKnown=true;r.PeakWorkingSet=working;r.PeakCommit=commit;
+    }
+
+    static int ValidatedInnerLength(ReadOnlySpan<byte> inner,Result supervisor)
+    {
+        if(I(inner,0)!=0x43325234||I(inner,4)!=9||I(inner,8)!=0||I(inner,12)!=6||I(inner,20)!=40||
+            I(inner,24)!=867||I(inner,32)!=1||I(inner,36)!=0||I(inner,108)!=4)return 0;
+        int body=I(inner,16);
+        if(body<=0||body>ReceiverInline)return 0;
+        for(int phase=0;phase<4;phase++){
+            int terminal=640+56*phase;
+            if(I(inner,terminal)!=1||I(inner,terminal+4)!=0)return 0;
+        }
+        ulong probeWork=0,probeCommit=0,runnerWork=0,runnerCommit=0;
+        for(int i=0;i<5;i++){
+            int at=PeakAt+24*i;
+            ulong working=U(inner,at+8),commit=U(inner,at+16);
+            if(I(inner,at)!=1||I(inner,at+4)!=0||working==0||commit==0||working>PeakLimit||commit>PeakLimit)return 0;
+            if(i==0){runnerWork=working;runnerCommit=commit;}
+            else{probeWork=Math.Max(probeWork,working);probeCommit=Math.Max(probeCommit,commit);}
+        }
+        if(!supervisor.PeakKnown||supervisor.PeakWorkingSet>PeakLimit||supervisor.PeakCommit>PeakLimit||
+            runnerWork+probeWork>PeakLimit-supervisor.PeakWorkingSet||runnerCommit+probeCommit>PeakLimit-supervisor.PeakCommit)return 0;
+        return ReceiverHeader+body;
+    }
+
+    // EOF evidence comes from the independent outer collector's actual two streams.
+    // EvidenceReady is the bounded terminal proof, which the full suite auditor must still join with the run.
+    internal Result Seal(bool stdoutEof,bool stderrEof,long deadline)
+    {
+        var result=new Result();
+        if(Interlocked.CompareExchange(ref tried,1,0)!=0){result.Issue="OUTER_RECEIPT_ALREADY_ATTEMPTED";return result;}
+        if(!Monitor.TryEnter(master)){result.Issue="OUTER_MASTER_BUSY";return result;}
+        try {
+            ObserveSupervisor(result,deadline);
+            bool readInner=result.Terminal&&result.Exit==0&&stdoutEof&&stderrEof;
+            var bytes=new byte[readInner?OuterAt+RecordBytes:RecordBytes];
+            Charge(result,deadline,read:bytes.Length);
+            result.InnerRead=readInner;
+            Need(RandomAccess.Read(masterHandle,bytes,readInner?0:OuterAt)==bytes.Length,"OUTER_SLOT_READ_UNKNOWN");
+            Need(bytes.AsSpan(readInner?OuterAt:0,RecordBytes).IndexOfAnyExcept((byte)0)<0,"OUTER_SLOT_OCCUPIED");
+            int inner=readInner?ValidatedInnerLength(bytes,result):0;
+            result.State=inner>0?State.EvidenceReady:result.Terminal&&result.Exit!=0?State.SupervisorFailed:State.Unknown;
+            if(inner==0&&result.Issue==null)result.Issue=result.State==State.SupervisorFailed?"OUTER_SUPERVISOR_NONZERO":
+                readInner?"OUTER_INNER_OR_PEAK_UNKNOWN":"OUTER_EOF_UNKNOWN";
+            var record=new byte[RecordBytes];
+            "CC02ORC1"u8.CopyTo(record);I(record,8,1);I(record,12,(int)result.State);
+            I(record,16,(result.Terminal?1:0)|(stdoutEof?2:0)|(stderrEof?4:0)|(result.PeakKnown?8:0)|(inner>0?16:0));
+            I(record,20,pid);I(record,24,unchecked((int)result.Exit));I(record,28,inner);
+            U(record,32,(ulong)birth);U(record,40,(ulong)result.Exited);
+            U(record,48,result.PeakWorkingSet);U(record,56,result.PeakCommit);
+            fileId.CopyTo(record,64);scopeSha.CopyTo(record,88);catalogSha.CopyTo(record,120);
+            if(inner>0)SHA256.HashData(bytes.AsSpan(0,inner)).CopyTo(record,152);
+            SHA256.HashData(record.AsSpan(0,224)).CopyTo(record,224);
+            Charge(result,deadline,write:record.Length);result.WriteIssued=true;
+            RandomAccess.Write(masterHandle,record,OuterAt);
+            Charge(result,deadline);result.SyncIssued=true;
+            RandomAccess.FlushToDisk(masterHandle);
+            Charge(result,deadline,read:record.Length);
+            var returned=bytes.AsSpan(0,RecordBytes);
+            Need(RandomAccess.Read(masterHandle,returned,OuterAt)==returned.Length&&returned.SequenceEqual(record),"OUTER_READBACK_UNKNOWN");
+            result.ReadBack=true;
+        } catch(Exception issue) when(issue is IOException||issue is InvalidOperationException||issue is UnauthorizedAccessException) {
+            result.State=State.Unknown;result.Issue=issue.Message;
+        } finally {Monitor.Exit(master);}
+        return result;
+    }
+}

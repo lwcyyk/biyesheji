@@ -1,0 +1,94 @@
+"""One public suspended child: read the matching ABI fields, then stop it."""
+import ctypes as c
+from ctypes import wintypes as w
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import traceback
+
+ROOT = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+OUT = ROOT / "CC02_FORMAL_SUSPENDED_PARAMETERS_READONLY_ACTUAL_V1.json"
+if OUT.exists():
+    raise RuntimeError("PARAMETER_DIAGNOSTIC_ALREADY_RECORDED")
+abi = json.loads((ROOT / "CC02_FORMAL_PUBLIC_LOADER_ABI_READONLY_ACTUAL_V1.json").read_bytes())
+if abi["state"] != "MATCHED_PUBLIC_ABI_FIELDS_OBSERVED":
+    raise RuntimeError("MATCHED_PUBLIC_ABI_REQUIRED")
+fields = {(row["structure"], row["field"]): row for row in abi["fields"]}
+source = ROOT / "CC02_FORMAL_HOST_SOURCE_DRAFT_V15.py.bin"
+raw = source.read_bytes()
+if hashlib.sha256(raw).hexdigest() != "e5cdac0e5612b15c3283ce77ec84bb35bba8eaf87682a84e65bd459bef190084":
+    raise RuntimeError("READONLY_CHILD_SOURCE_BINDING")
+spec = importlib.util.spec_from_loader("_cc02_suspended_parameters", loader=None, origin=str(source))
+m = importlib.util.module_from_spec(spec)
+m.__file__ = str(source)
+sys.modules[spec.name] = m
+exec(compile(raw, str(source), "exec"), m.__dict__)
+api = m.Win32(m.new_budget())
+nt = c.WinDLL(r"C:\Windows\System32\ntdll.dll", use_last_error=True)
+query = nt.NtQueryInformationProcess
+query.restype = c.c_long
+query.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.ULONG, c.c_void_p)
+k = c.WinDLL(r"C:\Windows\System32\kernel32.dll", use_last_error=True)
+read = k.ReadProcessMemory
+read.restype = w.BOOL
+read.argtypes = (w.HANDLE, c.c_void_p, c.c_void_p, c.c_size_t, c.c_void_p)
+
+class Basic(c.Structure):
+    _fields_ = [("exit", c.c_long), ("peb", c.c_void_p), ("affinity", c.c_size_t),
+        ("priority", c.c_long), ("pid", c.c_size_t), ("parent", c.c_size_t)]
+
+result = {"schema": "cc02-suspended-public-parameters-readonly-v1", "state": "UNKNOWN",
+          "formal_starts": 0, "formal_input_reads": 0, "credential_reads": 0,
+          "remote_memory_writes": 0, "child_resumes": 0}
+child = None
+try:
+    result["administrator"] = m.verified_admin(api, job_free=False)
+    child = m.OriginalProcess(api, m.INTERPRETER, ("-I", "-S", "-B", "-u", "-X", "utf8", "-c", "pass"),
+                              appcontainer=True, require_job_free=False)
+    result["child"] = child.initial_identity
+    result["actual_token"] = child.actual_token
+    info = Basic()
+    returned = w.ULONG()
+    api.budget.charge("NtQueryInformationProcess_public_basic", read=c.sizeof(info))
+    status = query(child.process.value, 0, c.byref(info), c.sizeof(info), c.byref(returned))
+    m.need(status == 0 and info.pid == child.pid and info.peb, "PUBLIC_PROCESS_BASIC_IDENTITY")
+
+    def memory(address, count):
+        m.need(0x10000 <= address < (1 << 47) and 0 < count <= 64, "PUBLIC_PARAMETER_READ_BOUND")
+        b = c.create_string_buffer(count)
+        used = c.c_size_t()
+        api.budget.charge("ReadProcessMemory_public_parameter", read=count)
+        api.win(read(child.process.value, address, b, count, c.byref(used)), "public parameter read")
+        m.need(used.value == count, "PUBLIC_PARAMETER_EXACT_READ")
+        return b.raw
+
+    pointer_field = fields[("_PEB", "ProcessParameters")]
+    m.need(pointer_field["offset"] == 32 and pointer_field["field_bytes"] == 8, "PUBLIC_PEB_POINTER_ABI")
+    parameters = int.from_bytes(memory(info.peb + pointer_field["offset"], 8), "little")
+    header = memory(parameters, 12)
+    maximum, length, flags = (int.from_bytes(header[i:i + 4], "little") for i in (0, 4, 8))
+    loader = fields[("_RTL_USER_PROCESS_PARAMETERS", "LoaderThreads")]
+    m.need(loader["field_bytes"] == 4 and loader["offset"] + 4 <= length <= maximum <= 262144,
+           "PUBLIC_PARAMETER_LENGTH_ABI")
+    value = int.from_bytes(memory(parameters + loader["offset"], 4), "little")
+    result["parameters"] = {"peb": hex(info.peb), "parameters": hex(parameters),
+        "maximum_length": maximum, "length": length, "flags": flags,
+        "loader_threads_offset": loader["offset"], "loader_threads": value,
+        "structure_bytes_from_matching_pdb": loader["structure_bytes"]}
+    result["state"] = "READONLY_MATCHED_PARAMETER_FIELDS_OBSERVED"
+except BaseException:
+    api.budget.cleanup = True
+    result["traceback"] = traceback.format_exc()
+finally:
+    if child is not None:
+        child.close()
+result["original_stopped_and_closed"] = child is not None and child.terminal and child.process is None
+result["counter"] = api.budget.snapshot()
+result["retained_ownership"] = bool(api.budget.retained)
+with OUT.open("xb") as file:
+    file.write((json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+    file.flush()
+    os.fsync(file.fileno())

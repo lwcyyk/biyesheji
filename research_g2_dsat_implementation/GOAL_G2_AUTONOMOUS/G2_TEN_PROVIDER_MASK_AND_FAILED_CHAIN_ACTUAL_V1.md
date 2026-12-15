@@ -1,0 +1,11 @@
+# Ten-provider catalog and first chain candidate
+
+The observed Entry8 set and the existing role-chain catalog each contain nine DLLs, with eight exact shared objects. Entry8 uniquely observed `kernel.appcore.dll`; the existing role catalog uniquely includes `bcrypt.dll`. The combined candidate set has ten. The observed sample does not establish the complete future module set.
+
+The current fixture encodes the self bit at bit 9, uses a 10-bit child mask (`1023`), and shifts the Root mask by 10. For ten DLLs plus self, the self bit becomes bit 10. A valid child value `0x47000400` fails the old tag comparison and the self bit collides with Root bit 0 in the old packed result. The candidate expands each field to 11 bits (`0x7ff`) and shifts Root by 11; two 11-bit fields remain below the high-byte result tag. This is an arithmetic and source-layout result, not a formal-path qualification.
+
+Three independent candidate programs compiled with strict warnings enabled. In one synthetic component run, the holder read 12,667,612 source-request bytes in 116 calls, then observed Root PID 14324 exit 2 and a broken receipt pipe (Win32 109). Holder PID 11516 terminated 2 with known handles 0. The supervisor's start and termination are UNKNOWN because Root emitted no corresponding receipt. A subsequent process inventory found no live process under the candidate path or with parent PID 14324; this snapshot does not reconstruct a missing original handle or prove a prior terminal event. No automatic retry was issued.
+
+One static capacity hypothesis is a possible 51-handle Root peak against its current declared 50: 26 retained incoming handles plus 23 duplicated grants plus process/thread handles. Whether this was reached and caused the observed failure remains UNKNOWN without a Root issue receipt. A successor diagnostic needs an independent bounded issue/ownership record, original-handle custody, explicit reachable-path accounting and a safely qualified handle allocation before another component attempt.
+
+Formal Native starts remain 0, with one remaining. Existing protected binaries, earlier source and prior evidence were preserved. The formal source-custody and full R1-R8 gates remain open.

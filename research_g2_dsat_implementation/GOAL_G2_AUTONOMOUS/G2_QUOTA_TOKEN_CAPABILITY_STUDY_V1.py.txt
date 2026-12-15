@@ -1,0 +1,96 @@
+"""Standard restricted-token capability study: two new tokens, zero processes.
+
+Token facts are reported as observed. No Native role or admission is approved,
+and no existing token, account right or machine policy is changed.
+"""
+from pathlib import Path
+from _sha2 import sha256
+import ctypes as c
+import json
+import os
+import sys
+import types
+import traceback
+
+BASE=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+OUTPUT=BASE/'G2_QUOTA_TOKEN_CAPABILITY_ACTUAL_V1.json'
+SDK=Path(r'D:\G2-CC02-FormalHostCode-V1\cc02_windows_host_1a8397bec67994ad.py')
+if OUTPUT.exists():raise RuntimeError('CAPABILITY_STUDY_ALREADY_RECORDED')
+raw=SDK.read_bytes()
+if sha256(raw).hexdigest()!='1a8397bec67994ad92746c8de3f56b64e7fd80e1538203f107ba3c1e041a973d':raise RuntimeError('SDK_SOURCE')
+m=types.ModuleType('_g2_quota_token_study');m.__file__=str(SDK);sys.modules[m.__name__]=m
+exec(compile(raw,str(SDK),'exec'),m.__dict__)
+api=m.Win32(m.new_budget())
+result={'schema':'g2-standard-restricted-token-capability-study/1','state':'UNKNOWN','rows':[],
+        'new_child_processes':0,'new_jobs':0,'existing_token_changes':0,'machine_policy_changes':0,
+        'formal_Native_runs':0,'formal_R56_runs':0,'Native_role_qualified':False,'credential_reads':0}
+source=None;admin=c.c_void_p()
+
+
+def info(token,kind,size):
+    data=c.create_string_buffer(size);used=c.c_uint32()
+    api.budget.charge('GetTokenInformation_study_'+str(kind),read=size)
+    api.win(api.GetTokenInformation(token.value,kind,data,size,c.byref(used)),'token metadata')
+    m.need(0<used.value<=size,'TOKEN_METADATA_WIDTH')
+    return data,used.value
+
+
+def privileges(token):
+    raw,size=info(token,3,4096);count=int.from_bytes(raw.raw[:4],'little')
+    m.need(count<=128 and size>=4+12*count,'PRIVILEGE_WIDTH')
+    return [(int.from_bytes(raw.raw[4+i*12:12+i*12],'little'),int.from_bytes(raw.raw[12+i*12:16+i*12],'little')) for i in range(count)]
+
+
+def describe(token):
+    user,_=info(token,1,512)
+    sid=api.sid_text(c.c_void_p.from_buffer(user))
+    values={}
+    for name,kind in (('type',8),('elevation_type',18),('elevation',20),('restricted',21)):
+        raw,_=info(token,kind,4);values[name]=int.from_bytes(raw.raw[:4],'little')
+    groups,size=info(token,2,8192);count=int.from_bytes(groups.raw[:4],'little')
+    m.need(count<=256 and 8+16*count<=size,'GROUP_WIDTH')
+    administrators=[]
+    for index in range(count):
+        pointer=c.c_void_p.from_buffer(groups,8+index*16)
+        group=api.sid_text(pointer)
+        if group=='S-1-5-32-544':administrators.append(int.from_bytes(groups.raw[16+index*16:20+index*16],'little'))
+    return dict(values,user_sid=sid,administrators_attributes=administrators,privileges=privileges(token))
+
+
+try:
+    result['creator']=m.verified_admin(api,job_free=False)
+    value=c.c_void_p();api.budget.charge('OpenProcessToken_restriction_source')
+    api.win(api.OpenProcessToken(c.c_void_p(-1),0xa,c.byref(value)),'restriction source')
+    source=m.OwnedHandle(api,value.value,'unchanged_primary_source')
+    result['source_before']=describe(source)
+    api.budget.charge('ConvertStringSidToSid_and_release',calls=2)
+    api.win(api.ConvertStringSidToSidW('S-1-5-32-544',c.byref(admin)),'administrator SID')
+    disabled=m.SidAttributes(admin,0)
+    keep={}
+    for name in ('SeChangeNotifyPrivilege','SeIncreaseBasePriorityPrivilege'):
+        luid=c.c_uint64();api.budget.charge('LookupPrivilegeValueW_'+name,read=8)
+        api.win(api.LookupPrivilegeValueW(None,name,c.byref(luid)),'lookup privilege')
+        keep[name]=luid.value
+    deletes=[value for value,_ in result['source_before']['privileges'] if value not in keep.values()]
+    array=(c.c_uint64*len(deletes))(*deletes)
+    for label,flags in (('disabled_admins_explicit_privilege_deletion',0),('LUA_plus_disable_maximum',5)):
+        value=c.c_void_p();api.budget.charge('CreateRestrictedToken_'+label)
+        api.win(api.CreateRestrictedToken(source.value,flags,1,c.byref(disabled),len(deletes),array,0,None,c.byref(value)),label)
+        token=m.OwnedHandle(api,value.value,label)
+        try:
+            actual=describe(token)
+            result['rows'].append({'label':label,'flags':flags,'actual':actual,
+                'quota_privilege_present':any(k==keep['SeIncreaseBasePriorityPrivilege'] for k,_ in actual['privileges']),
+                'quota_privilege_enabled':any(k==keep['SeIncreaseBasePriorityPrivilege'] and a&2 for k,a in actual['privileges']),
+                'formal_role_compatible':'UNDECIDED: observed elevation plus privilege authority, not a role authorization'})
+        finally:token.close(tail=True)
+    result['source_after']=describe(source)
+    m.need(result['source_before']['privileges']==result['source_after']['privileges'],'SOURCE_TOKEN_CHANGED')
+    result['state']='OBSERVED_TWO_NEW_TOKENS_ONLY'
+except BaseException:result['issue']=traceback.format_exc()
+finally:
+    if source is not None and not source.closed:source.close(tail=True)
+    if admin.value:api.LocalFree(admin)
+    result['counter']=api.budget.snapshot();result['known_handles_after']=api.budget.live_handles
+with OUTPUT.open('xb') as file:file.write(json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n')
+raise SystemExit(0 if result['state']=='OBSERVED_TWO_NEW_TOKENS_ONLY' and api.budget.live_handles==0 else 1)

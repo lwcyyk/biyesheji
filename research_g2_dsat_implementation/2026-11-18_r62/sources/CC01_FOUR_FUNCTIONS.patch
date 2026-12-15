@@ -1,0 +1,181 @@
+--- a/tests/test_job_membership_native_qualification.py
++++ b/tests/test_job_membership_native_qualification.py
+@@ -181,7 +181,11 @@
+ 
+ def admit(args):
+     need(args.policy is not None, "RESOURCE_LIMIT_NOT_APPROVED")
++    evidence_state = INPUT["cc01_input_state"]
++    evidence_state["policy_raw"] = "EVIDENCE_UNKNOWN"
+     raw = read_input(args.policy)
++    evidence_state.update(policy_raw="RAW_CAPTURED", policy_observed_bytes=len(raw))
++    need(len(raw) <= 128000, "CC01_INPUT_DOMAIN_EXCEEDED")
+     policy = json.loads(raw)
+     rows = policy.get("resources", [])
+     need(len(rows) == 8, "RESOURCE_LIMIT_NOT_APPROVED")
+@@ -202,7 +206,11 @@
+     need(policy.get("execution_authorized") is True and policy.get("native_probe_authorized") is True
+          and policy.get("approved") is True, "NATIVE_PROBE_NOT_AUTHORIZED")
+     need(args.approval is not None and args.approval_sha256 is not None, "DYNAMIC_APPROVAL_REQUIRED")
++    evidence_state["approval_raw"] = "EVIDENCE_UNKNOWN"
+     approval_raw = read_input(args.approval)
++    evidence_state.update(approval_raw="RAW_CAPTURED", approval_observed_bytes=len(approval_raw))
++    raw_pair_bytes = len(raw) + len(approval_raw)
++    need(raw_pair_bytes <= 128000, "CC01_INPUT_DOMAIN_EXCEEDED")
+     need(hashlib.sha256(approval_raw).hexdigest() == args.approval_sha256, "APPROVAL_PIN")
+     approval = json.loads(approval_raw)
+     need(approval.get("approved") is True and approval.get("action") == SCENARIO and
+@@ -249,7 +257,7 @@
+          platform.get("process_arch") == "AMD64" and platform.get("elevation") is False,
+          "PLATFORM_BINDING_REQUIRED")
+     need(policy.get("external_launch_coverage_approved") is True, "PRE_P_SUPERVISION_UNPROVEN")
+-    validate_limits(policy, rows, capacity)
++    validate_limits(policy, rows, capacity, raw_pair_bytes)
+     policy.update(_raw=raw, _approval_raw=approval_raw, _origin=origin,
+                   _sha=hashlib.sha256(raw).hexdigest(),
+                   _approval_sha=args.approval_sha256, _policy_path=str(plain_path(args.policy)),
+@@ -258,7 +266,7 @@
+     return policy
+ 
+ 
+-def validate_limits(policy, rows, certificate):
++def validate_limits(policy, rows, certificate, raw_pair_bytes):
+     limits = [row["approved_limit"] for row in rows]
+     for group, keys in ((limits[0], {"clock", "control", "messages"}),
+                         (limits[1], {"io", "read_bytes", "native", "polls"})):
+@@ -299,6 +307,44 @@
+          "runs": 1, "automatic_reruns": 0}, "NO_GRACE_OR_RERUN")
+     need(certificate.get("approved_limits") == limits, "COST_CERTIFICATE_BINDING")
+     need(type(policy.get("external_start_monotonic")) in (int, float), "EXTERNAL_EPOCH_REQUIRED")
++    profile = {
++        "profile_id": "R60-A-S128000-C4096-M4096-v1",
++        "profile_sha256": "8a9b24926932669336e5a12f6c2e6886784842904646aaf4f7a72bc4ef5f4895",
++        "event_id": "R61-CC01-APPROVE-001",
++        "event_sha256": "0b426a74ccdff8a88c163d082afbac9100eb4861d44821f98a55feb5ace45ecd",
++        "raw_pair_max_bytes": 128000,
++        "empty_hex_context_max_bytes": 4096,
++        "full_archive_manifest_refs_max_bytes": 4096,
++        "inline_A_slice_proposal": 262144,
++        "A_package_envelope_proposal": 655360,
++        "global_evidence_bytes_unchanged": MAX_EVIDENCE_BYTES,
++    }
++    for claim in (policy.get("cc01_profile"), certificate.get("cc01_profile")):
++        need(type(claim) is dict and claim == profile and
++             all(type(claim[key]) is type(value) for key, value in profile.items()),
++             "CC01_PROFILE_MISMATCH")
++    need(raw_pair_bytes <= profile["raw_pair_max_bytes"], "CC01_INPUT_DOMAIN_EXCEEDED")
++    decision_pin = {
++        "path": BASE + r"\2026-11-18_r61\R61_CC01_DECISION_RECORD.json",
++        "bytes": 8792,
++        "sha256": "073acf19fef7ea98ae655cb0ff191597bdeddb13fce8c3bafda92b22eefe9824",
++    }
++    try:
++        decision = json.loads(pinned(decision_pin, "control"))
++    except Exception as error:
++        raise Refusal("CC01_APPROVAL_UNVERIFIED") from error
++    events = decision["approval_events"]
++    need(decision["user_decision_received"] is True and
++         decision["CC01_USER_DECISION"] == "APPROVE" and
++         decision["CC01_PRINCIPLE_OR_CONTRACT_APPROVED"] is True and len(events) == 1 and
++         events[0]["event_id"] == profile["event_id"] and events[0]["decision"] == "APPROVE" and
++         events[0]["profile_id"] == profile["profile_id"] and
++         events[0]["profile_sha256"] == profile["profile_sha256"] and
++         hashlib.sha256(canonical(events[0])).hexdigest() == profile["event_sha256"],
++         "CC01_APPROVAL_UNVERIFIED")
++    # The pinned decision, Policy and capacity certificate bind the same profile.
++    # The certificate does not need a hash of the Policy that already pins it.
++    policy["_cc01_profile"] = profile
+ 
+ 
+ class Meter:
+@@ -1050,12 +1096,53 @@
+     bus = Bus(native, policy, me, nonce)
+     children, memberships, reports, jobs = [], [], [], {}
+     root, failure, observed, watchdog, outside_confirmed = None, None, False, None, False
+-    writer.write("SOURCE_AND_PLATFORM_LOCK.json", canonical({"run_id": policy["run_id"],
++    lock_name = "SOURCE_AND_PLATFORM_LOCK.json"
++    lock_record = {"run_id": policy["run_id"],
+         "nonce": nonce, "source_digest": policy["source"]["sha256"], "policy_digest": policy["_sha"],
+         "controller": me, "windows_build": policy["platform"]["windows_build"],
+         "Python_version": sys.version, "process_arch": "AMD64", "scenario": SCENARIO,
+-        "original_policy_hex": policy["_raw"].hex(), "original_approval_hex": policy["_approval_raw"].hex(),
+-        "ROOT_RUNTIME_QUALIFIED": False}))
++        "original_policy_hex": "", "original_approval_hex": "", "ROOT_RUNTIME_QUALIFIED": False}
++    profile = policy["_cc01_profile"]
++    raw_pair_bytes = len(policy["_raw"]) + len(policy["_approval_raw"])
++    need(raw_pair_bytes <= profile["raw_pair_max_bytes"], "CC01_INPUT_DOMAIN_EXCEEDED")
++    try:
++        context_bytes = len(canonical(dict(writer.context, **lock_record)))
++    except (TypeError, ValueError, OverflowError) as error:
++        raise Refusal("CC01_CONTEXT_UNVERIFIED") from error
++    INPUT["cc01_input_state"]["context_observed_bytes"] = context_bytes
++    need(context_bytes <= profile["empty_hex_context_max_bytes"], "CC01_CONTEXT_DOMAIN_EXCEEDED")
++    # This build produces no CC02 archive, reference, commit or handoff objects.
++    archive_metadata_bytes = 0
++    metadata_limit = profile["full_archive_manifest_refs_max_bytes"]
++    need(archive_metadata_bytes <= metadata_limit, "CC01_METADATA_DOMAIN_EXCEEDED")
++    inline_bytes = context_bytes + 2 * raw_pair_bytes
++    package_bound = 5 * raw_pair_bytes + context_bytes + 2 * metadata_limit
++    other_artifact_caps = sum(cap for name, cap in writer.caps.items() if name != lock_name)
++    witness_cap = writer.caps["NATIVE_CALL_WITNESS.jsonl"]
++    artifact_limits = policy["resources"][6]["approved_limit"]
++    failure_reserve = artifact_limits["failure_reserve_bytes"]
++    witness_paid = writer.prefix["confirmed"]
++    need(writer.prefix["unknown"] == 0 and
++         0 <= witness_paid <= witness_cap - failure_reserve, "CAPACITY_REJECTED")
++    # The witness cap already includes the failure reserve. The pinned trajectory
++    # also has four P control writes: bootstrap, two resume permits and barrier arm.
++    remaining_other_payload = (other_artifact_caps - witness_paid +
++                               4 * (4 + artifact_limits["frame_bytes"]))
++    payload_limits = policy["resources"][5]["approved_limit"]
++    peer_payload = sum(cap for role, cap in payload_limits["per_role"].items() if role != "P")
++    payload_spent = meter.used["payload"]
++    remaining_payload = min(meter.limits["payload"],
++                            payload_limits["joint_payload_bytes"] - peer_payload) - payload_spent
++    need(inline_bytes <= min(writer.caps[lock_name], profile["inline_A_slice_proposal"]) and
++         package_bound <= profile["A_package_envelope_proposal"] and
++         profile["A_package_envelope_proposal"] + other_artifact_caps <=
++         profile["global_evidence_bytes_unchanged"] and
++         inline_bytes + remaining_other_payload <= remaining_payload, "CAPACITY_REJECTED")
++    lock_record["original_policy_hex"] = policy["_raw"].hex()
++    lock_record["original_approval_hex"] = policy["_approval_raw"].hex()
++    lock_payload = canonical(lock_record)
++    INPUT["cc01_input_state"]["writer_received"] = True
++    writer.write(lock_name, lock_payload)
+     try:
+         root = native.job("R", 3)
+         jobs["R"] = root
+@@ -1205,11 +1292,34 @@
+ 
+ def main(argv=None):
+     runtime()
++    evidence_state = {
++        "stage": "PRE_WRITER_REJECTED",
++        "policy_raw": "UNREAD",
++        "approval_raw": "UNREAD",
++        "writer_received": False,
++        "archive_reference_status": "UNAVAILABLE",
++        "recovery": "EVIDENCE_INCOMPLETE",
++        "policy_observed_bytes": None,
++        "approval_observed_bytes": None,
++        "context_observed_bytes": None,
++        "expected_profile_id": "R60-A-S128000-C4096-M4096-v1",
++        "expected_profile_digest": "8a9b24926932669336e5a12f6c2e6886784842904646aaf4f7a72bc4ef5f4895",
++    }
++    INPUT["cc01_input_state"] = evidence_state
+     errors, result = [], 1
+     try:
+         result = entered_main(argv)
+     except BaseException as error:
+         errors.append(error)  # Retain the original object before formatting.
++        if ((WRITE is None and ROLE_BUS is None) or
++                (WRITE is not None and WRITE.records.get(
++                    "SOURCE_AND_PLATFORM_LOCK.json", {}).get("protocol") != "CONFIRMED")):
++            if WRITE is not None:
++                evidence_state["stage"] = "WRITER_PHASE_ERROR"
++            if (evidence_state["writer_received"] or
++                    "EVIDENCE_UNKNOWN" in (evidence_state["policy_raw"], evidence_state["approval_raw"])):
++                evidence_state["recovery"] = "EVIDENCE_UNKNOWN"
++            errors.append(Refusal("CC01_INPUT_EVIDENCE", evidence_state))
+         if ROLE_BUS is not None:
+             errors.append(Refusal("AVAILABLE_ROLE_CHANNEL_PREFIX", {
+                 "raw_stdout_hex": bytes(ROLE_BUS.raw_out).hex(),

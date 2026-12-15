@@ -1,0 +1,60 @@
+"""Same-code draft reprice; normal typed corners only, all approvals false."""
+from pathlib import Path
+from _sha2 import sha256
+import json
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+OLD=R/'G2_NATIVE_INPUT_DRAFT_V5';D=R/'G2_NATIVE_INPUT_DRAFT_V6';F=R/'G2_NATIVE_FORMAL_ATTEMPT_V6'
+def load(p):return json.loads(p.read_bytes())
+def raw(v):return json.dumps(v,ensure_ascii=True,sort_keys=True,separators=(',',':'),allow_nan=False).encode()+b'\n'
+def fresh(p,b):
+ with p.open('xb')as f:assert f.write(b)==len(b)
+def remap(v):
+ if isinstance(v,dict):return {k:remap(x)for k,x in v.items()}
+ if isinstance(v,list):return [remap(x)for x in v]
+ if isinstance(v,str):return v.replace('G2_NATIVE_FORMAL_ATTEMPT_V5','G2_NATIVE_FORMAL_ATTEMPT_V6')
+ return v
+envelope=load(R/'G2_P11_NORMAL_TYPED_ENVELOPE_ACTUAL_V5.json');row=envelope['rows'][0];n=row['probe'];assert row['exit']==0 and row['stdout_eof']and row['stderr_eof']and row['original_native_close_returned']
+entry=load(R/'G2_FORMAL_ENTRY_IMPLEMENTATION_ACTUAL_V1.json');oldpolicy=load(OLD/'policy_template.json');oldcaps=oldpolicy['resources'][6]['approved_limit']['artifact_caps'];newcaps=dict(oldcaps)
+changes=[]
+for name,value in n['P_artifact_upper_state_bytes'].items():
+ if value>newcaps[name]:
+  newcaps[name]=((value+255)//256)*256;changes.append(dict(artifact=name,old_cap=oldcaps[name],normal_typed_upper=value,new_cap=newcaps[name],normal_margin=newcaps[name]-value))
+assert len(changes)==6 and sum(newcaps.values())<=2097152
+assert not D.exists()and not F.exists()and not Path(str(F)+'_ROOT').exists();D.mkdir()
+files={};refs={};records=[]
+def add(name,obj):
+ b=raw(obj);fresh(D/name,b);files[name]=obj;refs[name]=dict(path=str(F/name),bytes=len(b),sha256=sha256(b).hexdigest());records.append(dict(name=name,path=str(D/name),bytes=len(b),sha256=refs[name]['sha256'],future_reference_only=refs[name]));return refs[name]
+origin=remap(load(OLD/'runtime_certificate.json'));add('runtime_certificate.json',origin)
+capacity=remap(load(OLD/'capacity_certificate.json'));capacity['approved_limits'][6]['artifact_caps']=newcaps;capacity['runtime_certificate_ref']=refs['runtime_certificate.json'];add('capacity_certificate.json',capacity)
+policy=remap(oldpolicy);policy['resources'][6]['approved_limit']['artifact_caps']=newcaps;policy['runtime_certificate']=refs['runtime_certificate.json'];policy['capacity_certificate']=refs['capacity_certificate.json'];add('policy_template.json',policy)
+scope=remap(load(OLD/'draft_scope.json'));scope.update(formal_creator_source_SHA256=entry['source']['sha256'],formal_creator_binary=entry['binary'],formal_creator_qualified=False,R7_candidate_caps=newcaps)
+scope_sha=sha256(raw(scope)).hexdigest();fresh(D/'draft_scope.json',raw(scope))
+auth=remap(load(OLD/'authorization_record.json'));auth['approved_scope_sha256']=scope_sha;add('authorization_record.json',auth)
+joint=remap(load(OLD/'joint_proof.json'));joint['approved_scope_sha256']=scope_sha;joint['policy_template_sha256']=refs['policy_template.json']['sha256'];joint['approved_limits']=capacity['approved_limits']
+for x in joint['physical_source_refs']:
+ for name in('runtime_certificate.json','capacity_certificate.json'):
+  if x['path']==str(F/name):x.update(refs[name])
+add('joint_proof.json',joint)
+proof=remap(load(OLD/'root_proof.json'));proof['birth_creator_source_sha256']=entry['source']['sha256'];add('root_proof.json',proof)
+manifest=remap(load(OLD/'manifest.json'));manifest['artifact_caps']=newcaps;manifest['root_runtime_and_resource_proof']=refs['root_proof.json']
+for name in('joint_proof.json','authorization_record.json','policy_template.json'):manifest[name[:-5]]=refs[name]
+add('manifest.json',manifest)
+approval=remap(load(OLD/'approval_shape.json'));approval['policy_sha256']=refs['policy_template.json']['sha256'];add('approval_shape.json',approval)
+checks=[]
+def check(name,v):checks.append(dict(name=name,state='PASS'if v else'FAIL'));assert v,name
+check('SIX_REPRICED_CAPS_NORMAL_CORNERS_FIT',len(changes)==6 and all(newcaps[k]>=v for k,v in n['P_artifact_upper_state_bytes'].items()))
+check('ARTIFACT_SUM_WITHIN2M',sum(newcaps.values())<=2097152)
+check('CAPS_BOUND_ACROSS_THREE_DOCUMENTS',policy['resources'][6]['approved_limit']['artifact_caps']==capacity['approved_limits'][6]['artifact_caps']==manifest['artifact_caps']==joint['approved_limits'][6]['artifact_caps'])
+check('PROFILE_SOURCE_CODE_UNCHANGED',policy['source']==oldpolicy['source']and policy['python']==oldpolicy['python'])
+oldlimits=[x['approved_limit']for x in oldpolicy['resources']];newlimits=[x['approved_limit']for x in policy['resources']]
+check('ONLY_ARTIFACT_NUMBERS_CHANGED',all(oldlimits[i]==newlimits[i]for i in range(8)if i!=6)and {k:v for k,v in oldlimits[6].items()if k!='artifact_caps'}=={k:v for k,v in newlimits[6].items()if k!='artifact_caps'})
+check('REAL_CREATOR_SOURCE_DIGEST_NOW_KNOWN',proof['birth_creator_source_sha256']=='7d87222d8880a0ab2599de5b96d36398039ebcafa96b442be5f7526771734400'and scope['formal_creator_qualified']is False)
+check('ALL_DOCUMENTS_REMAIN_UNAPPROVED',all(v.get('approved')is False for v in files.values()))
+check('ALL_RESOURCE_ROWS_STILL_PENDING',all(x['approval_status']=='PENDING'for x in policy['resources']))
+check('NO_RUNTIME_NAMESPACE_OR_GRANT',not F.exists()and not Path(str(F)+'_ROOT').exists())
+check('FULL_CAPACITY_GATES_FALSE',capacity['normal_complete']is False and capacity['failure_complete']is False and joint['full_B_H_capacity']is False and joint['R1_R8_all_reachable_paths']is False)
+pair=refs['policy_template.json']['bytes']+refs['approval_shape.json']['bytes']+9+23+64;check('INPUT_SIZE_NOT_ENLARGED',pair<=128000)
+out=dict(schema='g2-P11-current-normal-cap-corner-draft/6',state='PASS_CURRENT_NORMAL_TYPED_CAP_CORNERS; COMPLETE_TRAJECTORY_AND_FAILURES_PENDING',checks=checks,files=records,cap_changes=changes,caps=newcaps,artifact_cap_total=sum(newcaps.values()),artifact_cap_room=2097152-sum(newcaps.values()),cap_total_increment=sum(newcaps.values())-sum(oldcaps.values()),raw_pair_upper=pair,formal_creator_source_SHA256=entry['source']['sha256'],formal_creator_runtime_qualified=False,
+ normal_shape_scope='Existing P11 canonical/Bus.send/unwrap typed normal state and inherited counts; current code path and full failure reachability remain independent proof obligations',normal_bounds_complete=False,failure_bounds_complete=False,all_R1_R8_qualified=False,actual_runtime_overrun='UNKNOWN',source_cap=33554432,evidence_cap=2097152,original_eight_defaults=[None]*8,formal_Native_starts=0,R56_14_20_runs=0,original28_54_runs=0,formal_quota_consumed=0,full_G4=False,full_B_H=False,full_R1_R8=False,G2_GOAL_COMPLETED=False,new_research_candidate_mechanisms=0)
+fresh(D/'INPUT_SIZES.json',raw(out));fresh(R/'G2_P11_CAP_REPRICE_DRAFT_ACTUAL_V6.json',json.dumps(out,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(dict(state=out['state'],checks=len(checks),cap_changes=changes,total=out['artifact_cap_total'],increase=out['cap_total_increment'],raw_pair_upper=pair)))

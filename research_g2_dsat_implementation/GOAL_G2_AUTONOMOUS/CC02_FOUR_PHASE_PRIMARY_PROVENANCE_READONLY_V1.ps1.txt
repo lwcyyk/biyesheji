@@ -1,0 +1,103 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$record=Get-Content -LiteralPath 'CC02_FOUR_PHASE_PRIMARY_PROVENANCE_SOURCE_BUILD_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$prior=Get-Content -LiteralPath 'CC02_FOUR_PHASE_R2_EXIT_PIN_SOURCE_BUILD_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$flags=[Reflection.BindingFlags]'Public,NonPublic,Static'
+$instance=[Reflection.BindingFlags]'Public,NonPublic,Instance'
+function Load-Native($spec){
+    $bytes=[IO.File]::ReadAllBytes((Join-Path $root $spec.leaf))
+    if($bytes.Length -ne $spec.bytes -or [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes)) -cne $spec.sha256){throw 'Native qualification source'}
+    $assembly=[Reflection.Assembly]::Load($bytes)
+    [ordered]@{assembly=$assembly;native=$assembly.GetType('CC02SyntheticRunner.Native',$true);budget=$assembly.GetType('CC02SyntheticRunner.Budget',$true)}
+}
+function New-Budget($types){
+    $budget=[Activator]::CreateInstance($types.budget,[object[]]@(50717,$false))
+    $budget.Deadline=[Diagnostics.Stopwatch]::GetTimestamp()+20*[Diagnostics.Stopwatch]::Frequency
+    $budget.TailDeadline=[Diagnostics.Stopwatch]::GetTimestamp()+30*[Diagnostics.Stopwatch]::Frequency
+    return $budget
+}
+function Call($type,[string]$name,[object[]]$arguments){$type.GetMethod($name,$flags).Invoke($null,$arguments)}
+function Issue($type,[string]$name,[object[]]$arguments){try{$null=Call $type $name $arguments;return $null}catch{return $_.Exception.GetBaseException().Message}}
+$old=Load-Native $prior.native
+$new=Load-Native $record.native
+$rows=[Collections.Generic.List[object]]::new()
+$pin=$new.native.GetMethods($flags)|Where-Object {$_.Name -ceq 'PinFile' -and $_.GetParameters().Count -eq 7}
+foreach($source in @(
+    @('probe','C:\ProgramData\G2-CC02-SlotQualification-V1\tool\CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V16.ps1',50717,'3c1b2e7af985a8e860f65b5a1d229d711b37ae504d3f78e568bccb2e54da46c6',$false,'b15eeaec8deaec5e45dc030000000d000000000000000000',5),
+    @('image','C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',495616,'d8f182560210d43baaf767d482ad1dc1207372522e91413b9d5e515a875e552d',$true,'b15eeaec8deaec5e325c2200000001000000000000000000',12)
+)){
+    $meter=New-Budget $new
+    $args=[object[]]@($meter,$source[1],[int]$source[2],$source[3],[bool]$source[4],$source[5],'')
+    $stream=$pin.Invoke($null,$args)
+    $before=$meter.Calls
+    try{if($before -ne $source[6] -or $args[6] -cne $source[5]){throw 'Pin source count or identity'}}
+    finally{$null=Call $new.native 'Close' ([object[]]@($meter,$stream,$true))}
+    $rows.Add([ordered]@{name=$source[0];calls=$before;reads=$meter.Reads;tailCalls=$meter.TailCalls;id=$args[6];closed=$stream.SafeFileHandle.IsClosed})
+}
+$folder='C:\';$folderId='b15eeaec8deaec5e05000000000005000000000000000000';$folderSd='9883229953ef0673df9d964decd6f2363795c46090c20a397a006c4ff7a8c6ea'
+foreach($types in @($old,$new)){
+    $meter=New-Budget $types
+    $handle=Call $types.native 'PinFolder' ([object[]]@($meter,$folder,$folderId,$folderSd,$false))
+    $calls=$meter.Calls
+    $null=Call $types.native 'Close' ([object[]]@($meter,$handle,$true))
+    $rows.Add([ordered]@{name=$(if($types -eq $old){'root-prior'}else{'root-candidate'});calls=$calls;reads=$meter.Reads;tailCalls=$meter.TailCalls;closed=$handle.IsClosed})
+}
+if($rows[2].calls -ne 5 -or $rows[3].calls -ne 4){throw 'Root aggregation separation'}
+$meter=New-Budget $new
+$badRoot=Issue $new.native 'PinFolder' ([object[]]@($meter,$folder,('0'*48),$folderSd,$false))
+if($null -eq $badRoot){throw 'Wrong root accepted'}
+$rows.Add([ordered]@{name='root-wrong-id';issue=$badRoot;calls=$meter.Calls;tailCalls=$meter.TailCalls})
+$process=Call $new.native 'OpenProcess' ([object[]]@([uint32]0x1000,$false,[int][Environment]::ProcessId))
+$token=$null;$duplicate=$null;$who=$null
+try{
+    $owner='S-1-5-21-3999791725-3004789629-844009965-1001'
+    $meter=New-Budget $new
+    $token=Call $new.native 'OpenCheckedProcessPrimary' ([object[]]@($meter,$process,[uint32]0xA,$owner,$false))
+    if($meter.Calls -ne 5 -or $meter.TailCalls -ne 0 -or $new.native.GetProperty('CustodyRequired').GetValue($null)){throw 'Full priced primary check'}
+    $rows.Add([ordered]@{name='real-process-primary';calls=$meter.Calls;reads=$meter.Reads;tailCalls=$meter.TailCalls;identityReleased=$true;custody=$false})
+    $wrong=New-Budget $new
+    $bad=Issue $new.native 'OpenCheckedProcessPrimary' ([object[]]@($wrong,$process,[uint32]0xA,'S-1-5-18',$false))
+    if($bad -cne 'PRIMARY_TOKEN_SCOPE' -or $wrong.TailCalls -ne 2){throw 'Wrong owner cleanup'}
+    $rows.Add([ordered]@{name='wrong-owner';calls=$wrong.Calls;tailCalls=$wrong.TailCalls;issue=$bad})
+    $m=New-Budget $new
+    $duplicate=Call $new.native 'IdentificationToken' ([object[]]@($m,$token))
+    $typeValue=Call $new.native 'TokenInt' ([object[]]@($m,$duplicate,8))
+    if($typeValue -ne 2){throw 'Impersonation contrast type'}
+    $generic=New-Budget $new
+    $genericIssue=Issue $new.native 'CheckPrimary' ([object[]]@($generic,$duplicate,$owner,$false))
+    if($genericIssue -cne 'PRIMARY_TOKEN_SCOPE'){throw 'Generic checker admitted impersonation'}
+    $factory=New-Budget $new
+    $factoryIssue=Issue $new.native 'OpenCheckedProcessPrimary' ([object[]]@($factory,$duplicate,[uint32]0xA,$owner,$false))
+    if($null -eq $factoryIssue -or $factory.Calls -ne 1){throw 'Non-process factory input'}
+    $rows.Add([ordered]@{name='impersonation-contrast';actualTokenType=$typeValue;genericIssue=$genericIssue;genericCountedQueries=$generic.Calls;factoryIssue=$factoryIssue;factoryCalls=$factory.Calls})
+    $duplicate.Dispose();$duplicate=$null
+    $proofs=$new.native.GetField('primaryProofs',$flags).GetValue($null)
+    $proof=$proofs[0]
+    $who=[Security.Principal.WindowsIdentity]::new($token.DangerousGetHandle())
+    $proof.GetType().GetField('Identity',$instance).SetValue($proof,$who)
+    $meter.Deadline=$meter.TailDeadline=[Diagnostics.Stopwatch]::GetTimestamp()-1
+    $beforeWork=$meter.Calls;$beforeTail=$meter.TailCalls
+    $null=Call $new.native 'ReleasePrimaryIdentity' ([object[]]@($meter,$proof,$false))
+    if($who.AccessToken.IsClosed -or $meter.Calls -ne $beforeWork -or $meter.TailCalls -ne $beforeTail){throw 'Late identity release issued'}
+    $rows.Add([ordered]@{name='expired-identity-close';newWorkCalls=($meter.Calls-$beforeWork);newTailCalls=($meter.TailCalls-$beforeTail);identityHandleRetained=(-not $who.AccessToken.IsClosed)})
+    $late=New-Budget $new
+    $late.Deadline=$late.TailDeadline=[Diagnostics.Stopwatch]::GetTimestamp()-1
+    $lateIssue=Issue $new.native 'Close' ([object[]]@($late,$token,$true))
+    if($null -eq $lateIssue -or $token.IsClosed -or $late.Calls -ne 0 -or $late.TailCalls -ne 0 -or -not $new.native.GetProperty('CustodyRequired').GetValue($null)){throw 'Late original owner not retained'}
+    $rows.Add([ordered]@{name='expired-common-close';calls=$late.Calls;tailCalls=$late.TailCalls;issue=$lateIssue;originalTokenRetained=(-not $token.IsClosed);custody=$true})
+}finally{
+    # Independent read-only fixture teardown releases only these known self-owned objects.
+    if($who){$who.Dispose()}
+    if($duplicate){$duplicate.Dispose()}
+    if($token){$token.Dispose()}
+    if($process){$process.Dispose()}
+}
+$report=[ordered]@{schema='cc02-process-primary-and-root-pin-readonly-v1';recordedAt=[DateTimeOffset]::Now.ToString('o')
+    candidateSha256=$record.native.sha256;rows=$rows;allExpected=$true;inputDomain='Self process and fixed read-only original files'
+    normalPrimaryOpenAndCheck=5;normalCheckOnly=4;folderAggregateCalls=32;probePinActualCalls=5
+    credentialFunctionsInvoked=0;logonFunctionsInvoked=0;processStarts=0;formalFourPhaseStarts=0;remainingFormalFourPhaseRuns=1
+    protectedWrites=0;pureFixtureOriginalTeardown=$true;productionCustodyFlagNotCleared=$true;sourceChainRebound=$false}
+$f=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_PRIMARY_PROVENANCE_READONLY_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$f.Write($utf8.GetBytes(($report|ConvertTo-Json -Depth 10 -Compress)+[char]10));$f.Flush($true)}finally{$f.Dispose()}
+$report|ConvertTo-Json -Depth 10 -Compress

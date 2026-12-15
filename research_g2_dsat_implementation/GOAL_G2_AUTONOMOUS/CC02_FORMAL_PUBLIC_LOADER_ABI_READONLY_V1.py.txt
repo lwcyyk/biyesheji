@@ -1,0 +1,137 @@
+"""Read matching public type information. No target process or memory writes."""
+import ctypes as c
+from ctypes import wintypes as w
+import hashlib
+import json
+import os
+from pathlib import Path
+import traceback
+import uuid
+
+ROOT = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+OUT = ROOT / "CC02_FORMAL_PUBLIC_LOADER_ABI_READONLY_ACTUAL_V1.json"
+if OUT.exists():
+    raise RuntimeError("ABI_READONLY_RESULT_EXISTS")
+fetched = json.loads((ROOT / "CC02_FORMAL_PUBLIC_SYMBOL_FETCH_ACTUAL_V1.json").read_bytes())
+symbol = Path(fetched["path"])
+if hashlib.sha256(symbol.read_bytes()).hexdigest() != fetched["sha256"]:
+    raise RuntimeError("PUBLIC_PDB_DIGEST")
+
+class Symbol(c.Structure):
+    _fields_ = [("size", w.ULONG), ("type_index", w.ULONG), ("reserved", c.c_ulonglong * 2),
+        ("index", w.ULONG), ("symbol_size", w.ULONG), ("module", c.c_ulonglong),
+        ("flags", w.ULONG), ("value", c.c_ulonglong), ("address", c.c_ulonglong),
+        ("register", w.ULONG), ("scope", w.ULONG), ("tag", w.ULONG),
+        ("name_length", w.ULONG), ("max_name", w.ULONG), ("name", w.WCHAR * 1)]
+
+class Module(c.Structure):
+    _fields_ = [("size", w.DWORD), ("base", c.c_ulonglong), ("image_size", w.DWORD),
+        ("timestamp", w.DWORD), ("checksum", w.DWORD), ("symbols", w.DWORD), ("symbol_type", c.c_int),
+        ("module_name", w.WCHAR * 32), ("image_name", w.WCHAR * 256),
+        ("loaded_image", w.WCHAR * 256), ("loaded_pdb", w.WCHAR * 256),
+        ("cv_signature", w.DWORD), ("cv_data", w.WCHAR * 780), ("pdb_signature", w.DWORD),
+        ("pdb_guid", c.c_byte * 16), ("pdb_age", w.DWORD),
+        ("pdb_unmatched", w.BOOL), ("dbg_unmatched", w.BOOL), ("line_numbers", w.BOOL),
+        ("global_symbols", w.BOOL), ("type_info", w.BOOL), ("source_indexed", w.BOOL),
+        ("publics", w.BOOL), ("machine", w.DWORD), ("reserved", w.DWORD)]
+
+k = c.WinDLL(r"C:\Windows\System32\kernel32.dll", use_last_error=True, winmode=0x800)
+d = c.WinDLL(r"C:\Windows\System32\dbghelp.dll", use_last_error=True, winmode=0x800)
+def bind(lib, name, result, *args):
+    function = getattr(lib, name)
+    function.restype, function.argtypes = result, args
+    return function
+open_process = bind(k, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+close = bind(k, "CloseHandle", w.BOOL, w.HANDLE)
+free = bind(k, "LocalFree", c.c_void_p, c.c_void_p)
+initialize = bind(d, "SymInitializeW", w.BOOL, w.HANDLE, w.LPCWSTR, w.BOOL)
+options = bind(d, "SymSetOptions", w.DWORD, w.DWORD)
+load = bind(d, "SymLoadModuleExW", c.c_ulonglong, w.HANDLE, w.HANDLE, w.LPCWSTR,
+            w.LPCWSTR, c.c_ulonglong, w.DWORD, c.c_void_p, w.DWORD)
+module_info = bind(d, "SymGetModuleInfoW64", w.BOOL, w.HANDLE, c.c_ulonglong, c.c_void_p)
+get_type = bind(d, "SymGetTypeFromNameW", w.BOOL, w.HANDLE, c.c_ulonglong, w.LPCWSTR, c.c_void_p)
+type_info = bind(d, "SymGetTypeInfo", w.BOOL, w.HANDLE, c.c_ulonglong, w.ULONG, c.c_int, c.c_void_p)
+cleanup = bind(d, "SymCleanup", w.BOOL, w.HANDLE)
+
+def win(ok, name):
+    if not ok:
+        raise c.WinError(c.get_last_error(), name)
+
+process = None
+initialized = False
+result = {"schema": "cc02-public-matching-loader-types-readonly-v1", "symbol_source": fetched,
+    "target_process_creations": 0, "remote_memory_reads": 0, "remote_memory_writes": 0,
+    "candidate_implementation_authorized_by_this_result": False}
+try:
+    process = open_process(0x410, False, os.getpid())
+    win(process, "open own symbol context")
+    options(0x2 | 0x4 | 0x200 | 0x400)
+    win(initialize(process, str(symbol.parent), False), "local symbol initialization")
+    initialized = True
+    base = load(process, None, r"C:\Windows\System32\ntdll.dll", "ntdll", 0, 0, None, 0)
+    win(base, "load exact local ntdll symbols")
+    info = Module()
+    info.size = c.sizeof(info)
+    win(module_info(process, base, c.byref(info)), "symbol module identity")
+    guid = str(uuid.UUID(bytes_le=bytes(info.pdb_guid)))
+    result["loaded_module"] = {"base": hex(base), "pdb": info.loaded_pdb, "guid": guid,
+        "age": int(info.pdb_age), "pdb_unmatched": bool(info.pdb_unmatched),
+        "type_info": bool(info.type_info), "symbol_type": int(info.symbol_type)}
+    identity = json.loads((ROOT / "CC02_FORMAL_NTDLL_PUBLIC_SYMBOL_IDENTITY_V1.json").read_bytes())
+    wanted = identity["codeview"][0]
+    if guid != wanted["guid"] or info.pdb_age != wanted["age"] or info.pdb_unmatched or not info.type_info:
+        raise RuntimeError("MATCHING_PUBLIC_TYPE_SOURCE_REQUIRED")
+
+    def scalar(index, kind, cls=w.ULONG):
+        value = cls()
+        win(type_info(process, base, index, kind, c.byref(value)), "symbol type scalar")
+        return value.value
+
+    def name(index):
+        pointer = c.c_void_p()
+        win(type_info(process, base, index, 1, c.byref(pointer)), "symbol type name")
+        try:
+            return c.wstring_at(pointer.value)
+        finally:
+            free(pointer)
+
+    def field(type_name, field_name):
+        buffer = c.create_string_buffer(c.sizeof(Symbol) + 1024)
+        symbol_info = Symbol.from_buffer(buffer)
+        symbol_info.size, symbol_info.max_name = c.sizeof(Symbol), 512
+        win(get_type(process, base, type_name, buffer), "public structure type")
+        index = symbol_info.type_index
+        count = scalar(index, 13)
+        if not 0 < count <= 512:
+            raise RuntimeError("PUBLIC_TYPE_CHILDREN_BOUND")
+        children = (w.ULONG * (count + 2))()
+        children[0], children[1] = count, 0
+        win(type_info(process, base, index, 7, children), "public structure fields")
+        for child in children[2:]:
+            if name(child) == field_name:
+                child_type = scalar(child, 4)
+                return {"structure": type_name, "structure_type_id": index,
+                    "structure_bytes": scalar(index, 2, c.c_ulonglong),
+                    "field": field_name, "offset": scalar(child, 10),
+                    "field_type_id": child_type, "field_bytes": scalar(child_type, 2, c.c_ulonglong),
+                    "field_type_tag": scalar(child_type, 0)}
+        raise RuntimeError("PUBLIC_FIELD_ABSENT:" + field_name)
+
+    result["fields"] = [field("_PEB", "ProcessParameters"),
+        field("_RTL_USER_PROCESS_PARAMETERS", "MaximumLength"),
+        field("_RTL_USER_PROCESS_PARAMETERS", "Length"),
+        field("_RTL_USER_PROCESS_PARAMETERS", "LoaderThreads")]
+    result["state"] = "MATCHED_PUBLIC_ABI_FIELDS_OBSERVED"
+except BaseException:
+    result["state"] = "UNKNOWN"
+    result["traceback"] = traceback.format_exc()
+finally:
+    if initialized:
+        result["symbol_context_closed"] = bool(cleanup(process))
+    if process:
+        result["own_query_handle_closed"] = bool(close(process))
+with OUT.open("xb") as file:
+    file.write((json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+    file.flush()
+    os.fsync(file.fileno())
+print(json.dumps({"state": result["state"], "fields": result.get("fields"), "receipt": str(OUT)}))

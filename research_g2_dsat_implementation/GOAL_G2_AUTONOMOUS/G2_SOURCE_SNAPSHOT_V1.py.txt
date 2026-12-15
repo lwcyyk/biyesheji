@@ -1,0 +1,102 @@
+"""Readonly existing source snapshots; no project entry, login, or Job."""
+from pathlib import Path
+from hashlib import sha256
+import ctypes as c
+from ctypes import wintypes as w
+import json
+import os
+import struct
+import sys
+import types
+
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+SDK=Path(r'D:\G2-CC02-FormalHostCode-V1\cc02_windows_host_1a8397bec67994ad.py')
+raw=SDK.read_bytes();assert sha256(raw).hexdigest()=='1a8397bec67994ad92746c8de3f56b64e7fd80e1538203f107ba3c1e041a973d'
+m=types.ModuleType('_g2_source_snapshot_sdk');m.__file__=str(SDK);sys.modules[m.__name__]=m
+exec(compile(raw,str(SDK),'exec'),m.__dict__)
+limits=m.default_limits();limits['R3']['named_bytes']=16<<20
+api=m.Win32(m.new_budget(limits))
+catalog=json.loads((R/'G2_S_CALL_CATALOG_CANDIDATE_ACTUAL_V1.json').read_bytes())
+paths=[Path(row['path'])for row in catalog['code_refs']]
+paths += [R/'G2_NATIVE_SUPERVISOR_BUILD_V6/compile01/g2_native_supervisor.exe',Path(r'D:\毕业设计\auth-lifecycle\tests\test_job_membership_native_qualification_zip.py')]
+output=R/'G2_SOURCE_SNAPSHOT_ACTUAL_V1.json';assert not output.exists()
+def parse_pe(b):
+ if b[:2]!=b'MZ':return {'kind':'DATA_OR_PYTHON_SOURCE'}
+ pe=struct.unpack_from('<I',b,0x3c)[0];assert b[pe:pe+4]==b'PE\0\0'
+ machine,n,_,_,_,size,_=struct.unpack_from('<HHIIIHH',b,pe+4);opt=pe+24
+ assert machine==0x8664 and struct.unpack_from('<H',b,opt)[0]==0x20b
+ sections=[]
+ for i in range(n):
+  p=opt+size+40*i;vs,v,rs,start=struct.unpack_from('<IIII',b,p+8);sections.append((v,max(vs,rs),rs,start))
+ def offset(rva):
+  for v,sz,rs,start in sections:
+   if v<=rva<v+sz:
+    assert rva-v<rs;return start+rva-v
+  raise AssertionError('RVA_NOT_FILE_BACKED')
+ def text(rva):
+  p=offset(rva);return b[p:b.index(0,p)].decode('ascii')
+ imports=[];rva,import_size=struct.unpack_from('<II',b,opt+120)
+ if rva:
+  p=offset(rva)
+  while True:
+   row=struct.unpack_from('<IIIII',b,p)
+   if not any(row):break
+   imports.append(text(row[3]));p+=20
+ return {'kind':'PE32_PLUS_AMD64','mapped_bytes':struct.unpack_from('<I',b,opt+56)[0],
+         'imports':imports,'delay_directory':list(struct.unpack_from('<II',b,opt+112+13*8)),
+         'direct_imports_are_full_loaded_closure':False}
+
+primary=w.HANDLE();subject=w.HANDLE();process=None
+rows=[];parents=[]
+api.budget.charge('self_GetCurrentProcess_and_OpenProcessToken',calls=2)
+api.win(api.OpenProcessToken(api.GetCurrentProcess(),0x0a,c.byref(primary)),'own query/duplicate token')
+with m.OwnedHandle(api,primary.value,'self_query_duplicate_token')as token:
+ api.budget.charge('own_DuplicateTokenEx_identification')
+ api.win(api.DuplicateTokenEx(token.value,8,None,1,2,c.byref(subject)),'own identification token')
+ with m.OwnedHandle(api,subject.value,'own_identification_access_subject')as access_subject:
+  for path in paths:
+   with api.open(path,0x80020080,share=1)as h:
+    before=api.identity(h,path,require_unique_link=False)
+    descriptor=api.descriptor(h);mask=api.allowed_mask(descriptor['raw'],access_subject)
+    left=before['bytes'];parts=[]
+    while left:
+     request=min(left,65536);part=api.read(h,request)
+     m.need(len(part)==request,'EXACT_READ');parts.append(part);left-=request
+    m.need(api.read(h,1)==b'','EXACT_EOF')
+    body=b''.join(parts);del parts
+    api.source_end_identity(h,before)
+    after=api.identity(h,path,require_unique_link=False);m.need(before==after,'SAME_FILE_METADATA')
+    rows.append({'path':str(path),'bytes':len(body),'sha256':sha256(body).hexdigest(),'physical':before,
+     'descriptor_sha256':descriptor['sha256'],'descriptor_raw_hex':descriptor['raw'].hex(),
+     'owner':descriptor['owner'],'protected':descriptor['protected'],'ordinary_DACL_maximum':mask,
+     'ordinary_DACL_write_bits':mask&0xd0156,'same_handle_through_read_and_end_identity':True,'PE':parse_pe(body),
+     'formal_runtime_pin_retained':False,'mandatory_label_assessment':'SEPARATE_FROM_DACL_ACCESSCHECK'})
+  for path in (Path('D:/'),Path(r'D:\G2-CC02-FormalHostCode-V1'),Path(r'D:\G2-CC02-FormalHostCode-V1\G2_PY312_ZIP_V1'),Path(r'C:\Windows'),Path(r'C:\Windows\System32')):
+   with api.open(path,0x20080,directory=True,share=3)as h:
+    identity=api.identity(h,path,directory=True);descriptor=api.descriptor(h)
+    mask=api.allowed_mask(descriptor['raw'],access_subject)
+    parents.append({'path':str(path),'physical':identity,'owner':descriptor['owner'],'protected':descriptor['protected'],
+     'descriptor_sha256':descriptor['sha256'],'descriptor_raw_hex':descriptor['raw'].hex(),'ordinary_DACL_maximum':mask,
+     'allows_create_file':bool(mask&2),'allows_create_directory':bool(mask&4),'allows_delete_child':bool(mask&64),
+     'allows_write_DACL':bool(mask&0x40000),'allows_write_owner':bool(mask&0x80000),
+     'runtime_parent_pin_retained':False})
+assert api.budget.live_handles==0
+assert len(rows)==24
+by_name={Path(row['path']).name.casefold():row for row in rows}
+assert {'version.dll','ws2_32.dll'}<=set(x.casefold()for x in by_name['python312.dll']['PE']['imports'])
+assert set(x.casefold()for x in by_name['g2_native_supervisor.exe']['PE']['imports'])=={'kernel32.dll','advapi32.dll','bcrypt.dll'}
+result={'schema':'g2-current-readonly-source-identity-DACL-and-static-PE-snapshot/1','state':'PASS_READ_SNAPSHOTS',
+ 'source_SDK':{'path':str(SDK),'bytes':len(raw),'sha256':sha256(raw).hexdigest()},
+ 'source_rows':rows,'parent_rows':parents,'subject':'caller own ordinary identification token; source SID and OS owner authority qualified separately',
+ 'counter_before_own_record':api.budget.snapshot(),'offline_record_IO':'one CREATE_NEW Python stream, exact write, flush/fsync/close; separate from SDK snapshot counters',
+ 'current_leaf_ordinary_write_denials':[row['path']for row in rows if row['ordinary_DACL_write_bits']==0],
+ 'current_leaf_ordinary_writable_candidates':[row['path']for row in rows if row['ordinary_DACL_write_bits']!=0],
+ 'source_closure_caveat':'direct PE imports only; API-set/forwarders/dynamic imports and exact live image identities remain unqualified',
+ 'runtime_source_custody':'handles closed after each completed snapshot; future complete epoch custody still pending',
+ 'full_G4':False,'full_R1_R8':False,'formal_Native_runs':0,'credentials_read':0,'ACL_changes':0,'project_source_mutations':0,'new_research_mechanisms':0}
+raw_record=json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n'
+assert len(raw_record)<=2097152
+with output.open('xb')as f:
+ assert f.write(raw_record)==len(raw_record);f.flush();os.fsync(f.fileno())
+print(json.dumps({'state':result['state'],'source_files':len(rows),'leaf_write_denied':len(result['current_leaf_ordinary_write_denials']),
+ 'writable_candidates':result['current_leaf_ordinary_writable_candidates'],'source_requests':api.budget.read_requests+api.budget.tail_read_requests,'live_handles':api.budget.live_handles,'record_bytes':len(raw_record)},ensure_ascii=False))

@@ -1,0 +1,67 @@
+"""Exact reference-source lock and scoped read of the public CRT error table."""
+from pathlib import Path
+from _sha2 import sha256
+from _sha1 import sha1
+import json,re,ctypes as c
+from ctypes import wintypes as w
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+SDK=Path(r'C:\Program Files (x86)\Windows Kits\10\Source\10.0.26100.0\ucrt')
+def fresh(p,b):
+ with p.open('xb')as f:assert f.write(b)==len(b)
+def ref(p):
+ b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+download=json.loads((R/'G2_CPYTHON_ERROR_REF_FETCH_V1.json').read_bytes());refs=[]
+for item in download['items']:
+ p=R/item['file'];b=p.read_bytes();git=sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
+ assert git==item['github_blob_sha'],'EXACT_GIT_BLOB_'+item['file']
+ refs.append({**item,**ref(p),'git_blob_sha1_verified':True})
+for relative in ('misc/syserr.cpp','misc/strerror.cpp','misc/errno.cpp','lowio/write.cpp','lowio/read.cpp','lowio/close.cpp','lowio/commit.cpp','inc/corecrt_internal.h'):
+ p=SDK/relative;b=p.read_bytes();target=R/('G2_UCRT_ERROR_REF_V1_'+relative.replace('/','_')+'.txt');fresh(target,b)
+ refs.append({**ref(target),'local_sdk_source':str(p),'scope':'Reference source, separate from executable build attestation'})
+symbols=Path(r'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\ucrt\errno.h').read_text(encoding='utf-8-sig')
+values={name:int(number)for name,number in re.findall(r'^\s*#define\s+(E[A-Z0-9_]+)\s+(\d+)\b',symbols,re.M)}
+mapping=(SDK/'misc/errno.cpp').read_text(encoding='utf-8-sig')
+outcomes=sorted(set(re.findall(r'\{\s*ERROR_[A-Z0-9_]+,\s*(E[A-Z0-9_]+)\s*\}',mapping))|{'EACCES','ENOEXEC','EINVAL'})
+assert all(name in values for name in outcomes)and max(values[name]for name in outcomes)<=42
+module=Path(r'C:\Windows\System32\ucrtbase.dll')
+assert ref(module)['sha256']=='dedb7611e1abc1ff3852dcac3d4c93a048d729e25b061973b9969f22698f14ca'
+# Only documented public table accessors are called. No arbitrary address is supplied.
+k=c.WinDLL('kernel32',use_last_error=True)
+k.GetModuleHandleW.argtypes=[w.LPCWSTR];k.GetModuleHandleW.restype=w.HMODULE
+k.GetModuleFileNameW.argtypes=[w.HMODULE,w.LPWSTR,w.DWORD];k.GetModuleFileNameW.restype=w.DWORD
+h=k.GetModuleHandleW('ucrtbase.dll');assert h
+image=c.create_unicode_buffer(512);n=k.GetModuleFileNameW(h,image,512);assert 0<n<512 and Path(image.value)==module
+crt=c.CDLL(str(module))
+count=crt.__sys_nerr;count.argtypes=[];count.restype=c.POINTER(c.c_int)
+table=crt.__sys_errlist;table.argtypes=[];table.restype=c.POINTER(c.c_void_p)
+maximum=count().contents.value;assert 1<=maximum<=255
+pointer=table();rows=[]
+for i in range(maximum+1):
+ address=pointer[i];assert address
+ # A public CRT catalog entry is scanned one byte at a time, up to512, ending atNUL.
+ body=bytearray()
+ for j in range(512):
+  value=c.c_ubyte.from_address(address+j).value
+  if value==0:break
+  body.append(value)
+ else:raise AssertionError('CATALOG_ENTRY_NOT_TERMINATED')
+ text=bytes(body).decode('ascii');rows.append(dict(code=i,text=text,bytes=len(body)))
+samples=json.loads((R/'G2_P4_ERROR_IMPORT_ACTUAL_V2.json').read_bytes())['CRT_samples']
+sample_by={x['code']:x['text']for x in samples}
+assert all(sample_by[i]==rows[i]['text']for i in range(maximum+1))
+closed=[dict(errno=values[name],name=name,text=rows[values[name]]['text'],bytes=rows[values[name]]['bytes'])for name in outcomes]
+errors=(R/'G2_CPYTHON_ERROR_REF_V1_ERRORS.c.txt').read_text(encoding='utf-8')
+assert 'if (i > 0 && i < _sys_nerr)'in errors and 'message = PyUnicode_FromString(_sys_errlist[i]);'in errors
+assert 'PyErr_SetFromErrno(PyExc_OSError);'in(R/'G2_CPYTHON_ERROR_REF_V1_FILEIO.c.txt').read_text(encoding='utf-8')
+result=dict(schema='g2-CRT-public-catalog-and-exact-error-reference/1',state='PASS_EXACT_GIT_REFERENCES_CURRENT_CATALOG_AND_CLOSED_ERRNO_SET',
+ references=refs,CRT_binary=ref(module),actual_loaded_module=image.value,sys_nerr=maximum,public_catalog=rows,
+ closed_os_error_map=closed,max_catalog_entry=max(rows,key=lambda x:x['bytes']),max_closed_map_entry=max(closed,key=lambda x:x['bytes']),
+ same_values_as_fixed_CP312_os_strerror=True,public_CRT_accessor_calls=2,arbitrary_memory_ranges=0,
+ same_process_module_identity_queries=2,protected_writes=0,role_starts=0,Job_creates=0,formal_Native_starts=0,
+ conditions=['CPython reference dispatches errno1..sys_nerr-1 directly to CRT table; other integers use a distinct FormatMessage path',
+  'Reference _commit sets EBADF9 on failure; read/write/close map Windows errors or use finite errno constants',
+  'All reference Windows errno-map outcomes lie in1..42; no filename argument is passed by FileIO write/close or fsync error path',
+  'References and current catalog corroborate the selected fixed binaries; complete build/source authority remains separate'],
+ executable_build_source_equivalence_proved=False,full_failure_domain_proved=False,full_B_H=False,full_R1_R8=False,full_G4=False)
+fresh(R/'G2_ERROR_REFERENCE_AND_CRT_ACTUAL_V1.json',json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(dict(state=result['state'],references=len(refs),sys_nerr=maximum,max_catalog=result['max_catalog_entry'],max_closed_map=result['max_closed_map_entry'])))

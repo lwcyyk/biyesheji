@@ -1,0 +1,61 @@
+using System;
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+
+internal static class CC02OuterCompactRawV1
+{
+    internal const int RecordHeaderBytes=256;
+    internal const int TrailerHeaderBytes=24;
+    internal const int SlotBytes=CC02ArmedSourceEnvelopeV4.SourceStart-CC02ArmedSourceEnvelopeV4.OuterResultStart;
+    internal const int MaximumPayload=SlotBytes-RecordHeaderBytes-TrailerHeaderBytes;
+
+    internal static int LengthBounded(int stdout,int stderr,int maximum) =>
+        stdout>=0&&stderr>=0&&stdout<=maximum&&stderr<=maximum-stdout?TrailerHeaderBytes+stdout+stderr:-1;
+
+    internal static int Length(int stdout,int stderr)=>LengthBounded(stdout,stderr,MaximumPayload);
+
+    internal static int Length(CC02OuterRawCaptureV1.Observation capture)=>
+        Length(capture.Stdout.Prefix.Length,capture.Stderr.Prefix.Length);
+
+    static void AddInt(Span<byte> target,int at,int value)=>BinaryPrimitives.WriteInt32LittleEndian(target.Slice(at),value);
+    static int ReadInt(ReadOnlySpan<byte> target,int at)=>BinaryPrimitives.ReadInt32LittleEndian(target.Slice(at));
+
+    internal static void Write(Span<byte> target,CC02OuterRawCaptureV1.Observation capture,int maximum=MaximumPayload){
+        int stdout=capture.Stdout.Prefix.Length,stderr=capture.Stderr.Prefix.Length;
+        if(target.Length!=LengthBounded(stdout,stderr,maximum))throw new InvalidOperationException("OUTER_RAW_RECORD_WIDTH");
+        WriteTrailerHeader(target.Slice(0,TrailerHeaderBytes),capture);
+        capture.Stdout.Prefix.Span.CopyTo(target.Slice(TrailerHeaderBytes));
+        capture.Stderr.Prefix.Span.CopyTo(target.Slice(TrailerHeaderBytes+stdout));
+    }
+
+    internal static void WriteTrailerHeader(Span<byte> target,CC02OuterRawCaptureV1.Observation capture){
+        if(target.Length!=TrailerHeaderBytes)throw new InvalidOperationException("OUTER_RAW_HEADER_WIDTH");
+        int stdout=capture.Stdout.Prefix.Length,stderr=capture.Stderr.Prefix.Length;
+        "CC02RAW1"u8.CopyTo(target);
+        AddInt(target,8,stdout);AddInt(target,12,stderr);
+        AddInt(target,16,(capture.Stdout.Eof?1:0)|(capture.Stderr.Eof?2:0)|(capture.Settled?4:0)|
+            (capture.TimedOut?8:0)|(capture.Stdout.Overflow?16:0)|(capture.Stderr.Overflow?32:0)|
+            (capture.Stdout.Issue!=null?64:0)|(capture.Stderr.Issue!=null?128:0));
+        AddInt(target,20,0);
+    }
+
+    internal static byte[] Digest(ReadOnlySpan<byte> composed){
+        using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(composed.Slice(0,224));
+        hash.AppendData(composed.Slice(RecordHeaderBytes));
+        return hash.GetHashAndReset();
+    }
+
+    internal static bool Valid(ReadOnlySpan<byte> composed){
+        if(composed.Length<=RecordHeaderBytes+TrailerHeaderBytes-1||composed.Length>SlotBytes||
+            !composed.Slice(0,8).SequenceEqual("CC02ORC4"u8)||ReadInt(composed,8)!=4||
+            (ReadInt(composed,16)&128)==0)return false;
+        return ValidTrailer(composed.Slice(RecordHeaderBytes),MaximumPayload)&&
+            CryptographicOperations.FixedTimeEquals(Digest(composed),composed.Slice(224,32));
+    }
+
+    internal static bool ValidTrailer(ReadOnlySpan<byte> ext,int maximum)=>
+        ext.Length>=TrailerHeaderBytes&&ext.Slice(0,8).SequenceEqual("CC02RAW1"u8)&&
+        ext.Length==LengthBounded(ReadInt(ext,8),ReadInt(ext,12),maximum)&&
+        (ReadInt(ext,16)&~255)==0&&ReadInt(ext,20)==0;
+}

@@ -1,0 +1,302 @@
+set -eu
+[ "$(id -u)" -eq 0 ] && [ "$WSL_DISTRO_NAME" = Ubuntu-24.04 ]
+. /etc/os-release
+[ "$ID" = ubuntu ] && [ "$VERSION_ID" = 24.04 ]
+[ "$(id -u dcl-r6)" -eq 999 ]
+grep -qx systemd /proc/1/comm
+[ "$(findmnt -n -o FSTYPE --target /sys/fs/cgroup)" = cgroup2 ]
+[ "$(sha256sum /usr/bin/python3.12 | cut -d ' ' -f 1)" = e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f ]
+boot=$(cat /proc/sys/kernel/random/boot_id)
+parent_ns=$(readlink /proc/1/ns/mnt)
+printf 'qualification_boot=%s\nparent_namespace=%s\n' "$boot" "$parent_ns"
+authority=/run/dcl-fo-exploratory
+mode=f1-smoke
+run_id=fast02-f1-smoke-01
+base="$authority/fast09-f1"
+[ -d "$authority" ] && [ ! -L "$authority" ] && [ "$(stat -c '%u:%a' -- "$authority")" = 0:755 ]
+[ -f "$authority/provider.json" ] && [ ! -L "$authority/provider.json" ]
+work="$base/fast09-f1-work"
+rootfs="$base/fast09-f1-root"
+backing="$base/fast09-f1-backing"
+[ "$(readlink /proc/self/ns/mnt)" = "$parent_ns" ]
+mount_record() { awk -v p="$1" '$5==p { print }' /proc/1/mountinfo; }
+origin_root_before=$(mount_record /)
+origin_run_before=$(mount_record /run)
+[ -n "$origin_root_before" ] && [ -n "$origin_run_before" ]
+printf 'source_global_root_before=%s\nsource_run_before=%s\n' "$origin_root_before" "$origin_run_before"
+work_unit=dcl-fast09-f1.service
+cg="/sys/fs/cgroup/system.slice/$work_unit"
+state=$(systemctl show -p LoadState --value "$work_unit" 2>/dev/null) || true
+[ "$state" = not-found ]
+[ ! -e "$base" ] && [ ! -L "$base" ] && [ ! -e "$cg" ]
+mkdir -m 0755 -- "$base"
+evidence='/mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FAST-EXEC-09/evidence'
+files="$evidence/f1"
+[ ! -e "$files" ] && [ ! -L "$files" ]
+mkdir -m 0700 -- "$files"
+unit_attempted=no
+export_raw() {
+    export_rc=0
+    for name in stdout.raw stderr.raw .started input.json result.json f4_comparison.json; do
+        src="$work/$name"
+        if [ ! -f "$src" ] || [ -L "$src" ]; then
+            case "$name" in stdout.raw|stderr.raw) printf 'missing_worker_stream=%s\n' "$name"; export_rc=1;; esac
+            continue
+        fi
+        size=$(stat -c %s -- "$src") || return 1
+        [ "$size" -le 8388608 ] || return 1
+        [ ! -e "$files/$name" ] && [ ! -L "$files/$name" ] || return 1
+        cp -- "$src" "$files/$name" && cmp -- "$src" "$files/$name" && sync -d -- "$files/$name" || return 1
+        [ "$(stat -c %s -- "$files/$name")" = "$size" ] || return 1
+        printf 'captured_stream_bytes=%s %s\n' "$size" "$name"
+        sha256sum -- "$files/$name" || return 1
+    done
+    return "$export_rc"
+}
+cleanup() {
+    original=$?
+    trap - EXIT
+    set +e
+    clean=0
+    if [ "$unit_attempted" = yes ]; then
+        systemctl show "$work_unit" --all >"$files/unit-before-cleanup.raw" 2>"$files/unit-before-cleanup.stderr" || clean=1
+        phase=$(systemctl show -p SubState --value "$work_unit" 2>/dev/null)
+        case "$phase" in
+            exited|failed|dead) ;;
+            *) systemctl stop "$work_unit" || clean=1;;
+        esac
+        if [ -e "$cg/cgroup.events" ] && grep -qx "populated 1" "$cg/cgroup.events"; then
+            printf 'cleanup_status=UNKNOWN_STILL_POPULATED\n'
+            exit 97
+        fi
+        if [ -d "$cg" ]; then
+            for key in cgroup.events cgroup.procs cgroup.threads memory.events cpu.stat; do
+                if [ -r "$cg/$key" ]; then cat "$cg/$key" >"$files/cgroup-$key.raw" || clean=1; fi
+            done
+        else
+            printf 'cgroup=absent\n' >"$files/cgroup-terminal.raw"
+        fi
+        journalctl -b -u "$work_unit" --no-pager -o json >"$files/journal.raw" 2>"$files/journal.stderr" || clean=1
+        if export_raw; then
+            printf 'streams_archived_before_unmount=yes\n'
+        else
+            printf 'cleanup_status=UNKNOWN_RAW_CAPTURE_FAILED_TMPFS_RETAINED\n'
+            exit 98
+        fi
+        state=$(systemctl show -p LoadState --value "$work_unit" 2>/dev/null)
+        if [ "$state" = loaded ]; then
+            systemctl stop "$work_unit" || clean=1
+            if [ "$(systemctl show -p ActiveState --value "$work_unit" 2>/dev/null)" = failed ]; then
+                systemctl reset-failed "$work_unit" || clean=1
+            fi
+        fi
+    fi
+    if mountpoint -q "$work"; then umount -- "$work" || clean=1; fi
+    if [ -d "$work" ]; then rmdir -- "$work" || clean=1; fi
+    if mountpoint -q "$rootfs"; then umount -- "$rootfs" || clean=1; fi
+    if [ -d "$rootfs" ]; then rmdir -- "$rootfs" || clean=1; fi
+    if [ -d "$backing" ]; then
+        if mountpoint -q "$rootfs" || mountpoint -q "$backing"; then
+            clean=1
+        else
+            find "$backing" -xdev -depth -type l -delete || clean=1
+            find "$backing" -xdev -depth -type f -delete || clean=1
+            find "$backing" -xdev -depth -type d -delete || clean=1
+        fi
+    fi
+    origin_root_end=$(mount_record /)
+    origin_run_end=$(mount_record /run)
+    printf 'source_global_root_after_cleanup=%s\nsource_run_after_cleanup=%s\n' "$origin_root_end" "$origin_run_end"
+    [ "$origin_root_end" = "$origin_root_before" ] && [ "$origin_run_end" = "$origin_run_before" ] || clean=1
+    if mountpoint -q "$rootfs"; then printf 'cleanup_ro_bind=present\n'; clean=1; else printf 'cleanup_ro_bind=absent\n'; fi
+    if [ -d "$base/t7-claims/one-slot" ]; then rmdir -- "$base/t7-claims/one-slot" || clean=1; fi
+    if [ -d "$base/t7-claims" ]; then rmdir -- "$base/t7-claims" || clean=1; fi
+    rmdir -- "$base" || clean=1
+    finalstate=unknown
+    for turn in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        finalstate=$(systemctl show -p LoadState --value "$work_unit" 2>/dev/null)
+        if [ "$finalstate" = not-found ] && [ ! -e "$cg" ]; then break; fi
+        sleep 0.1
+    done
+    [ "$finalstate" = not-found ] && [ ! -e "$cg" ] && [ ! -e "$base" ] && ! mountpoint -q "$work" || clean=1
+    [ "$(cat /proc/sys/kernel/random/boot_id)" = "$boot" ] || clean=1
+    printf 'cleanup_unit=%s\n' "$finalstate"
+    if [ -e "$cg" ]; then printf 'cleanup_cgroup=present\n'; else printf 'cleanup_cgroup=absent\n'; fi
+    if [ -e "$base" ]; then printf 'cleanup_base=present\n'; else printf 'cleanup_base=absent\n'; fi
+    if mountpoint -q "$work"; then printf 'cleanup_mount=present\n'; else printf 'cleanup_mount=absent\n'; fi
+    printf 'cleanup_boot='; cat /proc/sys/kernel/random/boot_id
+    printf 'cleanup_result=%s\n' "$clean"
+    if [ "$clean" -ne 0 ]; then exit 97; fi
+    exit "$original"
+}
+trap cleanup EXIT
+mkdir -m 0755 -- "$rootfs" "$backing" "$work"
+gid=$(id -g dcl-r6)
+mount -t tmpfs -o "size=32m,nr_inodes=64,mode=0700,uid=999,gid=$gid,nodev,nosuid,noexec" tmpfs "$work"
+install -m 0600 -o dcl-r6 -g "$gid" /dev/null "$work/stdout.raw"
+install -m 0600 -o dcl-r6 -g "$gid" /dev/null "$work/stderr.raw"
+printf 'outer_tmpfs='; findmnt -n -o TARGET,FSTYPE,OPTIONS --mountpoint "$work"
+project='/mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle'
+entry="$project/DCL-R6-FAST-EXEC-02/src/exploratory_entry.py"
+input1="$project/DCL-R6-FO-InputBound/inputs/F1/SMOKE_UNKNOWN.json"
+input4="$project/DCL-R6-FO-InputBound/inputs/F4/COST1.json"
+entry_sha=e22b933c878c4fae9a57dd8f0f96fdcfbd2c552ac583fece302cc5ab8b7c1675
+input1_sha=6a3e2477c1ef971c3a5be12f97c0a222dd2f9abf1527d19a6bade27bb4809181
+input4_sha=4937e61aefcd8522991fee5c2487d8011850795158b56b5078d392810b33488c
+src='/mnt/d/毕业设计/DCL-R6-isolated-verification/ra01/src'
+work_view="$project/DCL-R6-FAST-EXEC-02/runs/$run_id"
+mkdir -p -- "$backing$work_view" "$backing$authority" "$backing$src"
+for name in f1_model.py f1_check.py f4_dp.py f4_reference.py compare.py run_batch.py guard.py; do
+    touch -- "$backing$src/$name"
+done
+mkdir -p -- "$backing/usr" "$backing/etc" "$backing/dev" "$backing/proc" "$backing/sys/fs/cgroup" "$backing$work" "$backing/run/systemd/incoming"
+ln -s -- usr/lib "$backing/lib"
+ln -s -- usr/lib64 "$backing/lib64"
+ln -s -- usr/bin "$backing/bin"
+for file in /dev/null /etc/ld.so.cache "$entry" "$input1" "$input4"; do
+    mkdir -p -- "$backing$(dirname -- "$file")"
+    touch -- "$backing$file"
+done
+[ "$rootfs" = /run/dcl-fo-exploratory/fast09-f1/fast09-f1-root ]
+[ "$backing" = /run/dcl-fo-exploratory/fast09-f1/fast09-f1-backing ]
+! mountpoint -q "$rootfs"
+! mountpoint -q "$backing"
+[ "$(findmnt -n -o TARGET --target "$backing")" = /run ]
+mount --bind -- "$backing" "$rootfs"
+printf 'staging_bind_before=%s\n' "$(mount_record "$rootfs")"
+mount -o remount,bind,ro -- "$rootfs"
+root_bound=$(mount_record "$rootfs")
+printf 'pid1_staging_bind_after=%s\n' "$root_bound"
+printf 'pid1_work_mount_before=%s\n' "$(mount_record "$work")"
+printf '%s\n' "$root_bound" | awk -v target="$rootfs" -v path="/dcl-fo-exploratory/fast09-f1/fast09-f1-backing" '$4==path && $5==target && ("," $6 ",") ~ /,ro,/ { n++ } END { exit !(n==1 && NR==1) }'
+[ "$(findmnt -n -o VFS-OPTIONS --mountpoint "$rootfs" | tr "," "\n" | grep -xc ro)" -eq 1 ]
+[ "$(readlink /proc/1/ns/mnt)" = "$parent_ns" ]
+origin_root_preflight=$(mount_record /)
+origin_run_preflight=$(mount_record /run)
+printf 'source_global_root_after_bind=%s\nsource_run_after_bind=%s\n' "$origin_root_preflight" "$origin_run_preflight"
+[ "$origin_root_preflight" = "$origin_root_before" ] && [ "$origin_run_preflight" = "$origin_run_before" ]
+printf 'pid1_ro_confirmed=yes\n'
+readonly_binds="/usr:/usr:norbind /proc:/proc:norbind /sys/fs/cgroup:/sys/fs/cgroup:norbind /dev/null:/dev/null:norbind /etc/ld.so.cache:/etc/ld.so.cache:norbind $entry:$entry:norbind $input1:$input1:norbind $input4:$input4:norbind $authority:$authority:norbind"
+for name in f1_model.py f1_check.py f4_dp.py f4_reference.py compare.py run_batch.py guard.py; do
+    readonly_binds="$readonly_binds $src/$name:$src/$name:norbind"
+done
+[ ! -e "$authority/$run_id/admission.json" ] && [ ! -L "$authority/$run_id/admission.json" ]
+mkdir -m 0700 -- "$authority/consumed/$run_id"
+printf 'slot_consumed=%s\n' "$run_id"
+printf 'MODEL_UNIT_SUBMIT_ONCE\n'
+unit_attempted=yes
+set +e
+systemd-run --expand-environment=no --unit="$work_unit" --remain-after-exit \
+ --property=Type=exec --property=ExitType=cgroup --property=User=dcl-r6 --property=RuntimeMaxSec=60s --property=TimeoutStopSec=0 \
+ --property=KillMode=control-group --property=KillSignal=SIGKILL --property=Restart=no \
+ --property=MemoryAccounting=yes --property=MemoryMax=512M --property=MemorySwapMax=0 --property=OOMPolicy=kill \
+ --property=CPUAccounting=yes --property=CPUQuota=100% --property=TasksMax=1 \
+ --property=LimitAS=512M --property=LimitCPU=60 --property=LimitNOFILE=32 --property=LimitFSIZE=8M --property=LimitNPROC=1 --property=LimitCORE=0 \
+ --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= --property=AmbientCapabilities= \
+ --property="RootDirectory=$rootfs" --property=PrivateMounts=yes --property=MountFlags=private \
+ --property=MountAPIVFS=no --property=MemoryPressureWatch=off --property=ReadOnlyPaths=/ \
+ --property="BindReadOnlyPaths=$readonly_binds" --property="BindPaths=$work:$work_view:norbind" \
+ --property=StandardInput=null --property="StandardOutput=file:$work/stdout.raw" --property="StandardError=file:$work/stderr.raw" \
+ /bin/sh -c 'kill -STOP "$$" || exit 47; exec "$@"' sh /usr/bin/python3.12 -I -S -B "$entry" --mode "$mode" --run-id "$run_id"
+launch_rc=$?
+set -e
+printf 'systemd_run_submit_exit=%s\n' "$launch_rc"
+wait_rc=0
+if [ "$launch_rc" -eq 0 ]; then
+    evidence='/mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FAST-EXEC-09/evidence'
+    target=$(systemctl show -p MainPID --value "$work_unit")
+    case "$target" in 0|''|*[!0-9]*) exit 44;; esac
+    timeout 10s /bin/sh -c 'while [ -r "/proc/$1/status" ]; do grep -q "^State:[[:space:]]*T" "/proc/$1/status" && exit 0; sleep 0.01; done; exit 48' sh "$target"
+    [ "$(systemctl show -p RuntimeMaxUSec --value "$work_unit")" = 1min ]
+    [ "$(systemctl show -p TimeoutStopUSec --value "$work_unit")" = 0 ]
+    [ "$(systemctl show -p KillMode --value "$work_unit")" = control-group ]
+    [ "$(systemctl show -p KillSignal --value "$work_unit")" = 9 ]
+    /usr/bin/python3.12 -I -S -B - "$target" "$entry" "$evidence" "$boot" "$work_unit" "$authority" "$run_id" "$mode" "$work" "$work_view" <<'PYADMISSION' >"$files/PAUSED_ADMISSION_PROOF.json"
+import hashlib,json,os,stat,sys,time
+from pathlib import Path
+pid,entry,evidence,boot,unit,authority,runid,mode,work,work_view=sys.argv[1:]
+pid=int(pid); p=Path("/proc")/str(pid); a=Path(authority); ev=Path(evidence)
+sha=lambda b:hashlib.sha256(b).hexdigest()
+def j(p):return json.loads(Path(p).read_bytes())
+binding=j(ev.parent.parent/"DCL-R6-FAST-EXEC-08/evidence/INPUT_BINDINGS.json")
+argv=binding["commands"][mode]
+expected_argv=["/bin/sh","-c",'kill -STOP "$$" || exit 47; exec "$@"',"sh"]+argv
+observed=(p/"cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+assert observed==[v.encode("utf-8") for v in expected_argv],observed
+sp=(p/"stat").read_text(); pfields=sp[sp.rfind(")")+2:].split()
+pstat=dict(l.split(":",1) for l in (p/"status").read_text().splitlines() if ":" in l)
+assert (pfields[0],pfields[1])==("T","1") and tuple(map(int,pstat["Uid"].split()))==(999,999,999,999)
+assert pstat["NoNewPrivs"].strip()=="1" and int(pstat["CapEff"].strip(),16)==0 and int(pstat["CapPrm"].strip(),16)==0
+ticks=int(pfields[19]); assert ticks>0
+relative=(p/"cgroup").read_text().strip().split("::",1)[1]; assert relative=="/system.slice/"+unit
+cg=Path("/sys/fs/cgroup")/relative.lstrip("/"); ci=cg.stat()
+actual={k:(cg/k).read_text().strip() for k in ("memory.max","memory.swap.max","memory.oom.group","pids.max","pids.current","cpu.max","cpu.max.burst","cgroup.procs","cgroup.threads")}
+assert actual=={"memory.max":"536870912","memory.swap.max":"0","memory.oom.group":"1","pids.max":"1","pids.current":"1","cpu.max":"100000 100000","cpu.max.burst":"0","cgroup.procs":str(pid),"cgroup.threads":str(pid)},actual
+rl=(p/"limits").read_text()
+for key, value in (("Max address space",536870912),("Max cpu time",60),("Max open files",32),("Max file size",8388608),("Max processes",1),("Max core file size",0)):
+ line=next(s for s in rl.splitlines() if s.startswith(key))
+ assert list(map(int,line[len(key):].split()[:2]))==[value,value],line
+v=(p/"mountinfo").read_text()
+mm=[l.split() for l in v.splitlines()]
+workmounts=[m for m in mm if m[4]==work_view]
+assert len(workmounts)==1 and workmounts[0][workmounts[0].index("-")+1]=="tmpfs"
+assert all("ro" in m[5].split(",") for m in mm if m[4]!=work_view)
+assert str((p/"ns/mnt").readlink())!=str(Path("/proc/1/ns/mnt").readlink())
+assert Path("/proc/sys/kernel/random/boot_id").read_text().strip()==boot
+for n,f in ((1,"stdout.raw"),(2,"stderr.raw")):
+ st=(p/"fd"/str(n)).stat(); want=(Path(work)/f).stat()
+ assert stat.S_ISREG(st.st_mode) and st.st_size==0 and st.st_uid==999 and (st.st_dev,st.st_ino)==(want.st_dev,want.st_ino)
+assert set(os.listdir(work))=={"stdout.raw","stderr.raw"}
+fsv=os.statvfs(work)
+assert 0<fsv.f_blocks*fsv.f_frsize<=33554432 and 0<fsv.f_files<=64
+proof=(a/"qualification_evidence.json").read_bytes()
+assert sha(proof)==sha((ev/"QUALIFICATION_EVIDENCE.json").read_bytes())
+pr=(a/"provider.json").read_bytes(); prj=json.loads(pr)
+az=(a/"execution_authorization.json").read_bytes(); azj=json.loads(az)
+assert prj["boot_id"]==boot and prj["evidence_sha256"]==sha(proof) and azj["provider_sha256"]==sha(pr)
+assert azj["runs"][mode]==runid and azj["entry_sha256"]==sha(Path(entry).read_bytes())
+for x in binding["selected_frozen_files"]:
+ host=Path(x["path"].replace("D:","/mnt/d").replace(chr(92),"/"))
+ assert sha(host.read_bytes())==x["expected"],str(host)
+sources={Path(x["path"].replace(chr(92),"/")).name:x["expected"] for x in binding["selected_frozen_files"] if x["path"].endswith(".py") and not x["path"].endswith("exploratory_entry.py")}
+assert len(sources)==7
+inp=next(x["expected"] for x in binding["selected_frozen_files"] if x["path"].endswith("SMOKE_UNKNOWN.json" if mode=="f1-smoke" else "COST1.json"))
+argv_hash=sha(json.dumps(argv,separators=(",",":")).encode())
+assert argv_hash==binding["kernel_argv_sha256"][mode]
+now=time.clock_gettime(time.CLOCK_BOOTTIME)
+start=ticks/os.sysconf("SC_CLK_TCK")
+assert 0<=now-start<10
+record={"schema":"FAST02-EXPLORATORY-ADMISSION/1","mode":mode,"run_id":runid,"authorization_sha256":sha(az),"provider_sha256":sha(pr),"argv_sha256":argv_hash,"worker":{"pid":pid,"uid":999,"start_ticks":ticks,"boot_id":boot},"input_sha256":inp,"source_sha256":sources,"start_boottime":start,"deadline_boottime":start+60,"cgroup":{"path":relative,"device":ci.st_dev,"inode":ci.st_ino},"work_dir":work_view}
+path=a/runid/"admission.json"
+tmp=path.with_suffix(".pending")
+assert not path.exists() and (a/"consumed"/runid).is_dir()
+raw=(json.dumps(record,sort_keys=True,ensure_ascii=False,indent=2)+"\n").encode()
+fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644)
+with os.fdopen(fd,"wb") as f:f.write(raw);f.flush();os.fsync(f.fileno())
+os.rename(tmp,path)
+assert path.read_bytes()==raw and path.stat().st_uid==0 and not path.stat().st_mode&0o022
+with (ev/mode.split("-")[0]/"admission.json").open("xb") as f:f.write(raw);f.flush();os.fsync(f.fileno())
+with (ev/mode.split("-")[0]/"paused_mountinfo.raw").open("xb") as f:f.write(v.encode())
+print(json.dumps({"admission_sha256":sha(raw),"paused_pid":pid,"paused_start_ticks":ticks,"paused_state":pfields[0],"paused_wrapper_argv":expected_argv,"approved_real_argv":argv,"current_cgroup":actual,"rlimits":rl,"mount_namespace":str((p/"ns/mnt").readlink()),"observed_boottime":now},ensure_ascii=False,indent=2))
+PYADMISSION
+    [ "$(systemctl show -p MainPID --value "$work_unit")" = "$target" ]
+    grep -q '^State:[[:space:]]*T' "/proc/$target/status"
+    systemctl kill --kill-whom=main --signal=SIGCONT "$work_unit"
+    printf 'live_admission_published_before_cont=yes\n'
+    timeout 65s /bin/sh -c 'while :; do s=$(systemctl show -p SubState --value "$1"); case "$s" in exited|failed|dead) exit 0;; esac; sleep 0.1; done' sh "$work_unit" || wait_rc=$?
+fi
+printf 'independent_terminal_wait_exit=%s\nunit_readback_begin\n' "$wait_rc"
+systemctl show "$work_unit" -p LoadState -p ActiveState -p SubState -p Result -p InvocationID -p ExecMainPID -p ExecMainCode -p ExecMainStatus -p ControlGroup -p ActiveEnterTimestampMonotonic -p InactiveEnterTimestampMonotonic -p RootDirectory -p Restart -p User -p KillMode -p KillSignal -p TimeoutStopUSec -p ExitType -p PrivateMounts -p MountFlags -p MountAPIVFS -p MemoryPressureWatch -p ReadOnlyPaths -p BindPaths -p BindReadOnlyPaths -p RuntimeMaxUSec -p MemoryMax -p MemorySwapMax -p TasksMax -p CPUQuotaPerSecUSec -p CPUUsageNSec -p MemoryPeak -p MemorySwapPeak -p ExecMainStartTimestampMonotonic -p ExecMainExitTimestampMonotonic
+printf 'unit_readback_end\n'
+if [ "$wait_rc" -ne 0 ]; then systemctl stop "$work_unit"; fi
+if [ -e "$cg/cgroup.events" ]; then
+    printf 'terminal_cgroup_events_begin\n'; cat "$cg/cgroup.events"; printf 'terminal_cgroup_events_end\n'
+    grep -qx 'populated 0' "$cg/cgroup.events" || exit 22
+else
+    printf 'terminal_cgroup=absent\n'
+fi
+evidence='/mnt/d/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FAST-EXEC-09/evidence'
+[ "$launch_rc" -eq 0 ] && [ "$wait_rc" -eq 0 ] || exit 23
+rc=$(systemctl show -p ExecMainStatus --value "$work_unit")
+[ -n "$rc" ] || exit 24
+exit "$rc"

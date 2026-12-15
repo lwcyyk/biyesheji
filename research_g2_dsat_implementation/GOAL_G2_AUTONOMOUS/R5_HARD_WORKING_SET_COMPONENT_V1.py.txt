@@ -1,0 +1,345 @@
+"""Bounded Win64 working-set API controls, two owned sequential children.
+
+Standard SDK interface qualification; no research novelty claim. No original
+G2 Policy/Approval or formal suite is read/run. Each new child gets an original
+process/thread pair, a private kill-on-close job, explicit pipes and raw EOF.
+"""
+from pathlib import Path
+import ctypes as c
+import datetime
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import traceback
+
+BASE = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+OUT = BASE / "R5_HARD_WORKING_SET_COMPONENT_V1"
+PYTHON = r"C:\Users\a1887\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
+MINIMUM, MAXIMUM, LIFT, TOUCH = 204800, 16 << 20, 32 << 20, 32 << 20
+H, D, S, I, Q = c.c_void_p, c.c_uint32, c.c_size_t, c.c_int32, c.c_uint64
+
+
+class SA(c.Structure):
+    _fields_ = [("length", D), ("descriptor", H), ("inherit", I)]
+
+
+class Basic(c.Structure):
+    _fields_ = [("process_time", c.c_int64), ("job_time", c.c_int64), ("flags", D),
+                ("minimum", S), ("maximum", S), ("active", D), ("affinity", S),
+                ("priority", D), ("scheduling", D)]
+
+
+class IO(c.Structure):
+    _fields_ = [("v" + str(i), Q) for i in range(6)]
+
+
+class Extended(c.Structure):
+    _fields_ = [("basic", Basic), ("io", IO), ("process_memory", S), ("job_memory", S),
+                ("peak_process", S), ("peak_job", S)]
+
+
+class SI(c.Structure):
+    _fields_ = [("cb", D), ("reserved", c.c_wchar_p), ("desktop", c.c_wchar_p),
+                ("title", c.c_wchar_p), ("x", D), ("y", D), ("xs", D), ("ys", D),
+                ("xc", D), ("yc", D), ("fill", D), ("flags", D), ("show", c.c_uint16),
+                ("reserved_count", c.c_uint16), ("reserved_data", H),
+                ("stdin", H), ("stdout", H), ("stderr", H)]
+
+
+class SIX(c.Structure):
+    _fields_ = [("base", SI), ("attributes", H)]
+
+
+class PI(c.Structure):
+    _fields_ = [("process", H), ("thread", H), ("pid", D), ("tid", D)]
+
+
+class Memory(c.Structure):
+    _fields_ = [("size", D), ("faults", D), ("peak_working", S), ("working", S),
+                ("peak_paged", S), ("paged", S), ("peak_nonpaged", S), ("nonpaged", S),
+                ("pagefile", S), ("peak_pagefile", S), ("private", S)]
+
+
+for structure, size in ((SA, 24), (Basic, 64), (Extended, 144), (SI, 104), (SIX, 112), (PI, 24), (Memory, 80)):
+    if c.sizeof(structure) != size:
+        raise RuntimeError("ABI_SIZE")
+
+
+class Api:
+    def __init__(self):
+        self.k = c.WinDLL(r"C:\Windows\System32\kernel32.dll", use_last_error=True)
+        self.events, self.owned = [], set()
+        self.cleanup, self.work_calls, self.tail_calls = False, 0, 0
+        self.started = time.monotonic()
+        signatures = {
+            "CreateJobObjectW": (H, [H, c.c_wchar_p]),
+            "SetInformationJobObject": (I, [H, I, H, D]),
+            "QueryInformationJobObject": (I, [H, I, H, D, H]),
+            "CreatePipe": (I, [H, H, H, D]),
+            "SetHandleInformation": (I, [H, D, D]),
+            "InitializeProcThreadAttributeList": (I, [H, D, D, H]),
+            "UpdateProcThreadAttribute": (I, [H, D, S, H, S, H, H]),
+            "DeleteProcThreadAttributeList": (None, [H]),
+            "CreateProcessW": (I, [c.c_wchar_p, c.c_wchar_p, H, H, I, D, H, c.c_wchar_p, H, H]),
+            "GetProcessTimes": (I, [H, H, H, H, H]),
+            "GetProcessId": (D, [H]),
+            "QueryFullProcessImageNameW": (I, [H, D, c.c_wchar_p, H]),
+            "IsProcessInJob": (I, [H, H, H]),
+            "SetProcessWorkingSetSizeEx": (I, [H, S, S, D]),
+            "GetProcessWorkingSetSizeEx": (I, [H, H, H, H]),
+            "K32GetProcessMemoryInfo": (I, [H, H, D]),
+            "GetCurrentProcess": (H, []),
+            "ResumeThread": (D, [H]),
+            "WaitForSingleObject": (D, [H, D]),
+            "GetExitCodeProcess": (I, [H, H]),
+            "PeekNamedPipe": (I, [H, H, D, H, H, H]),
+            "ReadFile": (I, [H, H, D, H, H]),
+            "TerminateJobObject": (I, [H, D]),
+            "CloseHandle": (I, [H]),
+        }
+        for name, (result, args) in signatures.items():
+            fn = getattr(self.k, name)
+            fn.restype, fn.argtypes = result, args
+
+    def call(self, name, *args, read=0):
+        if self.cleanup:
+            need(self.tail_calls < 128, "COMPONENT_TAIL_CALL_CAP")
+            self.tail_calls += 1
+        else:
+            need(self.work_calls < 384, "COMPONENT_WORK_CALL_CAP")
+            self.work_calls += 1
+        row = {"api": name, "read_requested": read, "returned": "UNKNOWN", "cleanup": self.cleanup}
+        self.events.append(row)
+        c.set_last_error(0)
+        value = getattr(self.k, name)(*args)
+        error = c.get_last_error()
+        row.update(returned=value, error=error)
+        return value, error
+
+    def good(self, name, *args, **kw):
+        value, error = self.call(name, *args, **kw)
+        if not value:
+            raise c.WinError(error, name)
+        return value
+
+    def own(self, value):
+        need(value and value != H(-1).value and value not in self.owned, "HANDLE_OWNERSHIP")
+        self.owned.add(value)
+        return value
+
+    def close(self, value):
+        need(value in self.owned, "HANDLE_CLOSE_SCOPE")
+        self.good("CloseHandle", value)
+        self.owned.remove(value)
+
+    def pipe(self, child_reads=False):
+        reader, writer, sa = H(), H(), SA(c.sizeof(SA), None, 1)
+        self.good("CreatePipe", c.byref(reader), c.byref(writer), c.byref(sa), 16384)
+        r, w = self.own(reader.value), self.own(writer.value)
+        self.good("SetHandleInformation", w if child_reads else r, 1, 0)
+        return r, w
+
+    def working(self, process):
+        minimum, maximum, flags = S(), S(), D()
+        self.good("GetProcessWorkingSetSizeEx", process, c.byref(minimum), c.byref(maximum), c.byref(flags), read=20)
+        return {"minimum": minimum.value, "maximum": maximum.value, "flags": flags.value}
+
+    def memory(self, process):
+        info = Memory(); info.size = c.sizeof(info)
+        self.good("K32GetProcessMemoryInfo", process, c.byref(info), c.sizeof(info), read=c.sizeof(info))
+        return {"peak_working": info.peak_working, "working": info.working,
+                "peak_commit": info.peak_pagefile, "private": info.private}
+
+    def identity(self, process, image=True):
+        times = [Q() for _ in range(4)]
+        pid = self.good("GetProcessId", process, read=4)
+        self.good("GetProcessTimes", process, *(c.byref(v) for v in times), read=32)
+        result = {"pid": pid, "created": str(times[0].value), "exited": str(times[1].value)}
+        if image:
+            path, length = c.create_unicode_buffer(1024), D(1024)
+            self.good("QueryFullProcessImageNameW", process, 0, path, c.byref(length), read=2048)
+            result["image"] = path.value
+        return result
+
+    def drain(self, handle, stream):
+        if stream["eof"]:
+            return
+        available = D()
+        ok, error = self.call("PeekNamedPipe", handle, None, 0, None, c.byref(available), None, read=4)
+        if not ok:
+            need(error == 109, "PIPE_ERROR")
+            stream["eof"] = True
+            return
+        if available.value:
+            amount = min(4096, available.value)
+            need(len(stream["raw"]) + amount <= 8192, "STREAM_CAP")
+            body, count = c.create_string_buffer(amount), D()
+            self.good("ReadFile", handle, body, amount, c.byref(count), None, read=amount)
+            stream["raw"].extend(body.raw[:count.value])
+
+
+def need(value, code):
+    if not value:
+        raise RuntimeError(code)
+
+
+def child():
+    api = Api()
+    pseudo = api.good("GetCurrentProcess")
+    initial = api.working(pseudo)
+    block = (c.c_ubyte * TOUCH)()
+    for index in range(0, TOUCH, 4096):
+        block[index] = (index // 4096) & 255
+    touched = api.memory(pseudo)
+    lifted, error = api.call("SetProcessWorkingSetSizeEx", pseudo, MINIMUM, LIFT, 6)
+    after = api.working(pseudo)
+    body = {"initial": initial, "after_touch": touched, "bytes_touched": TOUCH,
+            "self_lift_returned": lifted, "self_lift_error": error,
+            "after_lift": after, "calls": api.events, "fixture_only": True}
+    raw = json.dumps(body, separators=(",", ":")).encode() + b"\n"
+    need(len(raw) <= 8192 and sys.stdout.buffer.write(raw) == len(raw), "CHILD_REPORT")
+    sys.stdout.buffer.flush()
+    return 0
+
+
+def arm(name, job_working_set):
+    api, state = Api(), {}
+    streams = [{"raw": bytearray(), "eof": False}, {"raw": bytearray(), "eof": False}]
+    result = {"arm": name, "state": "UNKNOWN", "events": api.events}
+    initialized, storage = False, None
+    until = time.monotonic() + 15
+    try:
+        job = api.own(api.good("CreateJobObjectW", None, None)); state["job"] = job
+        limits = Extended()
+        limits.basic.flags = 0x2308 | (1 if job_working_set else 0)
+        limits.basic.active = 1
+        limits.process_memory = limits.job_memory = 128 << 20
+        if job_working_set:
+            limits.basic.minimum, limits.basic.maximum = MINIMUM, MAXIMUM
+        api.good("SetInformationJobObject", job, 9, c.byref(limits), c.sizeof(limits))
+        back, returned = Extended(), D()
+        api.good("QueryInformationJobObject", job, 9, c.byref(back), c.sizeof(back), c.byref(returned), read=144)
+        need(back.basic.flags == limits.basic.flags and back.basic.minimum == limits.basic.minimum
+             and back.basic.maximum == limits.basic.maximum and back.process_memory == limits.process_memory
+             and back.job_memory == limits.job_memory, "JOB_READBACK")
+        result["job_limits"] = {"flags": back.basic.flags, "minimum": back.basic.minimum,
+            "maximum": back.basic.maximum, "process_commit": back.process_memory, "job_commit": back.job_memory,
+            "returned_bytes": returned.value}
+        rin, win = api.pipe(True); rout, wout = api.pipe(); rerr, werr = api.pipe()
+        state["pipes"] = (rin, win, rout, wout, rerr, werr)
+        inherited, jobs, size = (H * 3)(rin, wout, werr), (H * 1)(job), S()
+        ok, error = api.call("InitializeProcThreadAttributeList", None, 2, 0, c.byref(size), read=8)
+        need(not ok and error == 122 and 0 < size.value <= 65536, "ATTRIBUTE_SIZE")
+        storage = c.create_string_buffer(size.value)
+        api.good("InitializeProcThreadAttributeList", storage, 2, 0, c.byref(size)); initialized = True
+        api.good("UpdateProcThreadAttribute", storage, 0, 0x20002, inherited, c.sizeof(inherited), None, None)
+        api.good("UpdateProcThreadAttribute", storage, 0, 0x2000d, jobs, c.sizeof(jobs), None, None)
+        startup, process = SIX(), PI()
+        startup.base.cb, startup.base.flags = c.sizeof(startup), 0x100
+        startup.base.stdin, startup.base.stdout, startup.base.stderr = rin, wout, werr
+        startup.attributes = c.cast(storage, H)
+        argv = [PYTHON, "-I", "-S", "-B", "-u", "-X", "utf8", str(Path(__file__)), "--child"]
+        command = c.create_unicode_buffer(subprocess.list2cmdline(argv))
+        environment = c.create_unicode_buffer("SystemRoot=C:\\Windows\0WINDIR=C:\\Windows\0\0")
+        api.good("CreateProcessW", PYTHON, command, None, None, True, 0x8040c,
+                 environment, str(BASE), c.byref(startup), c.byref(process))
+        ph, th = api.own(process.process), api.own(process.thread)
+        state.update(process=ph, thread=th)
+        original = api.identity(ph)
+        result.update(command=argv, original_before_resume=original)
+        member = I()
+        api.good("IsProcessInJob", ph, job, c.byref(member), read=4); need(member.value == 1, "MEMBER_AT_BIRTH")
+        need(api.call("WaitForSingleObject", ph, 0)[0] == 258, "SUSPENDED_LIVE")
+        result["before_set_memory"] = api.memory(ph)
+        result["before_set_working"] = api.working(ph)
+        changed, error = api.call("SetProcessWorkingSetSizeEx", ph, MINIMUM, MAXIMUM, 6)
+        result["pre_resume_set_hard"] = {"returned": changed, "error": error}
+        result["after_set_working"] = api.working(ph)
+        result["after_set_memory"] = api.memory(ph)
+        for handle in (rin, win, wout, werr): api.close(handle)
+        need(api.good("ResumeThread", th) == 1, "RESUME_COUNT")
+        api.close(th)
+        terminal = False
+        for _ in range(96):
+            need(time.monotonic() < until, "HARD_TIMEOUT")
+            api.drain(rout, streams[0]); api.drain(rerr, streams[1])
+            waited, _ = api.call("WaitForSingleObject", ph, 50)
+            need(waited in (0, 258), "WAIT_RESULT")
+            if waited == 0:
+                terminal = True
+                break
+        need(terminal, "HARD_TIMEOUT")
+        code = D(); api.good("GetExitCodeProcess", ph, c.byref(code), read=4)
+        result["exit"] = code.value
+        result["terminal"] = api.identity(ph, False)
+        result["lifetime_memory"] = api.memory(ph)
+        result["terminal_working_limits"] = api.working(ph)
+        for _ in range(8):
+            api.drain(rout, streams[0]); api.drain(rerr, streams[1])
+            if all(s["eof"] for s in streams): break
+        need(all(s["eof"] for s in streams), "BOTH_EOF")
+        need(code.value == 0 and not streams[1]["raw"], "CHILD_EXIT")
+        result["child"] = json.loads(bytes(streams[0]["raw"]))
+        need(result["terminal"]["created"] == original["created"] and int(result["terminal"]["exited"]) > 0,
+             "SAME_ORIGINAL_TERMINAL")
+        result["state"] = "OBSERVED_COMPLETE"
+    except BaseException:
+        result["issue"] = traceback.format_exc()
+    finally:
+        api.cleanup = True
+        ph = state.get("process")
+        if ph and api.call("WaitForSingleObject", ph, 0)[0] != 0:
+            # First-failure custody/15s hard stop touches only this owned job.
+            api.good("TerminateJobObject", state["job"], 125)
+            result["hard_stop_issued"] = True
+            result["hard_stop_terminal"] = api.call("WaitForSingleObject", ph, 5000)[0] == 0
+        if initialized:
+            api.call("DeleteProcThreadAttributeList", storage)
+        for handle in tuple(api.owned):
+            try:
+                api.close(handle)
+            except BaseException as error:
+                result.setdefault("close_issues", []).append(type(error).__name__)
+                result["state"] = "UNKNOWN"
+        result["owned_after"] = len(api.owned)
+        result["stdout_eof"], result["stderr_eof"] = streams[0]["eof"], streams[1]["eof"]
+        result["stdout_bytes"], result["stderr_bytes"] = len(streams[0]["raw"]), len(streams[1]["raw"])
+        result["elapsed"] = time.monotonic() - api.started
+        result["request_bytes"] = sum(e["read_requested"] for e in api.events)
+        result["work_calls"], result["tail_calls"] = api.work_calls, api.tail_calls
+        for label, stream in zip(("stdout", "stderr"), streams):
+            with (OUT / (name + "." + label + ".raw")).open("xb") as file:
+                file.write(stream["raw"])
+    return result
+
+
+def main():
+    need(sys.executable == PYTHON, "FIXED_INTERPRETER")
+    OUT.mkdir(exist_ok=False)
+    rows = [arm("JOB_WS", True)]
+    if rows[0]["state"] == "OBSERVED_COMPLETE" and rows[0]["owned_after"] == 0:
+        rows.append(arm("PROCESS_ONLY", False))
+    report = {"schema": "r5-hard-working-set-standard-api-components/1",
+        "at": datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
+        "source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "rows": rows,
+        "fixture_bounds": {"minimum": MINIMUM, "maximum": MAXIMUM, "self_lift": LIFT,
+            "touch_bytes": TOUCH, "process_commit": 128 << 20, "per_arm_seconds": 15,
+            "native_calls_per_arm": 512, "raw_bytes_per_stream": 8192},
+        "new_children": sum(e["api"] == "CreateProcessW" and e["returned"] not in (0, "UNKNOWN")
+                            for r in rows for e in r["events"]),
+        "new_private_jobs": sum(e["api"] == "CreateJobObjectW" and e["returned"] not in (0, "UNKNOWN")
+                                for r in rows for e in r["events"]), "automatic_retries": 0,
+        "formal_Native_runs": 0, "formal_R56_runs": 0, "approved_Native_R5": None}
+    with (OUT / "ACTUAL_V1.json").open("xb") as file:
+        file.write(json.dumps(report, ensure_ascii=False, indent=2).encode() + b"\n")
+    print(json.dumps({"record": str(OUT / "ACTUAL_V1.json"), "rows": [{k: r.get(k) for k in
+        ("arm", "state", "issue", "pre_resume_set_hard", "before_set_working", "after_set_working", "child",
+         "lifetime_memory", "owned_after", "exit", "stdout_eof", "stderr_eof")} for r in rows]}))
+    return 0 if all(r["state"] == "OBSERVED_COMPLETE" for r in rows) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(child() if sys.argv[1:2] == ["--child"] else main())

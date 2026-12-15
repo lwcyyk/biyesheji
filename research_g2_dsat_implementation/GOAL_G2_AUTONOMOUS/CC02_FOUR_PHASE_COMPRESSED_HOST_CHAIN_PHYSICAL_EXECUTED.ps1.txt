@@ -1,0 +1,125 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Read-Text([string]$leaf){[IO.File]::ReadAllText((Join-Path $root $leaf),$enc)}
+function Read-Json([string]$leaf){Read-Text $leaf|ConvertFrom-Json -AsHashtable}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+function Load-Art($record){
+    $raw=[IO.File]::ReadAllBytes((Join-Path $root $record.build))
+    if($raw.Length -ne $record.bytes -or (Sha $raw) -cne $record.sha256){throw $record.build}
+    $asm=[Reflection.Assembly]::Load($raw)
+    if($asm.ManifestModule.ModuleVersionId.ToString('D') -cne $record.mvid){throw 'Candidate MVID'}
+    $asm
+}
+$chain=Read-Json 'CC02_FOUR_PHASE_COMPRESSED_HOST_CHAIN_BUILD_V1.json'
+$prior=Read-Json 'CC02_FOUR_PHASE_R2_PREP_SELF_AND_CHUNK_ACTUAL_V1.json'
+$old=Read-Json 'CC02_FOUR_PHASE_V30_RUNNER_SOURCE_BINDING_ACTUAL_V1.json'
+$oldSup=(Read-Json 'CC02_FOUR_PHASE_REBASED_HOST_CHAIN_BUILD_V1.json').supervisor
+$olderConditional=(Read-Json 'GOAL_STATE.json')['cc02_four_phase_v13_actual_publication_and_v29_binding_v1']
+$outerAssembly=Load-Art $chain.outer
+$supAssembly=Load-Art $chain.supervisor
+$outer=$outerAssembly.GetType('CC02OuterFormalEntryV1',$true)
+$gate=$outerAssembly.GetType('CC02OuterPhysicalPredispatchV1',$true)
+$static=[Reflection.BindingFlags]'NonPublic,Static'
+$instance=[Reflection.BindingFlags]'NonPublic,Instance'
+$method=$outer.GetMethod('ParsePackage',$static)
+$physical=$gate.GetMethod('ExactPins',$static).Invoke($null,$null)
+$buildId=$outer.GetField('ActualBuild',$static).GetValue($null).ToString('D')
+if($physical.Count -ne 6 -or $buildId -cne $chain.supervisor.mvid){throw 'Physical outer to Supervisor chain'}
+$expectedHashes=@{
+    supervisor=$chain.supervisor.sha256;startupBundle=$chain.binding.startupPack.sha256;
+    hostedDependency1=$chain.host.dllSha;probe=$chain.binding.probeSha}
+foreach($key in $expectedHashes.Keys){
+    if(@($physical|Where-Object {$_.Name -ceq $key -and $_.Sha -ceq $expectedHashes[$key]}).Count -ne 1){
+        throw "Compiled physical pin $key"
+    }
+}
+if(($physical|Where-Object Name -CEQ 'probe').Id -cne $chain.binding.probeFileId){throw 'Probe identity in outer'}
+
+$attemptType=$outer.GetNestedType('Attempt',[Reflection.BindingFlags]'NonPublic')
+$meterType=$gate.GetNestedType('Meter',[Reflection.BindingFlags]'NonPublic')
+$attempt=[Activator]::CreateInstance($attemptType,$true)
+$meter=[Activator]::CreateInstance($meterType,$true)
+$owned=$attemptType.GetField('Pins',$instance).GetValue($attempt)
+$members=$attemptType.GetField('Members',$instance)
+try {
+    $null=$outer.GetMethod('LoadInputs',$static).Invoke($null,[object[]]@($attempt,$meter))
+    $pre=[ordered]@{calls=$meter.Calls;requests=$meter.ReadRequests;closed=$meter.Closes;retained=$owned.Count}
+    $part=$members.GetValue($attempt)
+    if($part.Length -ne 4){throw 'V3 startup bundle unpack'}
+    for($i=0;$i -lt $part.Length;$i++){
+        $want=$chain.binding.startupPack.members[$i]
+        if($part[$i].Length -ne $want.bytes -or (Sha $part[$i]) -cne $want.sha256){throw $want.leaf}
+    }
+}finally{
+    foreach($f in $owned){$f.Dispose()}
+    $owned.Clear()
+    $members.SetValue($attempt,$null)
+}
+if($pre.retained -ne 4 -or $pre.closed -ne 2){throw 'Prepared custody cardinality'}
+$shape=[regex]::Match((Read-Text 'CC02_FOUR_PHASE_OUTER_LATE_ADMISSION_PUBLIC_FIXTURE_V1.cs.txt'),
+    '(?s)JsonNode.Parse\("""\s*(.*?)\s*"""\)').Groups[1].Value
+if(!$shape){throw 'Public shape fixture'}
+$seed=$shape|ConvertFrom-Json -AsHashtable
+$seed.scope.supervisorBuildMvid=$chain.supervisor.mvid
+$seed.scope.runnerBytes=$chain.binding.bytes
+$seed.scope.runnerSha=$chain.binding.sha256
+$seed.scope.probeBytes=$chain.binding.probeBytes
+$seed.scope.probeSha=$chain.binding.probeSha
+$seed.scope.probeFileId=$chain.binding.probeFileId
+for($i=1;$i -le 8;$i++){
+    $seed.evidence['R'+$i]=[ordered]@{state='VERIFIED';sha256=(Sha ($enc.GetBytes('PUBLIC_ONLY_V29_SHAPE_'+$i)))}
+}
+$r=[ordered]@{workCalls=4;workRequests=8194;tailCalls=1;tailRequests=4094;
+    otherWorkCalls=892;otherWorkRequests=3661822;otherTailCalls=127;otherTailRequests=520194}
+function Parse-Shape {
+    $inner=$seed|ConvertTo-Json -Depth 13 -Compress
+    $innerSha=Sha ($enc.GetBytes($inner))
+    $outerRead=$r|ConvertTo-Json -Compress
+    $package='{"schema":"cc02-four-phase-outer-dispatch-v2","seed":'+$inner+',"seedSha256":"'+$innerSha+'","ingressMs":30000,"readMs":142000,"sealMs":147000,"rawReadReservations":'+$outerRead+'}'
+    $raw=$enc.GetBytes($package)
+    try{$null=$method.Invoke($null,[object[]]@($raw,[Security.Cryptography.SHA256]::HashData($raw)));'PUBLIC_SHAPE_ACCEPTED'}
+    catch{if(!$_.Exception.InnerException){throw};$_.Exception.InnerException.Message}
+}
+$matrix=[ordered]@{exactPublicShape=(Parse-Shape)}
+$seed.scope.runnerSha=$old.sha256
+$matrix.oldRunner=Parse-Shape
+$seed.scope.runnerSha=$chain.binding.sha256
+$seed.scope.probeFileId='b15eeaec8deaec5ec7f0110000002b000000000000000000'
+$matrix.oldProbeIdentity=Parse-Shape
+$seed.scope.probeFileId=$chain.binding.probeFileId
+$seed.scope.supervisorBuildMvid=$oldSup.mvid
+$matrix.oldSupervisor=Parse-Shape
+$seed.scope.supervisorBuildMvid=$chain.supervisor.mvid
+$seed.evidence.R5.state='UNKNOWN'
+$matrix.unknownR5=Parse-Shape
+$seed.evidence.R5.state='VERIFIED'
+$r.tailCalls=2
+$matrix.excessTail=Parse-Shape
+if($matrix.exactPublicShape -cne 'PUBLIC_SHAPE_ACCEPTED' -or $matrix.oldRunner -cne 'SCOPE_SOURCE_FIELDS' -or
+    $matrix.oldProbeIdentity -cne 'SCOPE_SOURCE_FIELDS' -or $matrix.oldSupervisor -cne 'OUTER_EARLY_SUPERVISOR_BUILD' -or
+    $matrix.unknownR5 -cne 'OUTER_EARLY_CATEGORY_R5' -or $matrix.excessTail -cne 'OUTER_PIPE_R2_ALLOCATION'){
+    throw ($matrix|ConvertTo-Json -Compress)
+}
+$shapeScope=[Text.Json.JsonDocument]::Parse(($seed.scope | ConvertTo-Json -Depth 12 -Compress))
+try{
+    $externalCheck=$supAssembly.GetType('CC02FourPhaseEntryV32',$true).GetMethod('CheckScopeSources',$static)
+    $null=$externalCheck.Invoke($null,[object[]]@($shapeScope.RootElement))
+}finally{$shapeScope.Dispose()}
+$oldPhysical=Read-Json 'CC02_FOUR_PHASE_REBASED_HOST_CHAIN_PHYSICAL_ACTUAL_V1.json'
+$work=$oldPhysical.conditionalWorkSubtotal+$pre.calls-$oldPhysical.actualSourceRead.calls+
+    ($chain.supervisor.actualImagePinCalls-$oldSup.actualImagePinCalls)
+$readDelta=$pre.requests-$oldPhysical.actualSourceRead.requests
+$out=[ordered]@{schema='cc02-compressed-runner-host-chain-physical-v1';recordedAt=(Get-Date).ToString('o');
+    actualSixPins=$physical.Count;actualSourceRead=$pre;actualV50SourceGuardWithV13=$true;
+    exactStartupMembers=4;publicShapeMatrix=$matrix;actualSupervisorBuild=$buildId;
+    sourceReadRequestDelta=$readDelta;
+    conditionalWorkSubtotal=$work;conditionalGapBeforeOuterIo=$work-896;
+    predispatchPackageExists=(Test-Path -LiteralPath 'CC02_FOUR_PHASE_FORMAL_PREDISPATCH_EVIDENCE_V1.json');
+    publicInputsNotAuthorization=$true;formalEntryInvocations=0;formalStarts=0;credentialReads=0;protectedWrites=0;
+    runtimeTrust='INCOMPLETE';r5='UNKNOWN';r8='INCOMPLETE';formalAdmission='INCOMPLETE'}
+$json=$out|ConvertTo-Json -Depth 12 -Compress
+$f=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_COMPRESSED_HOST_CHAIN_PHYSICAL_ACTUAL_V1.json'),
+    [IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$f.Write($enc.GetBytes($json+[char]10));$f.Flush($true)}finally{$f.Dispose()}
+$json

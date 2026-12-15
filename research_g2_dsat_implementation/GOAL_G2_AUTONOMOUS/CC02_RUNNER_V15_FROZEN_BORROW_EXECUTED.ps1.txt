@@ -1,0 +1,162 @@
+$ErrorActionPreference='Stop'
+$target=[IO.Path]::GetFullPath('CC02_RUNNER_V15_FROZEN_BORROW_ACTUAL_V1.json')
+if([IO.File]::Exists($target)){throw 'PUBLIC_TEST_ALREADY_RECORDED'}
+$native=[IO.Path]::GetFullPath('CC02_RUNNER_V15_NATIVE.dll')
+$digest=(Get-FileHash -LiteralPath $native -Algorithm SHA256).Hash.ToLowerInvariant()
+if($digest -cne '5ff38f0d4e56a48d8639482eb3361e7fdbdd7c6fc81df205f4269e747b107eae'){throw 'V15_NATIVE_DIGEST'}
+Add-Type @'
+using System;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+public static class PublicV15FrozenBorrow
+{
+    public sealed class Observation
+    {
+        public bool bothBorrowedBeforeFreeze, neitherReadTaskCompletedAtFreeze, releasedWhileBorrowedDenied,
+            bothReadTasksObserved, lateStdoutInUncommittedBuffer, lateStderrInUncommittedScratch,
+            neitherBorrowedAfterReturn, stdoutFrozenPrefixUnchanged, stderrFrozenPrefixUnchanged,
+            renderedBytesUnchanged, stdoutEofFalseAtFreeze, stderrEofFalseAtFreeze, stdoutEofFalseAfterLateReturn,
+            stderrEofFalseAfterLateReturn, originalStdoutLaterEof, originalStderrLaterEof, pass;
+        public int confirmedStdout, confirmedStderr, chargedCalls, requestedBytes;
+        public string exactPrefixBefore, exactPrefixAfter, issue;
+    }
+    static readonly BindingFlags Hidden=BindingFlags.Instance|BindingFlags.NonPublic;
+    static void Require(bool ok,string cause){if(!ok)throw new InvalidOperationException(cause);}
+    static FieldInfo Field(Type type,string field)
+    {
+        return type.GetField(field,Hidden|BindingFlags.Public)??throw new InvalidOperationException(field);
+    }
+    static bool Held(object channel)=>(bool)Field(channel.GetType(),"Borrowed").GetValue(channel);
+    static int Count(object channel)=>(int)Field(channel.GetType(),"Count").GetValue(channel);
+    static string Hash(byte[] wire,int count)=>Convert.ToHexString(SHA256.HashData(wire.AsSpan(0,count)));
+    static bool Eof(NamedPipeServerStream pipe)
+    {
+        using var timeout=new CancellationTokenSource(1500);
+        return pipe.ReadAsync(new byte[1],0,1,timeout.Token).GetAwaiter().GetResult()==0;
+    }
+
+    public static Observation Run(Assembly dll)
+    {
+        var observed=new Observation();
+        var frameType=dll.GetType("CC02SyntheticRunner.Native+Frame",true);
+        var budgetType=dll.GetType("CC02SyntheticRunner.Budget",true);
+        var receiptType=dll.GetType("CC02SyntheticRunner.Native+PhaseReceipt",true);
+        var frame=Activator.CreateInstance(frameType);
+        var budget=Activator.CreateInstance(budgetType,53713,false);
+        var read=frameType.GetMethod("ReadConnected",Hidden);
+        var render=frameType.GetMethod("Render");
+        var freeze=frameType.GetMethod("Freeze");
+        var gate=Field(frameType,"ownership").GetValue(frame);
+        var stdout=Field(frameType,"stdout").GetValue(frame);
+        var stderr=Field(frameType,"stderr").GetValue(frame);
+        var rawOut=(byte[])Field(frameType,"Stdout").GetValue(frame);
+        var errScratch=(byte[])Field(frameType,"errScratch").GetValue(frame);
+        var wire=(byte[])Field(frameType,"Wire").GetValue(frame);
+        string prefix="cc02-public-borrow-"+Guid.NewGuid().ToString("N");
+        var options=PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly;
+        using var outReader=new NamedPipeServerStream(prefix+"o",PipeDirection.In,1,PipeTransmissionMode.Byte,options,128,0);
+        using var errReader=new NamedPipeServerStream(prefix+"e",PipeDirection.In,1,PipeTransmissionMode.Byte,options,128,0);
+        using var outWriter=new NamedPipeClientStream(".",prefix+"o",PipeDirection.Out);
+        using var errWriter=new NamedPipeClientStream(".",prefix+"e",PipeDirection.Out);
+        using var connects=new CancellationTokenSource(2500);
+        Task a=null,b=null;
+        byte[] knownOut=new byte[23], knownErr=new byte[7];
+        for(int i=0;i<knownOut.Length;i++)knownOut[i]=(byte)(39+i*41);
+        for(int i=0;i<knownErr.Length;i++)knownErr[i]=(byte)(81+i*59);
+        byte[] head=Encoding.ASCII.GetBytes("{\"phase\":\"Writer\",\"terminal\":false}\n");
+        try
+        {
+            var t1=outReader.WaitForConnectionAsync(connects.Token);
+            var t2=errReader.WaitForConnectionAsync(connects.Token);
+            outWriter.Connect(2500);
+            errWriter.Connect(2500);
+            Task.WhenAll(t1,t2).GetAwaiter().GetResult();
+            outWriter.Write(knownOut,0,knownOut.Length);
+            errWriter.Write(knownErr,0,knownErr.Length);
+            budgetType.GetMethod("StartWork").Invoke(budget,new object[]{Stopwatch.GetTimestamp()});
+            Field(budgetType,"Deadline").SetValue(budget,Stopwatch.GetTimestamp()+6*Stopwatch.Frequency);
+            frameType.GetMethod("Begin").Invoke(frame,null);
+            a=Task.Run(()=>read.Invoke(frame,new object[]{budget,outReader,true,4,4096}));
+            b=Task.Run(()=>read.Invoke(frame,new object[]{budget,errReader,false,5,16384}));
+            var wait=Stopwatch.StartNew();
+            while(wait.ElapsedMilliseconds<2500)
+            {
+                lock(gate)
+                {
+                    observed.bothBorrowedBeforeFreeze=Held(stdout)&&Held(stderr)&&Count(stdout)==23&&Count(stderr)==7;
+                }
+                if(observed.bothBorrowedBeforeFreeze)break;
+                Thread.Sleep(5);
+            }
+            observed.neitherReadTaskCompletedAtFreeze=!a.IsCompleted&&!b.IsCompleted;
+            Require(observed.bothBorrowedBeforeFreeze&&observed.neitherReadTaskCompletedAtFreeze,"BORROW_NOT_OBSERVED");
+            freeze.Invoke(frame,null);
+            observed.stdoutEofFalseAtFreeze=!(bool)frameType.GetProperty("OutEof").GetValue(frame);
+            observed.stderrEofFalseAtFreeze=!(bool)frameType.GetProperty("ErrEof").GetValue(frame);
+            var artificial=Activator.CreateInstance(receiptType);
+            receiptType.GetField("Capture").SetValue(artificial,frame);
+            foreach(string field in new[]{"Terminal","OutEof","ErrEof"})receiptType.GetField(field).SetValue(artificial,true);
+            try {frameType.GetMethod("Release").Invoke(frame,new[]{artificial});}
+            catch(TargetInvocationException error){observed.releasedWhileBorrowedDenied=error.InnerException?.Message=="FRAME_REUSE_UNCONFIRMED";}
+            Require(observed.releasedWhileBorrowedDenied,"BORROWED_REUSE_ALLOWED");
+            int before=(int)render.Invoke(frame,new object[]{head,null});
+            observed.exactPrefixBefore=Hash(wire,before);
+            outWriter.WriteByte(0xfa);errWriter.WriteByte(0x9b);
+            observed.bothReadTasksObserved=Task.WaitAll(new[]{a,b},3000);
+            Require(observed.bothReadTasksObserved,"LATE_COMPLETIONS_UNKNOWN");
+            observed.lateStdoutInUncommittedBuffer=rawOut[23]==0xfa;
+            observed.lateStderrInUncommittedScratch=errScratch[0]==0x9b;
+            lock(gate)
+            {
+                observed.neitherBorrowedAfterReturn=!Held(stdout)&&!Held(stderr);
+                observed.confirmedStdout=Count(stdout);
+                observed.confirmedStderr=Count(stderr);
+            }
+            observed.stdoutEofFalseAfterLateReturn=!(bool)frameType.GetProperty("OutEof").GetValue(frame);
+            observed.stderrEofFalseAfterLateReturn=!(bool)frameType.GetProperty("ErrEof").GetValue(frame);
+            int after=(int)render.Invoke(frame,new object[]{head,null});
+            observed.exactPrefixAfter=Hash(wire,after);
+            observed.renderedBytesUnchanged=before==after&&observed.exactPrefixBefore==observed.exactPrefixAfter;
+            using(var parsed=JsonDocument.Parse(wire.AsMemory(0,after)))
+            {
+                observed.stdoutFrozenPrefixUnchanged=Convert.FromBase64String(parsed.RootElement.GetProperty("stdoutBase64").GetString()).AsSpan().SequenceEqual(knownOut);
+                observed.stderrFrozenPrefixUnchanged=Convert.FromBase64String(parsed.RootElement.GetProperty("stderrBase64").GetString()).AsSpan().SequenceEqual(knownErr);
+            }
+            outWriter.Dispose();errWriter.Dispose();
+            observed.originalStdoutLaterEof=Eof(outReader);
+            observed.originalStderrLaterEof=Eof(errReader);
+            observed.chargedCalls=(int)Field(budgetType,"Calls").GetValue(budget);
+            observed.requestedBytes=(int)Field(budgetType,"Reads").GetValue(budget);
+            observed.pass=observed.lateStdoutInUncommittedBuffer&&observed.lateStderrInUncommittedScratch&&
+              observed.neitherBorrowedAfterReturn&&observed.confirmedStdout==23&&observed.confirmedStderr==7&&
+              observed.stdoutFrozenPrefixUnchanged&&observed.stderrFrozenPrefixUnchanged&&observed.renderedBytesUnchanged&&
+              observed.stdoutEofFalseAtFreeze&&observed.stderrEofFalseAtFreeze&&observed.stdoutEofFalseAfterLateReturn&&
+              observed.stderrEofFalseAfterLateReturn&&observed.originalStdoutLaterEof&&observed.originalStderrLaterEof;
+        }catch(Exception error){observed.issue=error.GetBaseException().Message;}
+        finally{
+            outWriter.Dispose();errWriter.Dispose();
+            if(a!=null&&b!=null&&(!a.IsCompleted||!b.IsCompleted))
+            {
+                try{Task.WaitAll(new[]{a,b},3000);}
+                catch(Exception error){if(observed.issue==null)observed.issue=error.GetBaseException().Message;}
+            }
+        }
+        return observed;
+    }
+}
+'@
+$assembly=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($native))
+$result=[PublicV15FrozenBorrow]::Run($assembly)
+$record=[ordered]@{schema='cc02-v15-live-borrows-late-data-v1';nativeSha=$digest;testRuntime=[Environment]::Version.ToString();
+    result=$result;roleLaunchInvoked=$false;actualFourPhaseStarts=0;credentialReads=0;protectedWrites=0}
+$j=$record|ConvertTo-Json -Depth 9 -Compress
+$data=[Text.UTF8Encoding]::new($false).GetBytes($j+([string][char]10))
+$f=[IO.FileStream]::new($target,[IO.FileMode]::CreateNew)
+try{$f.Write($data,0,$data.Length);$f.Flush($true)}finally{$f.Dispose()}
+$j

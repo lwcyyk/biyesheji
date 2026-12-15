@@ -1,0 +1,110 @@
+"""Wire the existing standard supervisor to inherited read-only ROOT/Y handles."""
+from pathlib import Path
+from _sha2 import sha256
+import difflib
+import json
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+P=Path(r'D:\毕业设计\auth-lifecycle')
+def fresh(p,b):
+ with p.open('xb')as f:assert f.write(b)==len(b)
+def ref(p):
+ b=p.read_bytes();return {'path':str(p),'bytes':len(b),'sha256':sha256(b).hexdigest()}
+oldpath=P/'native/g2_native_supervisor_v8.c';old=oldpath.read_bytes()
+assert sha256(old).hexdigest()=='5434ea5ac59551936fbf4b8118234adc35bc53fbf19e64c95e2191a2576900ab'
+s=old.decode().replace('\r\n','\n')
+s=s.replace('O_TOKEN_INTEGRITY,O_LAST','O_TOKEN_INTEGRITY,O_ROOT_OBJECT,O_WORKING_SET_GET,O_WORKING_SET_SET,O_DUPLICATE_HANDLE,O_LAST')
+needle='"SetTokenInformation_OWN_COPY_MEDIUM"};';assert needle in s
+s=s.replace(needle,'"SetTokenInformation_OWN_COPY_MEDIUM","NtQueryObject_GrantedAccess","GetProcessWorkingSetSizeEx","SetProcessWorkingSetSizeEx","DuplicateHandle"};')
+needle='#define NATIVE_STORAGE_BYTES (sizeof(C)+sizeof(attribute_storage))'
+state=r'''
+typedef struct {SIZE_T minimum,maximum;DWORD flags;BOOL verified;} WorkingSetWitness;
+typedef struct {
+ BOOL inspect,verified,root_member,self_member;HANDLE parent,job;
+ DWORD expected_pid,root_integrity,parent_access,job_access;uint64_t expected_created;
+ ProcessIdentity original;Identity source;char expected_sha[65];
+ BYTE limits[144],accounting[48];WorkingSetWitness self_ws,P_ws;
+} RootBinding;
+static RootBinding RB;
+__declspec(dllimport) LONG NTAPI NtQueryObject(HANDLE,ULONG,PVOID,ULONG,PULONG);
+#define NATIVE_STORAGE_BYTES (sizeof(C)+sizeof(attribute_storage)+sizeof(RB))
+'''
+assert needle in s;s=s.replace(needle,state)
+needle='static BOOL create_child(wchar_t*command)'
+helpers=r'''
+static BOOL set_and_verify_ws(HANDLE process,SIZE_T minimum,SIZE_T maximum,WorkingSetWitness*out){
+ ZeroMemory(out,sizeof(*out));
+ if(!CALL(O_WORKING_SET_SET,0,0,SetProcessWorkingSetSizeEx(process,minimum,maximum,QUOTA_LIMITS_HARDWS_MAX_ENABLE)))return fail("HARD_WS_SET",C.last_error);
+ if(!CALL(O_WORKING_SET_GET,2*sizeof(SIZE_T)+sizeof(DWORD),0,GetProcessWorkingSetSizeEx(process,&out->minimum,&out->maximum,&out->flags)))return fail("HARD_WS_READBACK",C.last_error);
+ if(out->minimum!=minimum||out->maximum!=maximum||!(out->flags&QUOTA_LIMITS_HARDWS_MAX_ENABLE)||(out->flags&QUOTA_LIMITS_HARDWS_MAX_DISABLE))return fail("HARD_WS_EFFECTIVE_STATE",0);
+ out->verified=TRUE;return TRUE;
+}
+static BOOL root_decimal(const wchar_t*s,uint64_t*out){uint64_t n=0;size_t i,len=wcslen(s);if(!len||len>20)return FALSE;for(i=0;i<len;i++){unsigned d=(unsigned)(s[i]-L'0');if(d>9||n>(UINT64_MAX-d)/10)return FALSE;n=n*10+d;}if(!n||n==UINT64_MAX)return FALSE;*out=n;return TRUE;}
+static BOOL root_arguments(int argc,wchar_t**argv){uint64_t parent,job,pid,born;
+ if(argc!=12||wcscmp(argv[4],L"--root-parent")||wcscmp(argv[6],L"--root-job")||wcscmp(argv[8],L"--root-pid")||wcscmp(argv[10],L"--root-created")||!root_decimal(argv[5],&parent)||!root_decimal(argv[7],&job)||!root_decimal(argv[9],&pid)||pid>MAXDWORD||!root_decimal(argv[11],&born)||parent==job)return fail("ROOT_BINDING_ARGUMENTS",0);
+ RB.parent=hold((HANDLE)(ULONG_PTR)parent,"inherited_ROOT_query_wait");RB.job=hold((HANDLE)(ULONG_PTR)job,"inherited_Y_query_wait");RB.expected_pid=(DWORD)pid;RB.expected_created=born;return RB.parent&&RB.job;
+}
+static BOOL root_query_handle(HANDLE h,DWORD expected,DWORD*out){BYTE basic[56];ULONG used=0;DWORD flags=0;
+ ZeroMemory(basic,sizeof(basic));
+ if((LONG)CALL(O_ROOT_OBJECT,sizeof(basic),0,NtQueryObject(h,0,basic,sizeof(basic),&used))!=0||used!=sizeof(basic))return fail("ROOT_HANDLE_ACCESS_QUERY",C.last_error);
+ memcpy(out,basic+4,sizeof(DWORD));if(*out!=expected)return fail("ROOT_HANDLE_NOT_QUERY_ONLY",0);
+ if(!CALL(O_HANDLE_INFO,sizeof(flags),0,GetHandleInformation(h,&flags))||!(flags&HANDLE_FLAG_INHERIT)||!CALL(O_INHERIT,0,0,SetHandleInformation(h,HANDLE_FLAG_INHERIT,0))||!CALL(O_HANDLE_INFO,sizeof(flags),0,GetHandleInformation(h,&flags))||(flags&HANDLE_FLAG_INHERIT))return fail("ROOT_HANDLE_INHERITANCE_CLEAR",C.last_error);
+ return TRUE;
+}
+static BOOL root_binding_admit(void){FILETIME born={0},gone={0},kernel={0},user={0};DWORD length=PATH_CAP,exit_code=0,used=0;HANDLE token=NULL,source=NULL;wchar_t expected[PATH_CAP];char id[49],wanted[49];uint64_t bytes;JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
+ if(!root_query_handle(RB.parent,PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,&RB.parent_access)||!root_query_handle(RB.job,JOB_OBJECT_QUERY|SYNCHRONIZE,&RB.job_access))return FALSE;
+ RB.original.pid=(DWORD)CALL(O_PID,sizeof(DWORD),0,GetProcessId(RB.parent));
+ if(RB.original.pid!=RB.expected_pid||!CALL(O_TIMES,32,0,GetProcessTimes(RB.parent,&born,&gone,&kernel,&user))||ft64(born)!=RB.expected_created||ft64(gone))return fail("ROOT_ORIGINAL_PARENT_ID",C.last_error);RB.original.created=ft64(born);
+ if(!CALL(O_IMAGE,sizeof(RB.original.image),0,QueryFullProcessImageNameW(RB.parent,0,RB.original.image,&length))||length>=PATH_CAP||_wcsicmp(RB.original.image,L"D:\G2-CC02-FormalHostCode-V1\g2_native_outer_entry_v5.exe"))return fail("ROOT_ORIGINAL_PARENT_IMAGE",C.last_error);
+ if(CALL(O_WAIT,0,0,WaitForSingleObject(RB.parent,0))!=WAIT_TIMEOUT||!CALL(O_EXIT,sizeof(exit_code),0,GetExitCodeProcess(RB.parent,&exit_code))||exit_code!=STILL_ACTIVE)return fail("ROOT_PARENT_NOT_LIVE",C.last_error);
+ if(!CALL(O_TOKEN_OPEN,0,0,OpenProcessToken(RB.parent,TOKEN_QUERY,&token)))return fail("ROOT_PRIMARY_QUERY",C.last_error);hold(token,"ROOT_primary_query");
+ if(!token_identity(token,TRUE,&RB.root_integrity)||RB.root_integrity<SECURITY_MANDATORY_HIGH_RID||!close_held(token))return fail("ROOT_ACTUAL_PRIMARY",0);
+ {int r=member(&C.mj,0,"root_entry");if(!wide_string(&C.mj,member(&C.mj,r,"path"),expected,PATH_CAP)||_wcsicmp(expected,RB.original.image)||!number_member(&C.mj,r,"bytes",&bytes)||!ascii(&C.mj,member(&C.mj,r,"sha256"),RB.expected_sha,65)||!valid_digest(RB.expected_sha)||!ascii(&C.mj,member(&C.mj,0,"root_immutable_file_id"),wanted,49))return fail("ROOT_PROTECTED_CODE_REFERENCE",0);}
+ source=open_file(expected,GENERIC_READ|READ_CONTROL,FILE_SHARE_READ,OPEN_EXISTING,FALSE,FALSE,NULL);
+ if(!source||!file_identity(source,expected,&RB.source,FALSE)||RB.source.bytes<0||(uint64_t)RB.source.bytes!=bytes||!acl_read_only(source,TRUE,NULL))return fail("ROOT_PROTECTED_CODE_ID_AUTHORITY",C.last_error);
+ identity_text(RB.source.id,id);if(strcmp(id,wanted))return fail("ROOT_PUBLISHER_ID_BINDING",0);
+ ZeroMemory(&limits,sizeof(limits));ZeroMemory(&accounting,sizeof(accounting));
+ if(!CALL(O_JOB_QUERY,sizeof(limits),0,QueryInformationJobObject(RB.job,JobObjectExtendedLimitInformation,&limits,sizeof(limits),&used))||used!=sizeof(limits))return fail("ROOT_Y_LIMIT_QUERY",C.last_error);
+ memcpy(RB.limits,&limits,sizeof(limits));
+ if(limits.BasicLimitInformation.LimitFlags!=(JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY|JOB_OBJECT_LIMIT_JOB_MEMORY|JOB_OBJECT_LIMIT_WORKINGSET)||limits.BasicLimitInformation.ActiveProcessLimit!=6||limits.BasicLimitInformation.MinimumWorkingSetSize!=204800||limits.BasicLimitInformation.MaximumWorkingSetSize!=67108864||limits.ProcessMemoryLimit!=134217728||limits.JobMemoryLimit!=805306368)return fail("ROOT_Y_EXACT_LIMITS",0);
+ if(!CALL(O_JOB_MEMBER,sizeof(BOOL),0,IsProcessInJob(RB.parent,RB.job,&RB.root_member))||!RB.root_member||!CALL(O_JOB_MEMBER,sizeof(BOOL),0,IsProcessInJob((HANDLE)(LONG_PTR)-1,RB.job,&RB.self_member))||!RB.self_member)return fail("ROOT_Y_SAME_JOB",C.last_error);
+ if(!CALL(O_JOB_QUERY,sizeof(accounting),0,QueryInformationJobObject(RB.job,JobObjectBasicAccountingInformation,&accounting,sizeof(accounting),&used))||used!=sizeof(accounting)||accounting.TotalProcesses!=2||accounting.ActiveProcesses!=2)return fail("ROOT_Y_BIRTH_ACTORS",C.last_error);memcpy(RB.accounting,&accounting,sizeof(accounting));
+ if(!CALL(O_WORKING_SET_GET,2*sizeof(SIZE_T)+sizeof(DWORD),0,GetProcessWorkingSetSizeEx((HANDLE)(LONG_PTR)-1,&RB.self_ws.minimum,&RB.self_ws.maximum,&RB.self_ws.flags))||RB.self_ws.minimum!=204800||RB.self_ws.maximum!=67108864||!(RB.self_ws.flags&QUOTA_LIMITS_HARDWS_MAX_ENABLE)||(RB.self_ws.flags&QUOTA_LIMITS_HARDWS_MAX_DISABLE))return fail("ROOT_S_HARD_WS_BINDING",C.last_error);RB.self_ws.verified=TRUE;
+ RB.verified=TRUE;return TRUE;
+}
+static void root_binding_json(void){char id[49],limits[289],account[97];identity_text(RB.source.id,id);hex(RB.limits,144,limits);hex(RB.accounting,48,account);
+ appendf("\"ROOT_binding\":{\"inspect_only\":%s,\"verified\":%s,\"parent_handle\":\"%llu\",\"job_handle\":\"%llu\",\"parent_access\":%lu,\"job_access\":%lu,\"pid\":%lu,\"created\":\"%llu\",\"integrity\":%lu,\"image\":",RB.inspect?"true":"false",RB.verified?"true":"false",(unsigned long long)(ULONG_PTR)RB.parent,(unsigned long long)(ULONG_PTR)RB.job,RB.parent_access,RB.job_access,RB.original.pid,(unsigned long long)RB.original.created,RB.root_integrity);wide_json(RB.original.image);
+ appendf(",\"source_identity\":\"%s\",\"publisher_sha256_expected\":\"%s\",\"body_hashed_by_S\":false,\"Root_body_hash_by_Root_required\":true,\"Root_member\":%s,\"S_member\":%s,\"Y_limits_hex\":\"%s\",\"Y_accounting_hex\":\"%s\",\"S_hard_ws\":[%llu,%llu,%lu,%s],\"P_hard_ws\":[%llu,%llu,%lu,%s]},",id,RB.expected_sha,RB.root_member?"true":"false",RB.self_member?"true":"false",limits,account,(unsigned long long)RB.self_ws.minimum,(unsigned long long)RB.self_ws.maximum,RB.self_ws.flags,RB.self_ws.verified?"true":"false",(unsigned long long)RB.P_ws.minimum,(unsigned long long)RB.P_ws.maximum,RB.P_ws.flags,RB.P_ws.verified?"true":"false");
+}
+
+'''
+assert s.count(needle)==1;s=s.replace(needle,helpers+needle)
+needle=' return peer_probe();';assert s.count(needle)==1
+s=s.replace(needle,' if(!set_and_verify_ws(C.process,C.ws_min,C.ws_max,&RB.P_ws))return FALSE;\n'+needle)
+needle='static void report(BOOL component,size_t predicted_size){'
+# Insert the new object after the existing report opening and before trace.
+oldtext='component?"FIXED_STDIO_COMPONENT":"FORMAL_NATIVE",C.complete_local&&!C.issue[0]&&!C.uncertain?"LOCAL_EXPECTATIONS_COLLECTED":"INCOMPLETE"'
+newtext='RB.inspect?"ROOT_Y_S_BINDING_INSPECT":component?"FIXED_STDIO_COMPONENT":"FORMAL_NATIVE",RB.inspect&&RB.verified&&!C.issue[0]&&!C.uncertain?"PASS_BINDING_ONLY":C.complete_local&&!C.issue[0]&&!C.uncertain?"LOCAL_EXPECTATIONS_COLLECTED":"INCOMPLETE"'
+assert oldtext in s;s=s.replace(oldtext,newtext)
+needle='trace_json();appendf("}\\n");';assert needle in s
+s=s.replace(needle,'root_binding_json();trace_json();appendf("}\\n");')
+oldtext='if(argc!=4||(wcscmp(argv[1],L"--component")&&wcscmp(argv[1],L"--run")))return 2;component=!wcscmp(argv[1],L"--component");C.formal=!component;'
+newtext='if(argc==4&&!wcscmp(argv[1],L"--component"))component=TRUE;else if(argc==12&&(!wcscmp(argv[1],L"--run")||!wcscmp(argv[1],L"--root-binding-inspect")))RB.inspect=!wcscmp(argv[1],L"--root-binding-inspect");else return 2;C.formal=!component&&!RB.inspect;'
+assert oldtext in s;s=s.replace(oldtext,newtext)
+needle=' if(!CALL(O_SELF_IMAGE,sizeof(C.self_path),0,GetModuleFileNameW(NULL,C.self_path,PATH_CAP)))goto finish;'
+assert needle in s;s=s.replace(needle,' if(!component&&!root_arguments(argc,argv))goto finish;\n'+needle)
+needle=' if(component){if(!jeq(&C.mj,member(&C.mj,0,"schema"),"g2-native-supervisor-component/1"))goto finish;}else if(!formal_proofs())goto finish;'
+replace=''' if(!component&&!root_binding_admit())goto finish;
+ if(RB.inspect){if(!jeq(&C.mj,member(&C.mj,0,"binding_component"),"FIXED_ROOT_Y_S_BINDING_V1")||!boolean_member(&C.mj,0,"binding_component_authorized")){fail("FIXED_BINDING_COMPONENT_AUTHORITY",0);goto finish;}ok=TRUE;goto finish;}
+'''+needle
+assert needle in s;s=s.replace(needle,replace)
+target=P/'native/g2_native_supervisor_v9.c';fresh(target,s.replace('\n','\r\n').encode())
+recipe=(P/'scripts/build_g2_native_supervisor_v8.ps1').read_bytes().replace(b'g2_native_supervisor_v8.c',b'g2_native_supervisor_v9.c').replace(b'G2_NATIVE_SUPERVISOR_BUILD_V8',b'G2_NATIVE_SUPERVISOR_BUILD_V9')
+assert b"'bcrypt.lib'"in recipe;recipe=recipe.replace(b"'bcrypt.lib'",b"'bcrypt.lib','ntdll.lib'")
+fresh(P/'scripts/build_g2_native_supervisor_v9.ps1',recipe)
+fresh(R/'G2_S9_ROOT_BINDING_DIFF_V1.patch',''.join(difflib.unified_diff(old.decode().splitlines(True),target.read_text().splitlines(True),fromfile=str(oldpath),tofile=str(target))).encode())
+out={'schema':'g2-S9-standard-root-binding-source/1','state':'SOURCE_WRITTEN_PENDING_BUILD',
+ 'old':ref(oldpath),'source':ref(target),'new_research_mechanisms':0,
+ 'Root_body_read_repeated_by_S':False,'Root_body_hash_in_same_attempt_required':True,
+ 'new_P_or_Native_runs':0,'full_G4':False,'full_R1_R8':False}
+fresh(R/'G2_S9_ROOT_BINDING_SOURCE_ACTUAL_V1.json',json.dumps(out,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(out['source'],ensure_ascii=True))

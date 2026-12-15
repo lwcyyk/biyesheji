@@ -1,0 +1,50 @@
+$ErrorActionPreference='Stop'
+$root=$PWD.ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Read-Text([string]$n){[IO.File]::ReadAllText((Join-Path $root $n),$enc)}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+function Write-New([string]$n,[byte[]]$b){
+    $f=[IO.FileStream]::new((Join-Path $root $n),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($b,0,$b.Length);$f.Flush($true)}finally{$f.Dispose()}
+}
+$history=Read-Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$i=$history.IndexOf('$runtime=')
+$j=$history.IndexOf('$test=Build ')
+if($i -lt 0 -or $j -le $i){throw 'Compiler extraction'}
+$compiler=$history.Substring($i,$j-$i)
+. ([scriptblock]::Create($compiler))
+$fixtureName='CC02_FOUR_PHASE_OUTER_RAW_PREFIX_FREEZE_FIXTURE_V1.cs.txt'
+$fixture=Build 'CC02RawFreezeWitnessLocalV1' @((Read-Text $fixtureName))
+$outerCompiler=$compiler.Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication').
+    Replace('WithDeterministic($true)','WithDeterministic($true).WithMainTypeName("CC02OuterFormalEntryV1")')
+. ([scriptblock]::Create($outerCompiler))
+$before=(Read-Text 'CC02_FOUR_PHASE_SPLIT_BOOT_HOST_CHAIN_BUILD_V1.json'|ConvertFrom-Json -AsHashtable).outer
+$rx='CC02_SYNTHETIC_SLOT_SUPERVISOR_V25.ps1'
+$receiver=[regex]::Match((Read-Text $rx),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$receiver){throw 'Existing Receiver boundary'}
+function Parts($links){
+    $receiver
+    foreach($n in $links){if($n -cne $rx){Read-Text $n}}
+}
+$control=Build 'CC02FourPhaseOuterFormalEntryCandidateV18' @(Parts $before.linkedSources)
+if((Sha $control) -cne $before.sha256){throw 'Frozen V18 reproducible control'}
+$links=@(foreach($name in $before.linkedSources){
+    $name.Replace('CC02_FOUR_PHASE_OUTER_RAW_CAPTURE_V4.cs.txt','CC02_FOUR_PHASE_OUTER_RAW_CAPTURE_V5.cs.txt').
+        Replace('CC02_FOUR_PHASE_OUTER_COMPACT_RAW_V2.cs.txt','CC02_FOUR_PHASE_OUTER_COMPACT_RAW_V3.cs.txt')
+})
+$next=Build 'CC02FourPhaseOuterFormalEntryCandidateV19' @(Parts $links)
+$leaf='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V19.dll'
+Write-New $leaf $next
+$spec=[Reflection.Assembly]::Load($fixture).GetType('CC02RawFreezeWitness',$true)
+$run=[Func[string,string,string,string]]$spec.GetMethod('Run').CreateDelegate([Func[string,string,string,string]])
+try{$a=$run.Invoke([IO.Path]::Combine($root,$before.build),[IO.Path]::Combine($root,$leaf),[Environment]::ProcessPath)|ConvertFrom-Json -AsHashtable}
+catch{$_.Exception.InnerException.ToString();exit 1}
+$asm=[Reflection.Assembly]::Load($next)
+$a.recordedAt=(Get-Date).ToString('o')
+$a.baselineRebuildExact=$true
+$a.outerCandidate=[ordered]@{build=$leaf;bytes=$next.Length;sha256=(Sha $next);mvid=$asm.ManifestModule.ModuleVersionId.ToString('D');linkedSources=$links}
+$a.fixtureSha=(Get-FileHash -LiteralPath $fixtureName).Hash.ToLowerInvariant()
+$json=($a|ConvertTo-Json -Depth 14 -Compress)+[char]10
+Write-New 'CC02_FOUR_PHASE_OUTER_RAW_PREFIX_FREEZE_ACTUAL_V1.json' ($enc.GetBytes($json))
+$json

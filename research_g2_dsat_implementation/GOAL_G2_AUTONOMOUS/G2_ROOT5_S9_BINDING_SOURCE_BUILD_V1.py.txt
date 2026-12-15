@@ -1,0 +1,86 @@
+"""Wire the existing Root to S9, preserving real full-source and formal gates."""
+from pathlib import Path
+from _sha2 import sha256
+import difflib
+import json
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+P=Path(r'D:\毕业设计\auth-lifecycle')
+def fresh(p,b):
+ with p.open('xb')as f:assert f.write(b)==len(b)
+def ref(p):
+ b=p.read_bytes();return {'path':str(p),'bytes':len(b),'sha256':sha256(b).hexdigest()}
+S9source=ref(P/'native/g2_native_supervisor_v9.c')
+assert S9source['sha256']=='a45e2e02389a965275c0df47102ad12b8faec908435b66fdf4d2bfbe9bbb1d40'
+S9=ref(R/'G2_NATIVE_SUPERVISOR_BUILD_V9/compile02/g2_native_supervisor.exe')
+oldpath=P/'native/g2_native_outer_entry_v4.c';old=oldpath.read_bytes()
+assert sha256(old).hexdigest()=='148b3a32ada31988c4e33f6a403820286b992e60693d179dd71cef318300ded5'
+s=old.decode().replace('\r\n','\n').replace('fixed S8','fixed S9').replace('g2_embedded_S8_entry','g2_embedded_S9_entry').replace('"g2_native_supervisor_v8.c"','"g2_native_supervisor_v9.c"')
+s=s.replace('root_inspect,root_custody_reserved;','root_inspect,root_custody_reserved,root_binding_check;')
+needle='static DWORD root_Y_total,root_Y_active;'
+extra='''
+static HANDLE root_parent_grant,root_job_grant;
+static WorkingSetWitness root_own_ws,root_S_ws;
+#define ROOT_NATIVE_STORAGE_BYTES (NATIVE_STORAGE_BYTES+sizeof(RY)+sizeof(root_created)+sizeof(root_resumed)+sizeof(root_stop)+sizeof(root_safe)+sizeof(root_inspect)+sizeof(root_custody_reserved)+sizeof(root_binding_check)+sizeof(root_S_source)+sizeof(root_S_path)+sizeof(root_S_control)+sizeof(root_S_expected_sha)+sizeof(root_own_sha)+sizeof(root_Y_submitted)+sizeof(root_Y_observed)+sizeof(root_Y_account)+sizeof(root_Y_total)+sizeof(root_Y_active)+sizeof(root_parent_grant)+sizeof(root_job_grant)+sizeof(root_own_ws)+sizeof(root_S_ws))
+'''
+assert needle in s;s=s.replace(needle,needle+extra)
+# Only Root's own two uses change; the included S keeps its own accounting.
+s=s.replace('n<NATIVE_STORAGE_BYTES+1048576','n<ROOT_NATIVE_STORAGE_BYTES+1048576')
+s=s.replace('(unsigned long long)NATIVE_STORAGE_BYTES,root_created','(unsigned long long)ROOT_NATIVE_STORAGE_BYTES,root_created')
+s=s.replace('g2_native_supervisor_v8.exe','g2_native_supervisor_v9.exe').replace('bytes!=254464','bytes!='+str(S9['bytes'])).replace('59ba098b4abd02f64a31c3b0604b17d8a192305336767b2067e3f3e7be14c17f',S9['sha256']).replace('ROOT_FIXED_S8_REFERENCE','ROOT_FIXED_S9_REFERENCE')
+needle='self=reference(&C.mj,ref_index,TRUE,NULL,0);if(!self)return fail("ROOT_SELF_SOURCE_PIN",0);strcpy_s(root_own_sha,65,self->sha);'
+assert needle in s
+s=s.replace(needle,needle+'\n {char observed[49],expected[49];identity_text(self->identity.id,observed);if(!ascii(&C.mj,member(&C.mj,0,"root_immutable_file_id"),expected,49)||strcmp(observed,expected))return fail("ROOT_SELF_PUBLISHER_ID",0);}')
+needle=' for(i=0;i<sizeof(required)/sizeof(required[0]);i++)'
+binding_gate=''' if(root_binding_check){uint64_t starts,native;
+  if(!jeq(&C.mj,member(&C.mj,0,"binding_component"),"FIXED_ROOT_Y_S_BINDING_V1")||!boolean_member(&C.mj,0,"binding_component_authorized")||!jeq(&C.mj,member(&C.mj,0,"binding_component_authorization_basis"),"USER_STANDING_G2_AUTHORIZATION")||!number_member(&C.mj,0,"binding_component_S_starts",&starts)||starts!=1||!number_member(&C.mj,0,"binding_component_P_starts",&native)||native!=0)return fail("ROOT_FIXED_BINDING_COMPONENT_SCOPE",0);
+  return TRUE;
+ }
+'''
+assert s.count(needle)==1;s=s.replace(needle,binding_gate+needle)
+needle=' if(!CALL(ROOT_ASSIGN,0,0,AssignProcessToJobObject(RY,(HANDLE)(LONG_PTR)-1)))goto end;'
+assert needle in s;s=s.replace(needle,needle+'\n if(!set_and_verify_ws((HANDLE)(LONG_PTR)-1,204800,67108864,&root_own_ws))goto end;')
+needle='static BOOL root_start_S(const wchar_t*manifest,const char*sha){'
+grant='''static BOOL root_query_grant(HANDLE source,DWORD rights,HANDLE*out,const char*kind){BOOL ok;
+ *out=NULL;ok=(BOOL)CALL(O_DUPLICATE_HANDLE,0,0,DuplicateHandle((HANDLE)(LONG_PTR)-1,source,(HANDLE)(LONG_PTR)-1,out,rights,TRUE,0));
+ if(*out)hold(*out,kind);if(!ok||!*out){C.uncertain=TRUE;return fail("ROOT_QUERY_GRANT_OWNERSHIP_UNKNOWN",C.last_error);}return TRUE;
+}
+'''
+assert s.count(needle)==1;s=s.replace(needle,grant+needle)
+s=s.replace('HANDLE inherited[3];BOOL member=FALSE;','HANDLE inherited[5];BOOL member=FALSE;')
+needle=' inherited[0]=C.stdin_read;inherited[1]=C.sinks[0].writer;inherited[2]=C.sinks[1].writer;'
+assert needle in s
+s=s.replace(needle,''' if(!root_query_grant((HANDLE)(LONG_PTR)-1,PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,&root_parent_grant,"ROOT_query_wait_grant")||!root_query_grant(RY,JOB_OBJECT_QUERY|SYNCHRONIZE,&root_job_grant,"Y_query_wait_grant"))return FALSE;
+'''+needle+'inherited[3]=root_parent_grant;inherited[4]=root_job_grant;')
+oldcmd='if(swprintf_s(command,4096,L"\\\"%s\\\" --run \\\"%s\\\" %S",root_S_path,manifest,sha)<0)'
+newcmd='if(swprintf_s(command,4096,L"\\\"%s\\\" %s \\\"%s\\\" %S --root-parent %llu --root-job %llu --root-pid %lu --root-created %llu",root_S_path,root_binding_check?L"--root-binding-inspect":L"--run",manifest,sha,(unsigned long long)(ULONG_PTR)root_parent_grant,(unsigned long long)(ULONG_PTR)root_job_grant,C.self.pid,(unsigned long long)C.self.created)<0)'
+assert oldcmd in s;s=s.replace(oldcmd,newcmd)
+needle=' if(!close_held(C.stdin_read)||!close_held(C.stdin_write)||!close_held(C.sinks[0].writer)||!close_held(C.sinks[1].writer))return FALSE;'
+assert needle in s
+s=s.replace(needle,''' if(!set_and_verify_ws(C.process,204800,67108864,&root_S_ws)||!close_held(root_parent_grant)||!close_held(root_job_grant))return FALSE;root_parent_grant=root_job_grant=NULL;
+'''+needle)
+needle='root_inspect?"INSPECT_ONLY_NO_START":root_safe'
+assert needle in s;s=s.replace(needle,'root_binding_check?"ROOT_Y_S_BINDING_INSPECT":root_inspect?"INSPECT_ONLY_NO_START":root_safe')
+needle=' identity_text(root_S_source.id,id);'
+report=''' appendf(",\\"Root_hard_ws\\":[%llu,%llu,%lu,%s],\\"S_hard_ws_before_resume\\":[%llu,%llu,%lu,%s],\\"binding_inspect_only\\":%s,\\"binding_only_pass_before_own_suffix\\":%s",(unsigned long long)root_own_ws.minimum,(unsigned long long)root_own_ws.maximum,root_own_ws.flags,root_own_ws.verified?"true":"false",(unsigned long long)root_S_ws.minimum,(unsigned long long)root_S_ws.maximum,root_S_ws.flags,root_S_ws.verified?"true":"false",root_binding_check?"true":"false",root_binding_check&&root_safe&&C.child.terminal&&C.child.exit==0&&!C.issue[0]&&!C.uncertain?"true":"false");
+'''
+assert s.count(needle)==1;s=s.replace(needle,report+needle)
+needle='if(argc!=4||(wcscmp(argv[1],L"--inspect")&&wcscmp(argv[1],L"--observe")))return 2;root_inspect=!wcscmp(argv[1],L"--inspect");'
+assert needle in s;s=s.replace(needle,'if(argc!=4||(wcscmp(argv[1],L"--inspect")&&wcscmp(argv[1],L"--observe")&&wcscmp(argv[1],L"--binding-inspect")))return 2;root_inspect=!wcscmp(argv[1],L"--inspect");root_binding_check=!wcscmp(argv[1],L"--binding-inspect");')
+s=s.replace('if(ok&&root_Y_total!=6)','if(ok&&root_Y_total!=(root_binding_check?2u:6u))')
+target=P/'native/g2_native_outer_entry_v5.c';fresh(target,s.replace('\n','\r\n').encode())
+recipe=(P/'scripts/build_g2_native_outer_entry_v4.ps1').read_bytes().replace(b'g2_native_outer_entry_v4.c',b'g2_native_outer_entry_v5.c').replace(b'G2_NATIVE_OUTER_ENTRY_BUILD_V4',b'G2_NATIVE_OUTER_ENTRY_BUILD_V5').replace(b'g2_native_supervisor_v8.c',b'g2_native_supervisor_v9.c').replace(b'5434ea5ac59551936fbf4b8118234adc35bc53fbf19e64c95e2191a2576900ab',S9source['sha256'].encode())
+assert b"'bcrypt.lib'"in recipe;recipe=recipe.replace(b"'bcrypt.lib'",b"'bcrypt.lib','ntdll.lib'")
+fresh(P/'scripts/build_g2_native_outer_entry_v5.ps1',recipe)
+fresh(R/'G2_ROOT5_S9_BINDING_DIFF_V1.patch',''.join(difflib.unified_diff(old.decode().splitlines(True),s.splitlines(True),fromfile=str(oldpath),tofile=str(target))).encode())
+out={'schema':'g2-root5-S9-standard-binding-source/1','state':'SOURCE_WRITTEN_PENDING_STATIC_CHECKS',
+ 'Root_source':ref(target),'S9_source':S9source,'S9_binary':S9,
+ 'new_source_body_read_savings':0,'full_source_hashes_retained':True,
+ 'new_readonly_handoff_handles':2,'handle_rights':[0x101000,0x100004],
+ 'formal_proof_flags_changed':False,'new_research_mechanisms':0,
+ 'Root5_production_runs':0,'S9_runs':0,'P2_runs':0,'formal_Native_runs':0}
+fresh(R/'G2_ROOT5_S9_BINDING_SOURCE_ACTUAL_V1.json',json.dumps(out,ensure_ascii=False,indent=2).encode()+b'\n')
+fresh(R/'G2_S9_BUILD_PARAMETER_STOP_V1.json',json.dumps({'state':'EXPECTED_HASH_PARAMETER_REFUSAL_BEFORE_COMPILER',
+ 'supplied_sha256':'f3c7117b774d84979cf26b786e55b05886eff8dfc9ec95105c1d3b7017f15c4c',
+ 'actual_sha256':S9source['sha256'],'compiler_started_for_that_refusal':False,'candidate_executed':False,
+ 'subsequent_build':'compile02 passed with actual source digest'},indent=2).encode()+b'\n')
+print(json.dumps({'Root_source':out['Root_source'],'S9_binary':S9},ensure_ascii=True))

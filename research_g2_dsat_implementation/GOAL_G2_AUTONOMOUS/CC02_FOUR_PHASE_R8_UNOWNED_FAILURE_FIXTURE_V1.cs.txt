@@ -1,0 +1,142 @@
+using System;
+using System.Collections;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading;
+
+public static class CC02UnownedFailureDeadlineFixture
+{
+    const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic;
+    const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+    sealed class SourcePin : FileStream
+    {
+        internal long HoldUntil;
+        internal int CloseEntries;
+        internal long FirstClose;
+        internal long FirstReturn;
+
+        internal SourcePin(string path) : base(path, FileMode.CreateNew, FileAccess.ReadWrite,
+            FileShare.Read, 1, FileOptions.DeleteOnClose) { }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (!disposing) { base.Dispose(false); return; }
+            CloseEntries++;
+            if (CloseEntries == 1) FirstClose = Stopwatch.GetTimestamp();
+            base.Dispose(true);
+            if (CloseEntries != 1) return;
+            while (Stopwatch.GetTimestamp() < HoldUntil) Thread.Sleep(1);
+            FirstReturn = Stopwatch.GetTimestamp();
+        }
+    }
+
+    static void Require(bool condition, string issue)
+    {
+        if (!condition) throw new InvalidOperationException(issue);
+    }
+
+    static object New(Type type, params object[] args) => Activator.CreateInstance(type, Instance, null, args, null);
+    static FieldInfo Field(object owner, string name) => owner.GetType().GetField(name, Instance);
+
+    static object RunOne(Assembly build, string name, bool old)
+    {
+        string prefix = Path.Combine(Path.GetTempPath(), "cc02-r8-unowned-" + Guid.NewGuid().ToString("N"));
+        string firstPath = prefix + "-1.tmp", secondPath = prefix + "-2.tmp";
+        object row;
+        using (var first = new SourcePin(firstPath))
+        using (var second = new SourcePin(secondPath)) {
+            var firstHandle = first.SafeFileHandle;
+            var secondHandle = second.SafeFileHandle;
+            first.WriteByte(7);
+            second.WriteByte(9);
+            var outer = build.GetType("CC02OuterFormalEntryV1", true);
+            var owner = New(outer.GetNestedType("Attempt", BindingFlags.NonPublic));
+            Field(owner, "Stage").SetValue(owner, "OPEN_VERIFIER");
+            var pins = (IList)Field(owner, "Pins").GetValue(owner);
+            pins.Add(first);
+            pins.Add(second);
+            var meter = New(build.GetType("CC02OuterPhysicalPredispatchV1+Meter", true));
+            var close = meter.GetType().GetMethod("Close", Instance);
+            var finish = outer.GetMethod("FinishFailureWithoutMaster", Static);
+            var report = outer.GetMethod("PreflightReport", Static);
+            long frequency = Stopwatch.Frequency;
+            long now = Stopwatch.GetTimestamp();
+            long cutoff = name == "inside" ? now + frequency * 3
+                : name == "close-crossed" ? now + frequency / 3
+                : now - frequency;
+            if (name != "preflight") {
+                var window = New(build.GetType("CC02FourPhaseRunWindowV1", true), cutoff - frequency * 150, frequency);
+                Field(owner, "Window").SetValue(owner, window);
+            }
+            if (name == "close-crossed") first.HoldUntil = cutoff + frequency / 10;
+
+            using var output = new StringWriter();
+            var originalOutput = Console.Out;
+            bool finished;
+            try {
+                Console.SetOut(output);
+                if (old) {
+                    // The original no-master catch calls these same members without a cutoff.
+                    foreach (var file in pins) close.Invoke(meter, new[] { file });
+                    report.Invoke(null, new[] { owner, "FIXTURE_VERIFIER_FAILED" });
+                    finished = true;
+                } else {
+                    finished = (bool)finish.Invoke(null, new[] { owner, meter, "FIXTURE_VERIFIER_FAILED" });
+                }
+            } finally { Console.SetOut(originalOutput); }
+
+            int closes = (int)Field(meter, "Closes").GetValue(meter);
+            string text = output.ToString();
+            bool reportIssued = text.Length > 0;
+            int afterCutoff = name == "preflight" ? 0
+                : (first.FirstClose >= cutoff ? 1 : 0) + (second.FirstClose >= cutoff ? 1 : 0)
+                    + (reportIssued && name == "expired" ? 1 : 0);
+            if (old) {
+                Require(closes == 2 && afterCutoff == 3 && reportIssued && firstHandle.IsClosed && secondHandle.IsClosed,
+                    "V22_BASELINE_EXPIRED_COUNTEREXAMPLE");
+            } else if (name == "expired") {
+                Require(!finished && closes == 0 && !reportIssued && !firstHandle.IsClosed && !secondHandle.IsClosed,
+                    "V23_EXPIRED_OWNERSHIP");
+            } else if (name == "close-crossed") {
+                Require(!finished && closes == 1 && !reportIssued && firstHandle.IsClosed && !secondHandle.IsClosed
+                    && first.FirstClose < cutoff && first.FirstReturn >= cutoff, "V23_CLOSE_CROSSED_BOUNDARY");
+            } else {
+                Require(finished && closes == 2 && reportIssued && firstHandle.IsClosed && secondHandle.IsClosed,
+                    "V23_TIMELY_FAILURE_COMPLETED");
+                using var json = JsonDocument.Parse(text);
+                Require(json.RootElement.GetProperty("issue").GetString() == "FIXTURE_VERIFIER_FAILED"
+                    && json.RootElement.GetProperty("masterAttempts").GetInt32() == 0, "V23_FAILURE_REPORT");
+            }
+            row = new { name, old, closes, reportIssued, afterCutoff, finished,
+                firstClosed = firstHandle.IsClosed, secondClosed = secondHandle.IsClosed,
+                firstCloseStartedBeforeDeadline = first.FirstClose > 0 && first.FirstClose < cutoff,
+                firstCloseReturnedAfterDeadline = first.FirstReturn >= cutoff && first.FirstClose > 0 };
+        }
+        Require(!File.Exists(firstPath) && !File.Exists(secondPath), "FIXTURE_FILE_DISPOSITION");
+        return row;
+    }
+
+    static Assembly Load(string path, string sha)
+    {
+        byte[] bytes = File.ReadAllBytes(path);
+        Require(Convert.ToHexStringLower(SHA256.HashData(bytes)) == sha, "FIXTURE_BUILD_DIGEST");
+        return Assembly.Load(bytes);
+    }
+
+    public static string Run(string oldPath, string oldSha, string newPath, string newSha)
+    {
+        var prior = Load(oldPath, oldSha);
+        var candidate = Load(newPath, newSha);
+        var rows = new[] { RunOne(prior, "expired", true), RunOne(candidate, "inside", false),
+            RunOne(candidate, "preflight", false), RunOne(candidate, "expired", false),
+            RunOne(candidate, "close-crossed", false) };
+        return JsonSerializer.Serialize(new { schema = "cc02-r8-unowned-failure-deadline-actual-v1", rows,
+            baselineCatchSequenceReplayed = true, candidateHelperInvoked = true, productionMainInvoked = false,
+            allTemporaryFilesRemovedAfterObservation = true, formalFourPhaseStarts = 0, remainingFormalFourPhaseRuns = 1,
+            credentialReads = 0, protectedWrites = 0 });
+    }
+}

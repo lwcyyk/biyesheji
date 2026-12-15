@@ -1,0 +1,120 @@
+"""Token-only qualification; no target process, credential or source input read."""
+import ctypes as c
+from ctypes import wintypes as w
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import traceback
+
+ROOT = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+OUT = ROOT / "CC02_FORMAL_CALLER_RESTRICTED_TOKEN_PUBLIC_ACTUAL_V1.json"
+if OUT.exists():
+    raise RuntimeError("RESTRICTED_TOKEN_QUALIFICATION_ALREADY_RECORDED")
+source = ROOT / "CC02_FORMAL_HOST_SOURCE_DRAFT_V9.py.bin"
+raw = source.read_bytes()
+if hashlib.sha256(raw).hexdigest() != "e13fe5c1212dc1556316080729d53a8fdec05edb59e9dda3510174297ab21f37":
+    raise RuntimeError("TOKEN_SOURCE_BINDING")
+spec = importlib.util.spec_from_loader("_cc02_caller_restricted", loader=None, origin=str(source))
+m = importlib.util.module_from_spec(spec)
+m.__file__ = str(source)
+sys.modules[spec.name] = m
+exec(compile(raw, str(source), "exec"), m.__dict__)
+api = m.Win32(m.new_budget())
+adv = c.WinDLL(r"C:\Windows\System32\advapi32.dll", use_last_error=True)
+restrict = adv.CreateRestrictedToken
+restrict.restype = w.BOOL
+restrict.argtypes = (w.HANDLE, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, c.c_void_p,
+                     w.DWORD, c.c_void_p, c.c_void_p)
+parse_sid = adv.ConvertStringSidToSidW
+parse_sid.restype = w.BOOL
+parse_sid.argtypes = (w.LPCWSTR, c.c_void_p)
+lookup = adv.LookupPrivilegeNameW
+lookup.restype = w.BOOL
+lookup.argtypes = (w.LPCWSTR, c.c_void_p, w.LPWSTR, c.c_void_p)
+
+class SidAttributes(c.Structure):
+    _fields_ = [("sid", c.c_void_p), ("attributes", w.DWORD)]
+
+def info(token, kind, maximum):
+    raw = c.create_string_buffer(maximum)
+    used = w.DWORD()
+    api.budget.charge("GetTokenInformation_public_" + str(kind), read=maximum)
+    api.win(api.GetTokenInformation(token.value, kind, raw, maximum, c.byref(used)), "token class")
+    m.need(0 < used.value <= maximum, "PUBLIC_TOKEN_CLASS_BOUND")
+    return raw
+
+def describe(token):
+    data = {str(kind): int.from_bytes(info(token, kind, 4).raw, "little") for kind in (8, 18, 20, 21, 29)}
+    user = info(token, 1, 512)
+    api.budget.charge("public_token_user_sid_and_release", calls=2)
+    data["user_sid"] = api.sid_text(c.c_void_p.from_buffer(user))
+    groups = info(token, 2, 4096)
+    count = int.from_bytes(groups.raw[:4], "little")
+    m.need(count <= 128, "PUBLIC_TOKEN_GROUP_BOUND")
+    data["administrators_group"] = None
+    for index in range(count):
+        item = SidAttributes.from_buffer(groups, 8 + index * c.sizeof(SidAttributes))
+        api.budget.charge("public_group_sid_and_release", calls=2)
+        if api.sid_text(item.sid) == "S-1-5-32-544":
+            data["administrators_group"] = {"attributes": int(item.attributes),
+                "enabled": bool(item.attributes & 4), "deny_only": bool(item.attributes & 16)}
+    privileges = info(token, 3, 4096)
+    count = int.from_bytes(privileges.raw[:4], "little")
+    m.need(count <= 64, "PUBLIC_TOKEN_PRIVILEGE_BOUND")
+    data["privileges"] = []
+    for index in range(count):
+        name = c.create_unicode_buffer(128)
+        length = w.DWORD(128)
+        offset = 4 + 12 * index
+        api.budget.charge("LookupPrivilegeNameW_public", read=256)
+        api.win(lookup(None, c.byref(privileges, offset), name, c.byref(length)), "privilege name")
+        attributes = int.from_bytes(privileges.raw[offset + 8:offset + 12], "little")
+        data["privileges"].append({"name": name.value, "attributes": attributes})
+    return data
+
+result = {"schema": "cc02-caller-restricted-token-public-v1", "rows": [],
+    "formal_starts": 0, "process_creations": 0, "credential_reads": 0, "formal_input_reads": 0,
+    "current_token_privileges_modified": False, "system_configuration_modified": False}
+original = None
+admin_sid = c.c_void_p()
+try:
+    result["administrator"] = m.verified_admin(api, job_free=False)
+    value = w.HANDLE()
+    api.budget.charge("open_caller_restriction_source", calls=2)
+    api.win(api.OpenProcessToken(api.GetCurrentProcess(), 0x0a, c.byref(value)), "caller restriction source")
+    original = m.OwnedHandle(api, value.value, "caller_restriction_source")
+    result["original_token"] = describe(original)
+    api.budget.charge("parse_admin_sid_and_release", calls=2)
+    api.win(parse_sid("S-1-5-32-544", c.byref(admin_sid)), "admin group SID")
+    disabled = SidAttributes(admin_sid, 0)
+    for flags in (1, 4, 5):
+        row = {"flags": flags, "disable_administrators": True}
+        result["rows"].append(row)
+        value = w.HANDLE()
+        api.budget.charge("CreateRestrictedToken_public_" + str(flags))
+        ok = bool(restrict(original.value, flags, 1, c.byref(disabled), 0, None, 0, None, c.byref(value)))
+        error = c.get_last_error()
+        row["winerror"] = 0 if ok else error
+        if not ok:
+            m.need(not value.value, "PUBLIC_RESTRICTED_TOKEN_PARTIAL_REFERENCE")
+            continue
+        with m.OwnedHandle(api, value.value, "restricted_public_" + str(flags)) as restricted:
+            row["actual_token"] = describe(restricted)
+    result["state"] = "TOKEN_OBSERVATIONS_COMPLETE"
+except BaseException:
+    result["state"] = "UNKNOWN"
+    result["traceback"] = traceback.format_exc()
+finally:
+    if original is not None:
+        original.close(tail=True)
+    if admin_sid.value:
+        api.LocalFree(admin_sid)
+result["counter"] = api.budget.snapshot()
+result["retained_ownership"] = bool(api.budget.retained)
+with OUT.open("xb") as file:
+    file.write((json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+    file.flush()
+    os.fsync(file.fileno())

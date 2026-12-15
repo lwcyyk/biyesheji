@@ -1,0 +1,104 @@
+$ErrorActionPreference = 'Stop'
+$root = (Get-Location).ProviderPath
+$encoding = [Text.UTF8Encoding]::new($false, $true)
+$build = Get-Content -Raw -LiteralPath CC02_FOUR_PHASE_R2_EXIT_PIN_SOURCE_BUILD_V1.json | ConvertFrom-Json -AsHashtable
+$binary = [IO.File]::ReadAllBytes((Join-Path $root $build.native.leaf))
+if ([Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($binary)) -cne $build.native.sha256) { throw 'Native source digest' }
+$assembly = [Reflection.Assembly]::Load($binary)
+$nativeType = $assembly.GetType('CC02SyntheticRunner.Native', $true)
+$budgetType = $assembly.GetType('CC02SyntheticRunner.Budget', $true)
+$static = [Reflection.BindingFlags]'Static,NonPublic'
+$open = $nativeType.GetMethod('Open', $static)
+$retained = $nativeType.GetField('readPinsUntilExit', $static)
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class CC02ReadPinRightsFixture
+{
+    [StructLayout(LayoutKind.Explicit,Size=56)]
+    struct ObjectBasic { [FieldOffset(4)] public uint Access; }
+    [DllImport("ntdll.dll",ExactSpelling=true)]
+    static extern int NtQueryObject(SafeFileHandle handle,int kind,out ObjectBasic value,int size,out int written);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetHandleInformation(SafeFileHandle handle,out uint flags);
+    public static uint[] Inspect(SafeFileHandle handle){
+        if(!GetHandleInformation(handle,out uint flags))throw new Win32Exception(Marshal.GetLastWin32Error());
+        int result=NtQueryObject(handle,0,out var basic,56,out int used);
+        if(result!=0||used!=56)throw new InvalidOperationException("ORIGINAL_HANDLE_GRANT");
+        return new[]{flags,basic.Access};
+    }
+}
+'@ -ErrorAction Stop
+$stamp = 'cc02-r2-native-read-pins-' + [Guid]::NewGuid().ToString('N')
+$directory = [IO.Path]::Combine([IO.Path]::GetTempPath(), $stamp)
+if ([IO.Directory]::Exists($directory)) { throw 'Fixture name collision' }
+$null = [IO.Directory]::CreateDirectory($directory)
+$dirs = [Collections.Generic.List[string]]::new()
+$files = [Collections.Generic.List[string]]::new()
+$rows = [Collections.Generic.List[object]]::new()
+$meter = [Activator]::CreateInstance($budgetType, [object[]]@([int]50717, $false))
+$findMeter = [Activator]::CreateInstance($budgetType, [object[]]@([int]50717, $true))
+function Facts([string]$path, [bool]$isDirectory) {
+    [uint32]$access = if ($isDirectory) { 0x20080 } else { 0x20081 }
+    $handle = $open.Invoke($null, [object[]]@($findMeter, $path, $access, [uint32]3, $isDirectory, [uint32]3, $null))
+    try { [CC02SyntheticRunner.Native]::Facts($findMeter,$handle,$path,$isDirectory,$true,$true,$true) }
+    finally { $handle.Dispose() }
+}
+function Add-HandleRow([string]$kind, [string]$path, [int]$slot) {
+    $resource = $retained.GetValue($null)[$slot]
+    $handle = if ($resource -is [IO.FileStream]) { $resource.SafeFileHandle } else { $resource }
+    $facts = [CC02ReadPinRightsFixture]::Inspect($handle)
+    $mutations = 0x000d0116
+    if (($facts[0] -band 1) -ne 0 -or ($facts[1] -band $mutations) -ne 0) { throw 'Source pin is inherited or mutable' }
+    $rows.Add([ordered]@{kind=$kind;slot=$slot;leaf=[IO.Path]::GetFileName($path);access=('0x{0:x8}' -f $facts[1]);inheritable=$false})
+}
+try {
+    foreach ($index in 0..4) {
+        $path = Join-Path $directory ('d'+$index)
+        $null = [IO.Directory]::CreateDirectory($path)
+        $dirs.Add($path)
+        $security=[Security.AccessControl.DirectorySecurity]::new()
+        $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $security.SetSecurityDescriptorSddlForm(('D:P(A;;FA;;;SY)(A;;FA;;;'+$identity.User.Value+')'),
+                [Security.AccessControl.AccessControlSections]::Access)
+        } finally { $identity.Dispose() }
+        [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($path),$security)
+        $facts = Facts $path $true
+        [CC02SyntheticRunner.Native]::PinReadOnlyFolderForProcess($meter,$path,$facts.Id,$facts.Sd)
+        Add-HandleRow 'directory' $path $index
+    }
+    foreach ($index in 0..1) {
+        $path = Join-Path $directory ('f'+$index)
+        $stream = [IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.WriteByte([byte](65+$index)) } finally { $stream.Dispose() }
+        $files.Add($path)
+        $facts = Facts $path $false
+        $digest = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([byte[]]@((65+$index))))
+        $observedId = ''
+        [CC02SyntheticRunner.Native]::PinReadOnlyFileForProcess($meter,$path,1,$digest,($index -eq 0),$facts.Id,[ref]$observedId)
+        if ($observedId -cne $facts.Id) { throw 'Same source identity' }
+        Add-HandleRow 'file' $path ($index+5)
+    }
+    $prior = $meter.Calls
+    $guard = ''
+    try { [CC02SyntheticRunner.Native]::PinReadOnlyFolderForProcess($meter,$dirs[0],'unused','unused') }
+    catch { $guard = $_.Exception.GetBaseException().Message }
+    if ($guard -cne 'EXIT_PIN_LIMIT' -or $meter.Calls -ne $prior -or $meter.TailCalls -ne 0) { throw 'Exit pin cap' }
+} finally {
+    # This fixture releases its local source objects after observing the candidate's slots.
+    foreach ($resource in $retained.GetValue($null)) { if ($null -ne $resource) { $resource.Dispose() } }
+    foreach ($path in $files) { [IO.File]::Delete($path) }
+    foreach ($path in $dirs) { [IO.Directory]::Delete($path,$false) }
+    [IO.Directory]::Delete($directory,$false)
+}
+$out = [ordered]@{schema='cc02-runner-exit-read-pins-native-actual-v1';recordedAt=[DateTimeOffset]::Now.ToString('o')
+    runtime=[Environment]::Version.ToString();nativeSha256=$build.native.sha256;rows=$rows;capIssue=$guard
+    workCalls=$meter.Calls;tailCallsDuringPinAcquisition=$meter.TailCalls;actualApiCalls=$true
+    fixtureResourcesReleasedAfterObservation=(-not [IO.Directory]::Exists($directory));loadedProductionMain=$false
+    formalFourPhaseStarts=0;remainingFormalFourPhaseRuns=1;credentialReads=0;protectedWrites=0}
+$result = [IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_R2_EXIT_PIN_NATIVE_ACTUAL_V2.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try { $result.Write($encoding.GetBytes(($out|ConvertTo-Json -Depth 10 -Compress)+[char]10)); $result.Flush($true) } finally { $result.Dispose() }
+$out | ConvertTo-Json -Depth 10 -Compress

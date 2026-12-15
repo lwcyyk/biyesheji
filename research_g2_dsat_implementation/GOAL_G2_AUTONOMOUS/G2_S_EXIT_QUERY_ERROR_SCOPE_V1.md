@@ -1,0 +1,7 @@
+# S终止查询失败的最小修复边界
+
+当前V5的wait_terminal在WaitForSingleObject返回终止信号后，若GetExitCodeProcess返回FALSE或STILL_ACTIVE，会直接返回FALSE，C.issue保持空；run_subject工作循环因此再次进入wait_terminal。该分支扩大R2的查询次数，原Native错误与原句柄仍可保留，调用数量须按真实循环计价。
+
+本项采用标准Win32返回值检查修复，新增研究机制0。保持V5原字节；从V5派生g2_native_supervisor_v6.c，只在wait_terminal中分开处理GetExitCodeProcess失败、已信号句柄返回STILL_ACTIVE、以及后续进程身份查询失败。前两项调用现有fail，分别留下具名UNKNOWN停点。原trace、原DWORD值、错误码、原进程句柄、独立收尾查询与INCOMPLETE语义继续保留。
+
+其余函数与常量逐字比较；原P、源码入口、Token、Guardian、R/O/I、报告格式、2MiB和32MiB保持。构建后仅进行原函数和原循环的内存故障对照，模拟CALL使用固定返回；正式入口、真实Native、Job与新保护副本发布为0。旧C5证据只适用于未变函数和旧构建已观测事实；V6完整运行资格仍待联合证明。

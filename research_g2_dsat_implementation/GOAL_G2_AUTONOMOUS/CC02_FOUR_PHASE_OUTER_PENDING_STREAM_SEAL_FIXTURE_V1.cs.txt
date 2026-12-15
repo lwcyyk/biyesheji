@@ -1,0 +1,177 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02PendingStreamWitness {
+    const BindingFlags S=BindingFlags.Static|BindingFlags.NonPublic;
+    const BindingFlags I=BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic;
+    const int Annex=89832, Width=8472;
+    delegate bool Valid(ReadOnlySpan<byte> record);
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidOperationException(issue);}
+    static object F(object o,string key)=>o.GetType().GetField(key,I).GetValue(o);
+    static object P(object o,string key)=>o.GetType().GetProperty(key,I).GetValue(o);
+    static long At(int sec)=>Stopwatch.GetTimestamp()+Stopwatch.Frequency*sec;
+    static object New(Type t,params object[] a)=>Activator.CreateInstance(t,I,null,a,null);
+    static byte[] Bytes(int n,int factor){
+        var b=new byte[n];
+        for(int at=0;at<n;at++)b[at]=(byte)(11+at*factor);
+        return b;
+    }
+
+    sealed class Pair : IDisposable {
+        internal readonly NamedPipeServerStream R;
+        internal readonly NamedPipeClientStream W;
+        internal Pair(){
+            string id="cc02-local-pending-sealed-"+Guid.NewGuid().ToString("N");
+            R=new NamedPipeServerStream(id,PipeDirection.In,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,8192,8192);
+            W=new NamedPipeClientStream(".",id,PipeDirection.Out,PipeOptions.Asynchronous);
+            try{
+                var ready=R.WaitForConnectionAsync();
+                W.Connect(4000);
+                ready.WaitAsync(TimeSpan.FromSeconds(4)).GetAwaiter().GetResult();
+            }catch{Dispose();throw;}
+        }
+        public void Dispose(){W.Dispose();R.Dispose();}
+    }
+    static byte[] Read(SafeFileHandle handle,int at,int n){
+        var output=new byte[n];
+        Need(RandomAccess.Read(handle,output,at)==n,"DIAGNOSTIC_MASTER_READ_WIDTH");
+        return output;
+    }
+
+    static (object report,byte[] record) Case(Assembly asm,SafeFileHandle original,int pid,long birth,string mode){
+        bool legacy=mode=="legacy",disable=mode=="unreserved",occupied=mode=="occupied";
+        string path=Path.Combine(Path.GetTempPath(),"cc02-owned-pending-seal-"+Guid.NewGuid().ToString("N"));
+        object row;
+        byte[] originalRecord=null;
+        using(var master=new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,
+            FileOptions.DeleteOnClose|FileOptions.WriteThrough))
+        using(var left=new Pair())
+        using(var right=new Pair()){
+            var actor=asm.GetType("CC02ArmedSourceEnvelopeV4",true);
+            var m=New(actor.GetNestedType("Meter",I),At(8));
+            var target=asm.GetType("CC02OuterMasterTransferV4+Target",true).GetMethod("Bind",S)
+                .Invoke(null,new object[]{m,original,pid});
+            Need((long)F(target,"Created")==birth,"DIAGNOSTIC_ORIGINAL_BIRTH");
+            byte[] scope=Bytes(1038,17),runner=Bytes(7946,53),native=Bytes(50176,71),joint=Bytes(32,73);
+            byte[] scopeSha=SHA256.HashData(scope);
+            var envelope=actor.GetMethod("Arm",S).Invoke(null,new object[]{m,master,new[]{scope,runner,native},
+                new[]{scopeSha,SHA256.HashData(runner),SHA256.HashData(native)},joint,pid,birth});
+            int last=(int)F(envelope,"SourceEnd");
+            byte[] before=Read(master.SafeFileHandle,16384,last-16384);
+            if(occupied){
+                RandomAccess.Write(master.SafeFileHandle,new byte[]{9},Annex+Width-1);
+                master.Flush(true);
+            }
+            var tick=At(2);
+            var raw=asm.GetType("CC02OuterRawCaptureV1",true);
+            var active=raw.GetMethod("Start",S).Invoke(null,new object[]{target,left.R,right.R,tick,null});
+            byte[] a=Bytes(4096,107),b=Bytes(4096,113);
+            left.W.WriteAsync(a).AsTask().WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            right.W.WriteAsync(b).AsTask().WaitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+            bool Ready(string role){
+                var lane=F(active,role);
+                lock(F(lane,"gate"))return (int)F(lane,"count")==4096&&(int)F(lane,"calls")==2;
+            }
+            while(!Ready("output")||!Ready("error")){
+                Need(Stopwatch.GetTimestamp()<tick,"DIAGNOSTIC_READ_NOT_ACTIVE");
+                Task.Delay(3).GetAwaiter().GetResult();
+            }
+            var capture=(Task)raw.GetMethod("ObserveOnceAsync",I).Invoke(active,null);
+            capture.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            var frozen=P(capture,"Result");
+            Need((bool)P(active,"HasPendingReads")&&(bool)F(frozen,"TimedOut"),"REAL_PENDING_FROZEN_BYTES");
+            var terminal=asm.GetType("CC02OuterTerminalWitnessV6",true);
+            var epoch=terminal.GetNestedType("OuterEpoch",I).GetMethod("Capture",S).Invoke(null,new[]{m});
+            long cutoff=At(6);
+            var witness=terminal.GetMethod("BindPrepared",S).Invoke(null,
+                new object[]{master,target,envelope,scopeSha,joint,epoch,At(10)});
+            object budget=New(asm.GetType("CC02OuterExtendedRawV1+Budget",true),
+                legacy||disable?1:11,16688,8216);
+            var parameters=new[]{frozen.GetType(),typeof(long),budget.GetType()};
+            var method=terminal.GetMethod("BeginSeal",I,null,parameters,null);
+            var sealer=method.Invoke(witness,new object[]{frozen,cutoff,budget});
+            var observation=(Task)sealer.GetType().GetMethod("ObserveOnceAsync",I).Invoke(sealer,null);
+            observation.WaitAsync(TimeSpan.FromSeconds(6)).GetAwaiter().GetResult();
+            object result=P(observation,"Result");
+            bool confirmed=(bool)F(result,"Confirmed");
+            bool formalPassed=(bool)F(result,"EvidenceReady");
+            bool terminalObserved=(bool)F(result,"Terminal");
+            int calls=(int)F(result,"ActualCoreCalls"),reads=(int)F(result,"ActualCoreReadRequests"),
+                writes=(int)F(result,"ActualCoreWriteRequests");
+            string issue=(string)F(result,"Issue");
+            string intended=occupied?"OUTER_RAW_EXTENSION_SLOT_OCCUPIED":
+                disable?"OUTER_PENDING_STREAM_R2_UNRESERVED":"OUTER_SUPERVISOR_TERMINAL_UNKNOWN";
+            Need(!formalPassed&&!terminalObserved&&issue==intended&&!original.IsClosed
+                &&(bool)P(active,"HasPendingReads"),"PENDING_SEAL_OUTCOME:"+issue);
+            if(!disable&&!occupied){
+                Need(confirmed&&calls==(legacy?6:16)&&reads==17968&&writes==8472,"ACTUAL_STREAM_COST");
+                originalRecord=Read(master.SafeFileHandle,Annex,Width);
+                var valid=(Valid)asm.GetType("CC02OuterExtendedRawV1",true).GetMethod("Valid",S).CreateDelegate(typeof(Valid));
+                Need(valid(originalRecord)&&originalRecord.AsSpan(280,4096).SequenceEqual(a)&&
+                    originalRecord.AsSpan(4376,4096).SequenceEqual(b)&&
+                    Convert.ToHexString(SHA256.HashData(originalRecord)).ToLowerInvariant()==(string)F(result,"ReceiptSha"),
+                    "ACTUAL_STREAM_EXACT_CODEC_OR_SHA");
+                var altered=(byte[])originalRecord.Clone();
+                altered[280+1792]^=1;
+                Need(!valid(altered),"CORRUPTED_STREAM_BODY_ACCEPTED");
+            }else{
+                Need(!confirmed&&writes==0&&calls==(disable?1:7)&&reads==(disable?0:9496),"STATE_BEFORE_WRITE");
+                byte[] old=Read(master.SafeFileHandle,Annex,Width);
+                Need(old.AsSpan(0,Width-1).IndexOfAnyExcept((byte)0)<0&&old[Width-1]==(occupied?9:0),
+                    "PREEXISTING_ANNEX_CHANGED");
+            }
+            Need(Read(master.SafeFileHandle,16384,last-16384).AsSpan().SequenceEqual(before),"SOURCE_BYTES_CHANGED");
+            string replay=null;
+            try{method.Invoke(witness,new object[]{frozen,cutoff,budget});}
+            catch(TargetInvocationException ex){replay=ex.InnerException.Message;}
+            Need(replay=="OUTER_RECEIPT_ALREADY_ATTEMPTED","DUPLICATE_ANNEX_SEAL");
+            left.W.WriteByte(9);right.W.WriteByte(7);
+            left.W.Dispose();right.W.Dispose();
+            ((Task)P(active,"Settlement")).WaitAsync(TimeSpan.FromSeconds(4)).GetAwaiter().GetResult();
+            row=new{mode,calls,reads,writes,confirmed,issue,terminalObserved,actualOriginalStillActive=true,
+                oldSourcesClear=true,duplicateRejected=true};
+        }
+        Need(!File.Exists(path),"DIAGNOSTIC_MASTER_DISPOSITION");
+        return (row,originalRecord);
+    }
+
+    public static string Run(string earlier,string later,string image){
+        var old=Assembly.LoadFrom(earlier);var next=Assembly.LoadFrom(later);
+        var plan=new ProcessStartInfo(image){UseShellExecute=false,CreateNoWindow=true,
+            RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true};
+        foreach(var arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-Command",
+            "if ([Console]::ReadLine() -ceq 'release') { exit 0 }; exit 23"})plan.ArgumentList.Add(arg);
+        using var child=Process.Start(plan);
+        long birth=child.StartTime.ToFileTimeUtc();
+        using var original=new SafeFileHandle(child.SafeHandle.DangerousGetHandle(),false);
+        var stdout=child.StandardOutput.ReadToEndAsync();
+        var stderr=child.StandardError.ReadToEndAsync();
+        object[] results;
+        try{
+            var (a,ar)=Case(old,original,child.Id,birth,"legacy");
+            var (b,br)=Case(next,original,child.Id,birth,"streaming");
+            Need(ar.AsSpan(0,64).SequenceEqual(br.AsSpan(0,64))&&
+                ar.AsSpan(88,136).SequenceEqual(br.AsSpan(88,136))&&ar.AsSpan(256).SequenceEqual(br.AsSpan(256)),
+                "PENDING_FORMAT_DIFFERS_OUTSIDE_PHYSICAL_ID_AND_HASH");
+            var (c,_)=Case(next,original,child.Id,birth,"occupied");
+            var (d,_)=Case(next,original,child.Id,birth,"unreserved");
+            results=new[]{a,b,c,d};
+        }finally{
+            if(!child.HasExited){child.StandardInput.WriteLine("release");child.StandardInput.Close();}
+            Need(child.WaitForExit(5000),"PUBLIC_ORIGINAL_TERMINAL_UNKNOWN");
+        }
+        Need(child.ExitCode==0&&child.StartTime.ToFileTimeUtc()==birth&&
+            Task.WhenAll(stdout,stderr).Wait(TimeSpan.FromSeconds(4))&&stdout.Result.Length==0&&stderr.Result.Length==0,
+            "PUBLIC_ORIGINAL_TERMINAL_OR_EOF");
+        return JsonSerializer.Serialize(new{schema="cc02-streamed-unknown-annex-real-source-v1",results,
+            knownRawBodyBytes=8192,formatMatchesOutsideIndependentIdentity=true,
+            runtimePid=child.Id,originalTerminal=true,dualEof=true,formalStarts=0,credentialReads=0,protectedWrites=0});
+    }
+}

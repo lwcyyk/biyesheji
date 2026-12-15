@@ -1,0 +1,94 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$read={param($name) [IO.File]::ReadAllText((Join-Path $root $name),$utf8)}
+$baseline=& $read 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$start=$baseline.IndexOf('$runtime=')
+$end=$baseline.IndexOf('$test=Build ')
+if($start -lt 0 -or $end -le $start){throw 'DIR_SYNC_BUILD_BASELINE'}
+. ([scriptblock]::Create($baseline.Substring($start,$end-$start)))
+$probe=@'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class CC02OwnDirectoryFixture
+{
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true,CharSet=CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr attrs,uint creation,uint flags,IntPtr template);
+    public static SafeFileHandle Open(string path,bool sync) {
+        var file=CreateFileW(path,sync?0x40020080U:0x20080U,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+        if(file.IsInvalid){var code=Marshal.GetLastWin32Error();file.Dispose();throw new Win32Exception(code);}
+        return file;
+    }
+}
+'@
+Add-Type -TypeDefinition $probe
+function Need([bool]$valid,[string]$reason){if(!$valid){throw $reason}}
+function Invoke-Sync($Native,$Budget,[string]$mode,[Microsoft.Win32.SafeHandles.SafeFileHandle]$Handle,[string]$Id,[string]$Dacl,[int]$ExpectedCalls,[int]$ExpectedBytes,[bool]$Rejected){
+    $last=$Budget.Calls
+    $lastRead=$Budget.Reads
+    $issue=''
+    try{$Native.GetMethod('SyncFolder').Invoke($null,[object[]]@($Budget,$Handle,$Id,$Dacl))}
+    catch{$issue=$_.Exception.GetBaseException().Message}
+    Need (($Budget.Calls-$last -eq $ExpectedCalls) -and ($Budget.Reads-$lastRead -eq $ExpectedBytes) -and
+        $(if($Rejected){$issue -ceq 'SYNC_FOLDER_PIN'}else{$issue -ceq ''})) "SYNC_CASE_MISMATCH $mode $issue"
+    [ordered]@{mode=$mode;calls=$Budget.Calls-$last;readRequests=$Budget.Reads-$lastRead;issue=$issue}
+}
+$old=Build 'CC02RunnerNativeV23DirectorySyncReference' @((& $read 'CC02_RUNNER_V23_NATIVE.cs.txt'))
+$new=Build 'CC02RunnerNativeV24DirectorySync' @((& $read 'CC02_RUNNER_V24_NATIVE.cs.txt'))
+$baselineAssembly=[Reflection.Assembly]::Load($old)
+$candidateAssembly=[Reflection.Assembly]::Load($new)
+$first=[IO.Path]::Combine([IO.Path]::GetTempPath(),'cc02-dir-sync-public-'+[Guid]::NewGuid().ToString('N'))
+$second=[IO.Path]::Combine([IO.Path]::GetTempPath(),'cc02-dir-sync-public-'+[Guid]::NewGuid().ToString('N'))
+$reference=$pinOld=$pinNew=$untracked=$other=$null
+try {
+    $user=[Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $acl=[Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetAccessRuleProtection($true,$false)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user.User,'FullControl','Allow'))
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-18'),'FullControl','Allow'))
+        $null=[IO.FileSystemAclExtensions]::CreateDirectory($acl,$first)
+        $null=[IO.FileSystemAclExtensions]::CreateDirectory($acl,$second)
+    } finally {$user.Dispose()}
+    $reference=[CC02OwnDirectoryFixture]::Open($first,$false)
+    $untracked=[CC02OwnDirectoryFixture]::Open($first,$true)
+    $other=[CC02OwnDirectoryFixture]::Open($second,$true)
+    $existing=$baselineAssembly.GetType('CC02SyntheticRunner.Native',$true)
+    $revised=$candidateAssembly.GetType('CC02SyntheticRunner.Native',$true)
+    $oldMeter=[Activator]::CreateInstance($baselineAssembly.GetType('CC02SyntheticRunner.Budget',$true),[object[]]@(53713,$false))
+    $newType=$candidateAssembly.GetType('CC02SyntheticRunner.Budget',$true)
+    $newMeter=[Activator]::CreateInstance($newType,[object[]]@(53713,$false))
+    $foreignMeter=[Activator]::CreateInstance($newType,[object[]]@(53713,$false))
+    $facts=$existing.GetMethod('Facts').Invoke($null,[object[]]@($oldMeter,$reference,$first,$true,$true,$true,$true))
+    $pinOld=$existing.GetMethod('PinFolder').Invoke($null,[object[]]@($oldMeter,$first,[string]$facts.Id,[string]$facts.Sd,$true))
+    $pinNew=$revised.GetMethod('PinFolder').Invoke($null,[object[]]@($newMeter,$first,[string]$facts.Id,[string]$facts.Sd,$true))
+    $wrong=('0'*48)
+    $badDacl=('0'*64)
+    $rows=@(
+        (Invoke-Sync $existing $oldMeter 'baseline-original' $pinOld $facts.Id $facts.Sd 3 344 $false)
+        (Invoke-Sync $revised $newMeter 'candidate-original' $pinNew $facts.Id $facts.Sd 2 320 $false)
+        (Invoke-Sync $revised $newMeter 'candidate-same-object-untracked-handle' $untracked $facts.Id $facts.Sd 3 344 $false)
+        (Invoke-Sync $revised $foreignMeter 'candidate-different-meter' $pinNew $facts.Id $facts.Sd 3 344 $false)
+        (Invoke-Sync $revised $newMeter 'candidate-wrong-id' $pinNew $wrong $facts.Sd 0 0 $true)
+        (Invoke-Sync $revised $newMeter 'candidate-descriptor-mismatch' $pinNew $facts.Id $badDacl 1 320 $true)
+        (Invoke-Sync $revised $newMeter 'candidate-other-object' $other $facts.Id $facts.Sd 1 24 $true)
+    )
+} finally {
+    foreach($handle in @($other,$untracked,$pinNew,$pinOld,$reference)){if($null -ne $handle){$handle.Dispose()}}
+    foreach($path in @($second,$first)){if([IO.Directory]::Exists($path)){[IO.Directory]::Delete($path,$false)}}
+}
+$packed=Join-Path $root 'CC02_RUNNER_V24_NATIVE.dll'
+$result=Join-Path $root 'CC02_FOUR_PHASE_DIRECTORY_SYNC_ACTUAL_V1.json'
+function New-Evidence([string]$path,[byte[]]$content){
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($content);$f.Flush($true)}finally{$f.Dispose()}
+}
+$hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($new)).ToLowerInvariant()
+$report=[ordered]@{rows=$rows;dllBytes=$new.Length;dllSha256=$hash;dllMvid=$candidateAssembly.ManifestModule.ModuleVersionId.ToString('D');
+    ownedHandlesClosed=$true;publicDirectoriesRemoved=$true;fourPhaseStarts=0;credentialReads=0;protectedWrites=0}
+$json=$report|ConvertTo-Json -Depth 6 -Compress
+New-Evidence $packed $new
+New-Evidence $result ($utf8.GetBytes($json+[char]10))
+$json

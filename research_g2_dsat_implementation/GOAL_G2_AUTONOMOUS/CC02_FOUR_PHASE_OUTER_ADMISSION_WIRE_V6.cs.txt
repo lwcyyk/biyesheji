@@ -1,0 +1,184 @@
+using System;
+using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+internal static class CC02OuterAdmissionWireV4
+{
+    const int HeaderBytes=256,ScopeMaximum=8192;
+    const int BootstrapBytes=CC02FourPhaseEntryV32.BootstrapBytes,BinderBytes=CC02FourPhaseEntryV32.BinderBytes;
+    const int ProofMaximum=CC02FourPhaseJointAdmissionV1.MaximumProofBytes;
+    internal const int MaximumFrame=HeaderBytes+ScopeMaximum+ProofMaximum+BootstrapBytes+BinderBytes;
+    static ReadOnlySpan<byte> Magic=>"CC02OWR2"u8;
+
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe,out uint pid);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe,out uint pid);
+
+    internal sealed class Meter
+    {
+        public int Calls,ReadRequests,WriteRequests;
+        internal void Charge(long deadline,int read=0,int write=0){
+            Remaining(deadline);Calls++;ReadRequests+=read;WriteRequests+=write;
+        }
+    }
+
+    internal sealed class Material
+    {
+        internal byte[] Scope {get;private set;}
+        internal byte[] Proof {get;private set;}
+        internal byte[] Bootstrap {get;private set;}
+        internal byte[] Binder {get;private set;}
+        internal byte[] MasterFrame {get;private set;}
+        int released;
+
+        // The receiving entry already has the original arrays in its arguments.
+        internal void RelinquishPayload(){
+            Need(Interlocked.Exchange(ref released,1)==0,"OUTER_WIRE_PAYLOAD_RELEASED");
+            Scope=Proof=Bootstrap=Binder=MasterFrame=null;
+        }
+        internal readonly string ScopeSha,ProofSha;
+        internal readonly CC02OuterMasterTransferV4.Adoption Adoption;
+        internal Material(ReadOnlySpan<byte> frame,int scopeLength,int proofLength){
+            byte[] id=frame.Slice(24,24).ToArray(),catalog=frame.Slice(48,32).ToArray();
+            byte[] scopeSha=frame.Slice(80,32).ToArray(),proofSha=frame.Slice(112,32).ToArray();
+            ScopeSha=Convert.ToHexString(scopeSha).ToLowerInvariant();ProofSha=Convert.ToHexString(proofSha).ToLowerInvariant();
+            MasterFrame=frame.Slice(144,CC02OuterMasterTransferV4.FrameBytes).ToArray();
+            Scope=frame.Slice(HeaderBytes,scopeLength).ToArray();
+            Proof=frame.Slice(HeaderBytes+scopeLength,proofLength).ToArray();
+            Bootstrap=frame.Slice(HeaderBytes+scopeLength+proofLength,BootstrapBytes).ToArray();
+            Binder=frame.Slice(HeaderBytes+scopeLength+proofLength+BootstrapBytes,BinderBytes).ToArray();
+            Adoption=new CC02OuterMasterTransferV4.Adoption(id,catalog,scopeSha,proofSha);
+        }
+    }
+
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidOperationException(issue);}
+    static int Remaining(long deadline){
+        long ticks=deadline-Stopwatch.GetTimestamp();
+        if(ticks<=0)throw new TimeoutException("OUTER_WIRE_DEADLINE");
+        return (int)Math.Min(30000,Math.Max(1,ticks*1000/Stopwatch.Frequency));
+    }
+    static int I(ReadOnlySpan<byte> b,int at)=>BinaryPrimitives.ReadInt32LittleEndian(b.Slice(at));
+    static void I(Span<byte> b,int at,int value)=>BinaryPrimitives.WriteInt32LittleEndian(b.Slice(at),value);
+
+    internal static byte[] Pack(byte[] fileId,byte[] catalog,byte[] expectedScope,byte[] expectedProof,byte[] masterFrame,
+        byte[] scope,byte[] proof,byte[] bootstrap,byte[] binder){
+        Need(fileId?.Length==24&&catalog?.Length==32&&expectedScope?.Length==32&&expectedProof?.Length==32&&
+            masterFrame?.Length==CC02OuterMasterTransferV4.FrameBytes&&scope?.Length>0&&scope.Length<=ScopeMaximum&&
+            proof?.Length>0&&proof.Length<=ProofMaximum&&bootstrap?.Length==BootstrapBytes&&binder?.Length==BinderBytes,
+            "OUTER_WIRE_INPUT_WIDTH");
+        Need(CryptographicOperations.FixedTimeEquals(SHA256.HashData(scope),expectedScope)&&
+            CryptographicOperations.FixedTimeEquals(SHA256.HashData(proof),expectedProof),"OUTER_WIRE_SOURCE_DIGEST");
+        var frame=new byte[HeaderBytes+scope.Length+proof.Length+BootstrapBytes+BinderBytes];
+        Magic.CopyTo(frame);I(frame,8,scope.Length);I(frame,12,proof.Length);I(frame,16,BootstrapBytes);I(frame,20,BinderBytes);
+        fileId.CopyTo(frame,24);catalog.CopyTo(frame,48);expectedScope.CopyTo(frame,80);expectedProof.CopyTo(frame,112);
+        masterFrame.CopyTo(frame,144);scope.CopyTo(frame,HeaderBytes);proof.CopyTo(frame,HeaderBytes+scope.Length);
+        bootstrap.CopyTo(frame,HeaderBytes+scope.Length+proof.Length);
+        binder.CopyTo(frame,HeaderBytes+scope.Length+proof.Length+BootstrapBytes);
+        return frame;
+    }
+
+    internal sealed class Sender
+    {
+        int attempted;
+        internal void Send(Meter meter,NamedPipeServerStream pipe,int actualExpectedChild,byte[] frame,long deadline){
+            Need(Interlocked.CompareExchange(ref attempted,1,0)==0,"OUTER_WIRE_SEND_REUSED");
+            Need(actualExpectedChild>0&&actualExpectedChild!=Environment.ProcessId&&frame?.Length>=HeaderBytes&&
+                frame.Length<=MaximumFrame&&pipe.IsConnected,"OUTER_WIRE_SEND_SCOPE");
+            meter.Charge(deadline,read:4);
+            if(!GetNamedPipeClientProcessId(pipe.SafePipeHandle,out uint actual))throw new Win32Exception(Marshal.GetLastWin32Error());
+            Need(actual==(uint)actualExpectedChild,"OUTER_WIRE_WRONG_CLIENT");
+            using var timer=new CancellationTokenSource(Remaining(deadline));
+            meter.Charge(deadline,write:frame.Length);
+            pipe.WriteAsync(frame,0,frame.Length,timer.Token).GetAwaiter().GetResult();
+            Remaining(deadline);
+        }
+    }
+
+    internal interface IReceiver
+    {
+        Material Receive(Meter meter,long deadline);
+    }
+
+    internal sealed class Receiver : IReceiver
+    {
+        readonly NamedPipeClientStream pipe;
+        readonly int qualifiedOuterPid;
+        int attempted;
+
+        // Only the already-authorized outer launch contract supplies the expected server PID.
+        internal Receiver(NamedPipeClientStream pipe,int qualifiedOuterPid){this.pipe=pipe;this.qualifiedOuterPid=qualifiedOuterPid;}
+
+        public Material Receive(Meter meter,long deadline){
+            Need(Interlocked.CompareExchange(ref attempted,1,0)==0,"OUTER_WIRE_RECEIVE_REUSED");
+            Need(pipe!=null&&pipe.IsConnected&&qualifiedOuterPid>0&&qualifiedOuterPid!=Environment.ProcessId,"OUTER_WIRE_RECEIVE_SCOPE");
+            meter.Charge(deadline,read:4);
+            if(!GetNamedPipeServerProcessId(pipe.SafePipeHandle,out uint actual))throw new Win32Exception(Marshal.GetLastWin32Error());
+            Need(actual==(uint)qualifiedOuterPid,"OUTER_WIRE_WRONG_SERVER");
+            var data=new byte[MaximumFrame+1];
+            using var timer=new CancellationTokenSource(Remaining(deadline));
+            meter.Charge(deadline,read:data.Length);
+            int count=pipe.ReadAsync(data,0,data.Length,timer.Token).GetAwaiter().GetResult();
+            Remaining(deadline);
+            Need(count>=HeaderBytes&&count<=MaximumFrame&&pipe.IsMessageComplete,"OUTER_WIRE_MESSAGE_BOUNDARY");
+            return Decode(data.AsSpan(0,count));
+        }
+    }
+    static Material Decode(ReadOnlySpan<byte> frame) {
+        Need(frame.Length>=HeaderBytes&&frame.Length<=MaximumFrame,"OUTER_WIRE_MESSAGE_BOUNDARY");
+            Need(frame.Slice(0,8).SequenceEqual(Magic),"OUTER_WIRE_VERSION");
+            int scope=I(frame,8),proof=I(frame,12);
+            Need(scope>0&&scope<=ScopeMaximum&&proof>0&&proof<=ProofMaximum&&I(frame,16)==BootstrapBytes&&I(frame,20)==BinderBytes&&
+                frame.Length==HeaderBytes+scope+proof+BootstrapBytes+BinderBytes,"OUTER_WIRE_FRAME_WIDTH");
+            Need(CryptographicOperations.FixedTimeEquals(SHA256.HashData(frame.Slice(HeaderBytes,scope)),frame.Slice(80,32))&&
+                CryptographicOperations.FixedTimeEquals(SHA256.HashData(frame.Slice(HeaderBytes+scope,proof)),frame.Slice(112,32)),
+                "OUTER_WIRE_SOURCE_DIGEST");
+            return new Material(frame,scope,proof);
+    }
+
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern IntPtr GetStdHandle(int which);
+    [DllImport("kernel32.dll",EntryPoint="GetNamedPipeServerProcessId",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetInheritedPipeServerId(SafeFileHandle inherited,out uint pid);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool ReadFile(SafeFileHandle inherited,[Out]byte[] data,int length,out int got,IntPtr overlapped);
+
+    internal sealed class InheritedReceiver : IReceiver
+    {
+        readonly int qualifiedOuterPid;
+        int attempted;
+        internal IntPtr VerifiedOutput {get;private set;}
+        internal InheritedReceiver(int qualifiedOuterPid){this.qualifiedOuterPid=qualifiedOuterPid;}
+
+        // The original creator must successfully queue the one complete message before resuming this process.
+        // Keep STDOUT open: it remains the forward evidence lane after this single reverse read.
+        public Material Receive(Meter meter,long deadline){
+            Need(Interlocked.CompareExchange(ref attempted,1,0)==0,"OUTER_WIRE_RECEIVE_REUSED");
+            Need(qualifiedOuterPid>0&&qualifiedOuterPid!=Environment.ProcessId,"OUTER_WIRE_RECEIVE_SCOPE");
+            meter.Charge(deadline);
+            IntPtr raw=GetStdHandle(-11);
+            using var output=new SafeFileHandle(raw,false);
+            Need(!output.IsInvalid,"OUTER_WIRE_STDOUT_HANDLE");
+            meter.Charge(deadline,read:4);
+            if(!GetInheritedPipeServerId(output,out uint actual))throw new Win32Exception(Marshal.GetLastWin32Error());
+            Need(actual==(uint)qualifiedOuterPid,"OUTER_WIRE_WRONG_SERVER");
+            VerifiedOutput=raw;
+            var data=new byte[MaximumFrame];
+            meter.Charge(deadline,read:data.Length);
+            if(!ReadFile(output,data,data.Length,out int got,IntPtr.Zero)){
+                int error=Marshal.GetLastWin32Error();
+                if(error==234)throw new InvalidOperationException("OUTER_WIRE_MESSAGE_BOUNDARY");
+                throw new Win32Exception(error);
+            }
+            Remaining(deadline);
+            return Decode(data.AsSpan(0,got));
+        }
+    }
+}

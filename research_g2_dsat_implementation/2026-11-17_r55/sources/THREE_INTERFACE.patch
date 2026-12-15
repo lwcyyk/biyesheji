@@ -1,0 +1,117 @@
+--- R54_frozen/test_r51_driver_main_fault_contract.py
++++ R55/test_r51_driver_main_fault_contract.py
+@@ -131,10 +131,49 @@
+     return [test + "/" + suffix for test, suffixes in CASE_VARIANTS for suffix in suffixes]
+ 
+ 
+-def checked_path(value, exists=True):
+-    path = Path(value)
+-    require(path.is_absolute() and not str(path).startswith("\\\\"), "ABSOLUTE_LOCAL_PATH")
+-    require(all(":" not in part for part in path.parts[1:]), "PATH_STREAM_REJECTED")
++def checked_path(value, exists=True, *, access="metadata"):
++    spelling = os.fspath(value)
++    if not isinstance(spelling, str):
++        raise TypeError("path must be str or os.PathLike[str]")
++    spelling = spelling.replace("/", "\\")
++    require(spelling and "\x00" not in spelling and not spelling.startswith("\\\\"),
++            "ABSOLUTE_LOCAL_PATH")
++    drive, tail = os.path.splitdrive(spelling)
++    require(len(drive) == 2 and drive[1] == ":" and drive[0].lower() in "abcdefghijklmnopqrstuvwxyz"
++            and tail.startswith("\\"), "ABSOLUTE_LOCAL_PATH")
++    parts = tail.split("\\")
++    # Inspect raw components before normpath can remove a traversal component.
++    require(all(part != ".." for part in parts), "PATH_TRAVERSAL_REJECTED")
++    require(all(":" not in part for part in parts), "PATH_STREAM_REJECTED")
++    for part in parts:
++        if not part or part == ".":
++            continue
++        require(not part.endswith((".", " "))
++                and all(ord(char) >= 32 and char not in '<>"|?*' for char in part),
++                "AMBIGUOUS_WIN32_COMPONENT")
++        stem = part.split(".", 1)[0].rstrip(" ").upper()
++        require(stem not in ("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$")
++                and not (stem[:3] in ("COM", "LPT") and stem[3:] in "0123456789¹²³"
++                         and len(stem[3:]) == 1), "DEVICE_PATH_REJECTED")
++    # Preserve case spelling used by the existing catalogue/audit callers.
++    path = Path(os.path.normpath(spelling))
++    require(path.is_absolute(), "ABSOLUTE_LOCAL_PATH")
++    require(access in ("metadata", "input", "policy"), "PATH_ACCESS_CLASS")
++    anchor = None
++    if access == "policy":
++        anchor = Path(os.path.normpath(RESEARCH))
++        require(path.parent.is_relative_to(anchor) and path.suffix == ".json", "POLICY_SCOPE")
++    elif access == "input":
++        for candidate in (Path(os.path.normpath(RESEARCH)), Path(PYTHON).parent):
++            if path.is_relative_to(candidate):
++                anchor = candidate
++                break
++        fixed = str(path) in (SELF, DRIVER, RUNNER, SUPERVISOR, PYTHON)
++        system = Path(r"C:\Windows\System32")
++        if anchor is None and path.is_relative_to(system) and path.suffix.lower() == ".dll":
++            anchor = system
++        require(anchor is not None or fixed, "PUBLIC_INPUT_PATH_SCOPE")
++    # Scope rejection precedes all filesystem probes as well as content opens.
+     for item in reversed((path, *path.parents)):
+         if not io_call("exists", item.exists):
+             require(not exists and item in (path, path.parent), "PATH_PARENT_MISSING")
+@@ -142,20 +181,32 @@
+         info = io_call("lstat", item.lstat)
+         require(not stat.S_ISLNK(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & 0x400),
+                 "REPARSE_PATH_REJECTED")
++        if anchor is not None and item == anchor and str(item) != str(anchor):
++            expected = io_call("lstat", anchor.lstat)
++            require(stat.S_ISDIR(expected.st_mode) and not stat.S_ISLNK(expected.st_mode)
++                    and not (getattr(expected, "st_file_attributes", 0) & 0x400)
++                    and info.st_ino != 0 and expected.st_ino != 0
++                    and (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino),
++                    "PATH_ROOT_ALIAS_UNCONFIRMED")
+     return path
+ 
+ 
+ def read_bytes(path, maximum=2097152):
+-    path = checked_path(path)
+-    allowed = (path.is_relative_to(Path(RESEARCH)) or str(path) in (SELF, DRIVER, RUNNER, SUPERVISOR, PYTHON)
+-               or path.is_relative_to(Path(PYTHON).parent)
+-               or (path.is_relative_to(Path(r"C:\Windows\System32")) and path.suffix.lower() == ".dll"))
+-    require(allowed, "PUBLIC_INPUT_PATH_SCOPE")
++    require(type(maximum) is int and 0 <= maximum <= 33554432, "INPUT_FILE_SCOPE")
++    path = checked_path(path, access="input")
+     before = io_call("stat", path.stat)
+-    require(stat.S_ISREG(before.st_mode) and before.st_size <= maximum, "INPUT_FILE_SCOPE")
++    require(stat.S_ISREG(before.st_mode) and 0 <= before.st_size <= maximum, "INPUT_FILE_SCOPE")
++    remaining = 33554432 - PRE_IO["read_bytes"]
++    require(remaining >= 0 and before.st_size <= remaining, "INPUT_READ_GUARD")
++    # Keep the existing counter ceilings; retain room for open/read/close/stat.
++    require(PRE_IO["calls"] + 4 <= 10000, "EXPLICIT_IO_CEILING")
++    if ACTIVE_BUDGET is not None:
++        ACTIVE_BUDGET.io_admit("read.open")
++        require(ACTIVE_BUDGET.used["io"] + 4 <= ACTIVE_BUDGET.limits["io"],
++                "RESOURCE_BUDGET_EXCEEDED")
+     stream = io_call("read.open", path.open, "rb", buffering=0)
+     try:
+-        data = io_call("read", stream.read, maximum + 1)
++        data = io_call("read", stream.read, min(maximum + 1, remaining))
+     finally:
+         io_call("read.close", stream.close)
+     PRE_IO["read_bytes"] += len(data)
+@@ -211,8 +262,10 @@
+ 
+ 
+ def validate_policy(policy_path, mode):
+-    path = checked_path(policy_path)
+-    require(path.parent.is_relative_to(Path(RESEARCH)) and path.suffix == ".json", "POLICY_SCOPE")
++    require(mode in ("launcher", "worker"), "MODE")
++    path = checked_path(policy_path, access="policy")
++    # This is the existing bounded public-control bootstrap read. Schema and
++    # execution approval remain later gates, not substitutes for path admission.
+     raw = read_bytes(path)
+     policy = json.loads(raw)
+     require(policy.get("schema") == "r53-local-main-execution/1", "POLICY_SCHEMA")
+@@ -322,7 +375,6 @@
+                     for owner in ("launcher", "worker"))
+                 and sum(allocations[o][key] for o in ("launcher", "worker")) <= ceiling,
+                 "JOINT_ALLOCATION_UNPROVED")
+-    require(mode in ("launcher", "worker"), "MODE")
+     policy.update(_path=str(path), _hash=hashlib.sha256(raw).hexdigest(), _body_hash=body_hash,
+                   _inputs=inputs, _host=host, _runtime=runtime_lock, _capacity=capacity)
+     return policy

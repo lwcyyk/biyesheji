@@ -1,0 +1,75 @@
+"""Enumerate source-call paths for the fixed Native.good() OSError family."""
+from pathlib import Path
+from _sha2 import sha256
+import ast,json
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+SOURCE=Path(r'D:\G2-CC02-FormalHostCode-V1\g2_native_job_zip_control_v4.py')
+raw=SOURCE.read_bytes();assert sha256(raw).hexdigest()=='1fe50eff7c8f3c1885576f26c49cd8075982b208a4f4469d84d37cf4261e6795'
+tree=ast.parse(raw);symbols={};classes={}
+for n in tree.body:
+ if isinstance(n,ast.FunctionDef):symbols[n.name]=(None,n)
+ elif isinstance(n,ast.ClassDef):
+  classes[n.name]={x.name for x in n.body if isinstance(x,ast.FunctionDef)}
+  for x in n.body:
+   if isinstance(x,ast.FunctionDef):symbols[n.name+'.'+x.name]=(n.name,x)
+aliases={'native':'Native','bus':'Bus','meter':'Meter','writer':'Evidence','evidence':'Evidence','ctypes':'_DirectMemory'}
+def receiver(n,owner):
+ if isinstance(n,ast.Name):return owner if n.id=='self'else aliases.get(n.id)
+ if isinstance(n,ast.Attribute):
+  if n.attr=='native':return'Native'
+  if n.attr=='meter':return'Meter'
+  if n.attr=='evidence':return'Evidence'
+ return None
+edges=[];unresolved=[]
+def body_calls(owner,body):
+ class Scan(ast.NodeVisitor):
+  def visit_FunctionDef(self,n):pass
+  def visit_AsyncFunctionDef(self,n):pass
+  def visit_ClassDef(self,n):pass
+  def visit_Call(self,n):
+   target=None
+   if isinstance(n.func,ast.Name):
+    if n.func.id in symbols:target=n.func.id
+    elif n.func.id in classes and n.func.id+'.__init__'in symbols:target=n.func.id+'.__init__'
+   elif isinstance(n.func,ast.Attribute):
+    kind=receiver(n.func.value,owner)
+    if kind and kind+'.'+n.func.attr in symbols:target=kind+'.'+n.func.attr
+   if target:
+    edges.append(dict(caller=current,callee=target,line=n.lineno,end_line=n.end_lineno,col=n.col_offset,end_col=n.end_col_offset))
+   elif isinstance(n.func,ast.Attribute)and n.func.attr=='good':unresolved.append(dict(caller=current,line=n.lineno,expression=ast.unparse(n.func)))
+   self.generic_visit(n)
+ for n in body:Scan().visit(n)
+for current,(owner,node)in symbols.items():body_calls(owner,node.body)
+assert not unresolved
+good_sites=sum(isinstance(n,ast.Call)and isinstance(n.func,ast.Attribute)and n.func.attr=='good'for n in ast.walk(tree))
+assert sum(e['callee']=='Native.good'for e in edges)==good_sites
+# Source controller handler catches the main try, after SourceLock confirmation.
+controller=symbols['controller'][1]
+tries=[n for n in controller.body if isinstance(n,ast.Try)and any(isinstance(x,ast.Assign)and any(isinstance(t,ast.Name)and t.id=='failure'for t in x.targets)for h in n.handlers for x in h.body)]
+assert len(tries)==1
+main_try=tries[0]
+controller_main_edges=[e for e in edges if e['caller']=='controller'and main_try.body[0].lineno<=e['line']<=main_try.body[-1].end_lineno]
+adj={}
+for e in edges:adj.setdefault(e['caller'],[]).append(e)
+paths=[]
+def visit(node,chain,seen,root):
+ if node=='Native.good':paths.append(dict(root=root,edges=chain,functions=[root]+[x['callee']for x in chain]));return
+ if node in seen:return
+ for edge in controller_main_edges if node=='controller'else adj.get(node,()):
+  visit(edge['callee'],chain+[edge],seen|{node},root)
+for root in ('controller','cleanup','Native.request_stop'):
+ visit(root,[],set(),root)
+assert paths and max(len(x['functions'])for x in paths)<=12
+apis=ast.literal_eval(next(n.value for n in tree.body if isinstance(n,ast.Assign)and any(isinstance(t,ast.Name)and t.id=='PLATFORM_API_NAMES'for t in n.targets)))
+for i,path in enumerate(paths):path['case_id']='stack_'+str(i).zfill(3)
+result=dict(schema='g2-fixed-good-error-callsite-paths/1',state='SOURCE_PATHS_FOR_GOOD_OSERROR_ONLY',
+ source=dict(path=str(SOURCE),bytes=len(raw),sha256=sha256(raw).hexdigest()),
+ good_call_sites=good_sites,paths=paths,max_frames=max(len(x['functions'])for x in paths),longest_native_api=max(apis,key=len),
+ controller_catch_try_lines=[main_try.lineno,main_try.end_lineno],
+ graph_edges=edges,
+ scope='Native.good raises OSError after self.call returned; no Python callbacks remain on that error stack. Implicit methods, exceptions inside call(), reader and arbitrary builtin errors remain separate.',
+ original_driver_imports_or_executions=0,original_Native_instance_runs=0,formal_Native_starts=0,
+ full_failure_envelope=False,new_research_mechanisms=0)
+b=json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n'
+with(R/'G2_GOOD_STACK_PLAN_ACTUAL_V1.json').open('xb')as f:assert f.write(b)==len(b)
+print(json.dumps(dict(state=result['state'],call_sites=good_sites,paths=len(paths),max_frames=result['max_frames'])))

@@ -1,0 +1,109 @@
+from _sha2 import sha256 as fixture_sha256
+
+packet = sys.stdin.buffer.readline(65537)
+require(len(packet) <= 65536 and packet.endswith(b"\n"), "FIXTURE_PACKET_CAP")
+request = target.json.loads(packet)
+backend = target._DIRECT_COMPONENTS["backend"]
+native_indices = {n: i for i, n in enumerate(backend.API_NAMES)}
+local_counts = {"identity_calls": 0, "metadata_requests": 0, "unpinned_body_requests": 0,
+                "full_reads": 0, "authority_read_requests": 0}
+
+
+def call_fixture(name, *args, read=0, identity=False):
+    frame = backend.Frame()
+    backend.invoke(frame, native_indices[name], args)
+    result = frame.snapshot()
+    require(result["stage"] == 2, "FIXTURE_NATIVE_RETURN")
+    frame.ack()
+    if identity:
+        local_counts["identity_calls"] += 1
+    local_counts["metadata_requests"] += read
+    return result["raw_return"]
+
+
+def get_birth(handle):
+    times = [bytearray(8) for _ in range(4)]
+    pid = call_fixture("GetProcessId", handle, identity=True)
+    require(pid > 0 and call_fixture("GetProcessTimes", handle, *times, read=32, identity=True) == 1
+            and call_fixture("WaitForSingleObject", handle, 0, identity=True) == 258 and not any(times[1]),
+            "FIXTURE_PROCESS_ORIGINAL_LIVE")
+    return {"pid": pid, "created": str(int.from_bytes(times[0], "little"))}
+
+
+def same_instances():
+    return {"holder": get_birth(request["holder_handle"]), "recipient": get_birth(own)}
+
+
+def physical(handle):
+    value, standard = bytearray(24), bytearray(24)
+    require(call_fixture("GetFileInformationByHandleEx", handle, 18, value, 24, read=24) == 1
+            and call_fixture("GetFileInformationByHandleEx", handle, 1, standard, 24, read=24) == 1,
+            "FIXTURE_FILE_INFORMATION")
+    require(not any(standard[20:22]), "FIXTURE_REGULAR_FILE")
+    return f'{int.from_bytes(value[:8], "little"):016x}' + value[8:].hex(), int.from_bytes(standard[8:16], "little")
+
+
+def read_uncopied(row):
+    native = globals_for_loader['_winapi']
+    handle = native.CreateFile(row["path"], 0x80000080, 1, 0, 3, 0x00200000, 0)
+    try:
+        before = physical(handle)
+        require(before == (row["identity"], row["bytes"]), "FIXTURE_CATALOGUE_ORIGINAL")
+        left = row["bytes"]
+        sha = fixture_sha256()
+        while left:
+            size = min(left, 65536)
+            body, status = native.ReadFile(handle, size)
+            local_counts["unpinned_body_requests"] += size
+            require(status == 0 and len(body) == size, "FIXTURE_SHORT_BODY")
+            sha.update(body)
+            left -= size
+        local_counts["unpinned_body_requests"] += 1
+        body, status = native.ReadFile(handle, 1)
+        require(status in (0, 38) and body == b"" and sha.hexdigest() == row["sha256"]
+                and physical(handle) == before, "FIXTURE_ORIGINAL_CONTENT")
+        local_counts["full_reads"] += 1
+    finally:
+        native.CloseHandle(handle)
+
+
+def authority_frame():
+    native = globals_for_loader['_winapi']
+    require(get_birth(request["issuer_original"]) == request["issuer"], "FIXTURE_ISSUER_BEFORE_FRAME")
+    local_counts["authority_read_requests"] += 4097
+    raw, status = native.ReadFile(request["authority_reader"], 4097)
+    require(status == 0 and 0 < len(raw) <= 4096 and raw.endswith(b"\n"), "FIXTURE_ISSUER_FRAME_WIDTH")
+    data = target.json.loads(raw)
+    require(get_birth(request["issuer_original"]) == request["issuer"] and data["issuer"] == request["issuer"],
+            "FIXTURE_ISSUER_AFTER_FRAME")
+    native.CloseHandle(request["authority_reader"])
+    return data
+
+
+own = call_fixture("GetCurrentProcess")
+grant = authority_frame()
+accepted = grant["state"] == "FIXTURE_SCOPE_AUTHORIZED"
+catalogue_proof = None
+if accepted:
+    body = request["catalogue_wire"].encode("ascii")
+    certificate = request["certificate"]
+    require(len(body) == certificate["bytes"] and fixture_sha256(body).hexdigest() == certificate["sha256"],
+            "FIXTURE_CERTIFICATE_BYTES")
+    offer = request["offer"].encode("ascii")
+    catalogue = SharedRuntimeCatalogue(role=role, expected_attempt=request["attempt"], offer_bytes=offer,
+        approved_offer_sha256=grant["offer_sha256"], observe_originals=same_instances,
+        verify_live_images=lambda: observe_shared_images(backend, target.os.path, request["shared_sources"]))
+    catalogue.read_catalogue(role, certificate, target.json.loads(body), read_uncopied)
+    catalogue.before_success_receipt()
+    catalogue_proof = catalogue.state
+else:
+    require(grant["state"] == "FIXTURE_RECIPIENT_ORIGINAL_REJECTED", "FIXTURE_ISSUER_REJECTION_SCOPE")
+    require(local_counts["full_reads"] == local_counts["unpinned_body_requests"] == 0, "FIXTURE_REJECTED_READS")
+
+for inherited_row in request["shared_sources"]:
+    globals_for_loader['_winapi'].CloseHandle(inherited_row["handle"])
+globals_for_loader['_winapi'].CloseHandle(request["holder_handle"])
+globals_for_loader['_winapi'].CloseHandle(request["issuer_original"])
+joined = {"state": catalogue_proof if accepted else grant["state"], "accepted": accepted,
+          "local_counters": local_counts, "issuer_digest": grant.get("offer_sha256"),
+          "copied_handles_closed": len(request["shared_sources"]) + 3}

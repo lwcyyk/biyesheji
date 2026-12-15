@@ -1,0 +1,56 @@
+"""Pin current CRT buffer dataflow; distinguish measured and conditional bounds."""
+from pathlib import Path
+from _sha2 import sha256
+import ast,io,json,math,struct,subprocess,tokenize
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+SDK=Path(r'C:\Program Files (x86)\Windows Kits\10\Source\10.0.26100.0\ucrt')
+DLL=Path(r'C:\Windows\System32\ucrtbase.dll')
+DUMP=Path(r'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\dumpbin.exe')
+def fresh(p,b):
+ with p.open('xb')as f:assert f.write(b)==len(b)
+def ref(p):
+ b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+checks=[]
+def check(n,v):checks.append(dict(name=n,state='PASS'if v else'FAIL'));assert v,n
+raw=DLL.read_bytes();check('CURRENT_DLL_FULL_SHA',len(raw)==1399656 and sha256(raw).hexdigest()=='dedb7611e1abc1ff3852dcac3d4c93a048d729e25b061973b9969f22698f14ca')
+pe=struct.unpack_from('<I',raw,0x3c)[0];machine,count=struct.unpack_from('<HH',raw,pe+4);opt=pe+24;optional=struct.unpack_from('<H',raw,pe+20)[0]
+check('CURRENT_DLL_X64_PE32PLUS',machine==0x8664 and struct.unpack_from('<H',raw,opt)[0]==0x20b)
+imagebase=struct.unpack_from('<Q',raw,opt+24)[0];sections=[]
+for i in range(count):
+ offset=opt+optional+40*i;vs,va,rs,rp=struct.unpack_from('<IIII',raw,offset+8);sections.append((va,max(vs,rs),rp))
+def at(rva,n):
+ va,size,rp=next(x for x in sections if x[0]<=rva<x[0]+x[1]);return raw[rp+rva-va:rp+rva-va+n]
+def relative(rva):return rva+5+struct.unpack('<i',at(rva+1,4))[0]
+check('BUFFER_SUCCESS4096_IMMEDIATE',at(0x7cd5,5)==bytes.fromhex('bf00100000'))
+check('BUFFER_WRITE_SIZE_SUCCESS',at(0x7cfd,3)==bytes.fromhex('897b20'))
+check('BUFFER_FAILURE2_IMMEDIATE',at(0x7d22,5)==bytes.fromhex('bf02000000'))
+check('BUFFER_FAILURE_USES_SAME_SIZE_STORE',at(0x7d2b,2)==bytes.fromhex('ebd0'))
+check('GETC_EXPORT_TO_FGETC',at(0x810a0,1)==b'\xe9'and relative(0x810a0)==0x8010)
+check('FGETC_EXHAUSTION_TO_REFILL',at(0x80f3,1)==b'\xe8'and relative(0x80f3)==0x81d0)
+check('REFILL_TO_EXACT_ALLOCATOR',at(0x822d,1)==b'\xe8'and relative(0x822d)==0x7cc8)
+check('REFILL_LOADS_FILE_BUFSIZE',at(0x8239,3)==bytes.fromhex('8b7b20'))
+check('REFILL_PASSES_BUFSIZE_AS_READ_COUNT',at(0x8244,3)==bytes.fromhex('448bc7')and at(0x824c,1)==b'\xe8'and relative(0x824c)==0x7b70)
+paths=[SDK/'inc/corecrt_internal_lowio.h',SDK/'stdio/_getbuf.cpp',SDK/'stdio/_filbuf.cpp',SDK/'stdio/fdopen.cpp',SDK/'lowio/read.cpp']
+texts={p.name:p.read_text(encoding='utf-8-sig')for p in paths}
+check('SDK_DEFAULT4096', '#define _INTERNAL_BUFSIZ    4096'in texts['corecrt_internal_lowio.h'])
+check('SDK_FAILURE2', 'stream->_bufsiz = 2;'in texts['_getbuf.cpp'])
+check('SDK_READ_COUNT_FILE_BUFSIZE','_read(_fileno(stream.public_stream()), stream->_base, stream->_bufsiz)'in texts['_filbuf.cpp'])
+check('SDK_FDOPEN_PRESERVES_EXISTING_LOWIO_MODE','stream.set_flags(parsed_mode._stdio_mode);'in texts['fdopen.cpp']and 'stream->_file = fh;'in texts['fdopen.cpp'])
+check('SDK_READFILE_USES_INTERNAL_COUNT','internal_buffer_remaining,'in texts['read.cpp']and 'if ((_osfile(fh) & FTEXT) == 0)'in texts['read.cpp'])
+source=Path(r'D:\G2-CC02-FormalHostCode-V1\g2_native_job_zip_control_v9.py');sraw=source.read_bytes();check('PROTECTED_P9_EXACT_BYTES',len(sraw)==97729 and sha256(sraw).hexdigest()=='fb39f3ab3e7ecb3ee7bda367bda221f6e70ab682bcbcfe8c150350e3c6e29506')
+text=sraw.decode('utf-8');first=next(x for x in tokenize.generate_tokens(io.StringIO(text).readline)if x.type not in (tokenize.ENCODING,tokenize.NL,tokenize.NEWLINE,tokenize.INDENT,tokenize.DEDENT))
+check('FIRST_TOKEN_FIXED_ASCII_DOCSTRING',first.type==tokenize.STRING and first.start==(1,0)and first.end[0]==6 and first.string.isascii())
+prefix=b''.join(sraw.splitlines(keepends=True)[:first.end[0]+1]);check('PREFIX_WITH_LOOKAHEAD_WITHIN512',len(prefix)<=512 and prefix.isascii()and not sraw.startswith(b'\xef\xbb\xbf')and b'coding'not in b''.join(sraw.splitlines(keepends=True)[:2]))
+ranges=[('GETC_JUMP',0x810a0,0x810a5),('FGETC_REFILL_CALL',0x80ea,0x811e),('NARROW_REFILL',0x81d0,0x8350),('BUFFER4096_OR2',0x7cc8,0x7d2d)]
+outputs=[]
+for name,start,end in ranges:
+ command=[str(DUMP),'/disasm:bytes',f'/range:0x{imagebase+start:x},0x{imagebase+end:x}',str(DLL)]
+ result=subprocess.run(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True);check('DISASSEMBLER_ZERO_'+name,not result.stderr)
+ p=R/('G2_C_SOURCE_UCRT_'+name+'_DISASM_V1.raw');fresh(p,result.stdout);outputs.append(dict(name=name,command=command,**ref(p),rva_start=start,rva_end=end,code_sha256=sha256(at(start,end-start)).hexdigest()))
+out=dict(schema='g2-fixed-current-UCRT-narrow-source-prefix-bound/1',state='PASS_CURRENT_BINARY4096_OR2_DATAFLOW_AND_FIXED_PREFIX; TOTAL_PATH_ACCOUNT_PENDING',checks=checks,current_binary=ref(DLL),SDK_source_refs=[ref(p)for p in paths],dump_tool=ref(DUMP),disassembly=outputs,actual_docstring_prefix_with_next_line_bytes=len(prefix),conservative_prefix_bytes=512,
+ conditional_encoding_read_bound=dict(successful_buffer=dict(bytes_requested_per_fresh_file=4096,read_calls=1),buffer_allocation_failure=dict(buffer_bytes=2,total_requested_bytes=512,read_calls=256),unified_source_bytes=4096,unified_read_calls=256,
+ prerequisites=['Exact independently held immutable protected P9 file/namespace and complete source bytes','Original C encoding tokenizer consumes only the fixed ASCII first docstring plus bounded lookahead; no BOM/coding recoder','Fresh CRT FILE created from the read-only binary same-file descriptor; no setvbuf or foreign hook','Synchronous local regular-file read semantics: complete request before EOF or error; error stops tokenizer; no partial-success stream/device model'],
+ conditional_scope='Fixed P9 SELF encoding prefix only. ReadFile count subset only; fd duplication, seek, metadata, close and full traceback occurrence cardinality remain separate.',
+ all_native_APIs_bound=False,all_traceback_occurrence_count_bound=False,full_C_source_family_bound=False,full_R1_R8=False,formal_Native_starts=0,actual_full_run_overrun='UNKNOWN')
+fresh(R/'G2_C_SOURCE_FIXED_UCRT_BOUND_ACTUAL_V1.json',json.dumps(out,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(dict(state=out['state'],checks=len(checks),fixed_prefix_bytes=len(prefix),normal_encoding_bytes=4096,fallback_calls_upper=256)))

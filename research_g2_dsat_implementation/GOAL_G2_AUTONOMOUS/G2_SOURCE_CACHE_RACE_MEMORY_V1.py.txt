@@ -1,0 +1,74 @@
+"""Observe frozen linecache behavior under bounded scheduling/allocation fault inputs."""
+from pathlib import Path
+from _sha2 import sha256
+import json,sys,io,tokenize,linecache,threading
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+SOURCE=Path(r'D:\G2-CC02-FormalHostCode-V1\g2_native_job_zip_control_v4.py')
+body=SOURCE.read_bytes();assert sha256(body).hexdigest()=='1fe50eff7c8f3c1885576f26c49cd8075982b208a4f4469d84d37cf4261e6795'
+expected=body.decode('utf-8').replace('\r\n','\n').replace('\r','\n')
+assert sys.version_info[:3]==(3,12,14)
+original_open=tokenize._builtin_open;original_cache=linecache.cache
+barrier=None;opens=[];live=[];lock=threading.RLock();stage=None
+def observed_open(*args,**kwargs):
+ fp=original_open(*args,**kwargs);raw=fp.raw
+ assert type(fp)is io.BufferedReader and type(raw)is io.FileIO and raw.mode=='rb'
+ original=raw.readinto;row=dict(path=str(args[0]),stage=stage,thread=threading.current_thread().name,requests=[])
+ def measured(buffer):
+  entry=dict(requested=len(buffer),returned='UNKNOWN')
+  with lock:row['requests'].append(entry)
+  returned=original(buffer);entry['returned']=returned;return returned
+ raw.readinto=measured
+ with lock:opens.append(row);live.append(raw)
+ if barrier is not None:barrier.wait(5)
+ return fp
+class RejectCompletedCache(dict):
+ def __init__(self):super().__init__();self.failures=0
+ def __setitem__(self,key,value):
+  if key==str(SOURCE)and isinstance(value,tuple)and len(value)==4:
+   self.failures+=1;raise MemoryError('FIXED_AFTER_FULL_SOURCE_READ_BEFORE_CACHE_ENTRY')
+  return super().__setitem__(key,value)
+rows=[]
+def summarize(label,before,readers,failures=0):
+ current=opens[before:];requests=[q for x in current for q in x['requests']]
+ return dict(case=label,lookups=readers,opens=len(current),raw_calls=len(requests),
+  requested=sum(q['requested']for q in requests),returned=sum(q['returned']for q in requests),
+  EOF_calls=sum(q['returned']==0 for q in requests),cache_allocation_faults=failures)
+try:
+ tokenize._builtin_open=observed_open
+ for count in (1,2,4):
+  linecache.cache={};stage='race_'+str(count);before=len(opens)
+  barrier=threading.Barrier(count);errors=[];answers=[]
+  def reader():
+   try:answers.append(''.join(linecache.getlines(str(SOURCE))))
+   except BaseException as error:errors.append(dict(type=type(error).__name__,args=repr(error.args)))
+  threads=[threading.Thread(target=reader,name='source-reader-'+str(i),daemon=True)for i in range(count)]
+  for thread in threads:thread.start()
+  for thread in threads:thread.join(10)
+  assert not any(thread.is_alive()for thread in threads)and not errors
+  assert len(answers)==count and all(text==expected for text in answers)
+  row=summarize(stage,before,count);assert row['opens']==count and row['requested']==count*98304
+  row['all_threads_terminal']=True;rows.append(row);barrier=None
+ for count in (4,40):
+  cache=RejectCompletedCache();linecache.cache=cache;stage='discard_'+str(count);before=len(opens)
+  for _ in range(count):assert linecache.getlines(str(SOURCE))==[]
+  row=summarize(stage,before,count,cache.failures)
+  assert row['opens']==count and row['requested']==count*98304 and row['cache_allocation_faults']==count
+  assert not linecache.cache;rows.append(row)
+finally:
+ barrier=None;tokenize._builtin_open=original_open;linecache.cache=original_cache
+assert all(x.closed for x in live)
+result=dict(schema='g2-frozen-source-cache-race-and-discard-observations/1',
+ state='PASS_1_2_4_READER_RACES_AND_4_40_CACHE_DISCARDS',
+ source_sha256=sha256(body).hexdigest(),rows=rows,opens=opens,all_raw_objects_closed=True,
+ scope='Original linecache.getlines/updatecache; same raw FileIO readinto requests; a barrier delays each opened reader and a dict subclass injects allocation failure at completed-cache insertion',
+ scheduling_fault_model='All readers can observe an empty cache before any finishes the source read; the barrier fixes that admissible interleaving',
+ allocation_fault_model='MemoryError after successful source read while storing a four-field cache entry; exact catch/clear/empty result follows frozen linecache',
+ actual_system_memory_exhaustion=False,actual_formal_role_concurrency=False,
+ single_cold_cost_is_not_a_complete_failure_bound=True,
+ strongest_generic_comparison='Standard serialized immutable memoization or bounded input admission can prevent repeated source IO too; no positive research separation is established',
+ new_research_mechanisms=0,research_separation_claim=False,candidate_implementation=0,
+ engineering_or_protected_sources_changed=0,original_P4_module_imports_or_executions=0,
+ original_Native_instances=0,Root_S_P_H_L_W_starts=0,Job_creates=0,formal_Native_starts=0)
+b=json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n'
+with(R/'G2_SOURCE_CACHE_RACE_MEMORY_ACTUAL_V1.json').open('xb')as f:assert f.write(b)==len(b)
+print(json.dumps(dict(state=result['state'],rows=rows,formal_Native_starts=0)))

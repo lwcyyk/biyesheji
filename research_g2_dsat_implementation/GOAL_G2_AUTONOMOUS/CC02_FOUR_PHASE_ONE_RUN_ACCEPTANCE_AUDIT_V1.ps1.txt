@@ -1,0 +1,61 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$u=[Text.UTF8Encoding]::new($false,$true)
+function Bytes([string]$leaf){return ,[IO.File]::ReadAllBytes([IO.Path]::Combine($root,$leaf))}
+function Hex([byte[]]$b){[Convert]::ToHexStringLower($b)}
+function Slice([byte[]]$b,[int]$at,[int]$n){$v=[byte[]]::new($n);[Buffer]::BlockCopy($b,$at,$v,0,$n);return ,$v}
+function Hash([byte[]]$b,[int]$at,[int]$n){$h=[Security.Cryptography.SHA256]::Create();try{return Hex ($h.ComputeHash($b,$at,$n))}finally{$h.Dispose()}}
+function I([byte[]]$b,[int]$at){[BitConverter]::ToInt32($b,$at)}
+function L([byte[]]$b,[int]$at){[string][BitConverter]::ToInt64($b,$at)}
+function U64([byte[]]$b,[int]$at){[BitConverter]::ToUInt64($b,$at)}
+function Text([byte[]]$b,[int]$at,[int]$n){$u.GetString($b,$at,$n).TrimEnd([char]0)}
+function Save([string]$leaf,[byte[]]$b){$f=[IO.FileStream]::new([IO.Path]::Combine($root,$leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read);try{$f.Write($b,0,$b.Length);$f.Flush($true)}finally{$f.Dispose()}}
+function SaveJson([string]$leaf,$v){Save $leaf ($u.GetBytes(($v|ConvertTo-Json -Depth 25 -Compress)+[char]10))}
+$p=Bytes 'CC02_FOUR_PHASE_ONE_RUN_PARENT_RAW_ARCHIVE_V1.bin'
+$m=Bytes 'CC02_FOUR_PHASE_ONE_RUN_MASTER_RAW_ARCHIVE_V1.bin'
+$archive=[IO.File]::ReadAllText([IO.Path]::Combine($root,'CC02_FOUR_PHASE_ONE_RUN_RAW_ARCHIVE_MANIFEST_V1.json'),$u)|ConvertFrom-Json -AsHashtable
+if((Hash $p 0 $p.Length) -cne $archive.parent.sha256 -or (Hash $m 0 $m.Length) -cne $archive.master.sha256){throw 'Immutable snapshot digest'}
+if((Text $p 0 8) -cne 'CC02PA01' -or (Hash $p 0 224) -cne (Hex (Slice $p 224 32))){throw 'Parent Arm digest'}
+$parent=(Text $p 256 1024)|ConvertFrom-Json -AsHashtable
+$parentRecordBytes=1024+[int]$parent.out+[int]$parent.err+32
+if($p.Length -ne 256+$parentRecordBytes+40 -or (Hash $p 256 ($parentRecordBytes-32)) -cne (Hex (Slice $p (256+$parentRecordBytes-32) 32)) -or
+   (Text $p ($p.Length-40) 8) -cne 'CC02PC01' -or (Hex (Slice $p ($p.Length-32) 32)) -cne (Hex (Slice $p (256+$parentRecordBytes-32) 32))){throw 'Parent committed record digest'}
+Save 'CC02_FOUR_PHASE_ONE_RUN_OUTER_STDOUT_V1.raw' (Slice $p 1280 ([int]$parent.out))
+Save 'CC02_FOUR_PHASE_ONE_RUN_OUTER_STDERR_V1.raw' (Slice $p (1280+[int]$parent.out) ([int]$parent.err))
+
+$armAt=15360;$outerAt=15616;$directoryAt=16384;$directoryBytes=136
+if((Text $m $armAt 8) -cne 'CC02ARM1' -or (Hash $m $armAt 224) -cne (Hex (Slice $m ($armAt+224) 32)) -or
+   (Hex (Slice $m ($armAt+16) 24)) -cne $archive.master.sourceFileId -or (Text $m $directoryAt 8) -cne 'CC02SRC2' -or
+   (I $m ($directoryAt+8)) -ne 3 -or (Hash $m $directoryAt $directoryBytes) -cne (Hex (Slice $m ($armAt+72) 32))){throw 'Master source/Arm binding'}
+$members=@()
+for($index=0;$index -lt 3;$index++){
+    $at=$directoryAt+16+40*$index;$offset=I $m $at;$width=I $m ($at+4)
+    if($offset -lt $directoryAt+$directoryBytes -or $width -le 0 -or $offset+$width -gt 65536 -or (Hash $m $offset $width) -cne (Hex (Slice $m ($at+8) 32))){throw 'Source catalog member'}
+    $members+=[ordered]@{index=$index;offset=$offset;bytes=$width;sha256=Hash $m $offset $width}
+}
+if($members[0].sha256 -cne (Hex (Slice $m ($armAt+40) 32))){throw 'Actual scope digest'}
+$scope=(Text $m $members[0].offset $members[0].bytes)|ConvertFrom-Json -AsHashtable
+Save 'CC02_FOUR_PHASE_ONE_RUN_ACTUAL_SCOPE_V1.json' (Slice $m $members[0].offset $members[0].bytes)
+
+if((Text $m $outerAt 8) -cne 'CC02ORC4' -or (I $m ($outerAt+8)) -ne 4 -or (Text $m ($outerAt+256) 8) -cne 'CC02RAW1'){throw 'Outer raw version'}
+$out=I $m ($outerAt+264);$err=I $m ($outerAt+268)
+if($out -lt 0 -or $err -lt 0 -or $out+$err -gt 488){throw 'Outer compact raw sizes'}
+$outerRecordLength=256+24+$out+$err
+$h=[Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+try{$h.AppendData($m,$outerAt,224);$h.AppendData($m,$outerAt+256,24+$out+$err);$actualOuterDigest=Hex ($h.GetHashAndReset())}finally{$h.Dispose()}
+if($actualOuterDigest -cne (Hex (Slice $m ($outerAt+224) 32))){throw 'Outer compact raw digest'}
+$supervisorOut=Slice $m ($outerAt+280) $out
+$supervisorErr=Slice $m ($outerAt+280+$out) $err
+Save 'CC02_FOUR_PHASE_ONE_RUN_SUPERVISOR_STDOUT_V1.raw' $supervisorOut
+Save 'CC02_FOUR_PHASE_ONE_RUN_SUPERVISOR_STDERR_V1.raw' $supervisorErr
+$report=$u.GetString($supervisorOut)|ConvertFrom-Json -AsHashtable
+$flags=I $m ($outerAt+16);$rawFlags=I $m ($outerAt+272)
+$supervisor=[ordered]@{pid=I $m ($outerAt+20);created=L $m ($outerAt+32);exited=L $m ($outerAt+40);exitCode=I $m ($outerAt+24);state=I $m ($outerAt+12);flags=$flags;originalTerminal=(($flags-band 1)-ne 0);stdoutEof=(($rawFlags-band 1)-ne 0);stderrEof=(($rawFlags-band 2)-ne 0);rawSettled=(($rawFlags-band 4)-ne 0);rawTimedOut=(($rawFlags-band 8)-ne 0);stdoutBytes=$out;stderrBytes=$err;workingPeak=U64 $m ($outerAt+48);commitPeak=U64 $m ($outerAt+56);report=$report}
+if($supervisor.pid -ne (I $m ($armAt+136)) -or $supervisor.created -cne (L $m ($armAt+144)) -or
+   (I $m ($outerAt+188)) -ne $parent.pid -or (L $m ($outerAt+192)) -cne $parent.born){throw 'Original process chain'}
+$worker=[ordered]@{terminal=(I $m 32)-eq 1;exitCode=[BitConverter]::ToUInt32($m,36);exitHex=('0x'+[BitConverter]::ToUInt32($m,36).ToString('X8'));created=Text $m 40 20;exited=Text $m 60 20;peakKnown=(I $m 864)-eq 1;peakIssue=I $m 868;workingPeak=U64 $m 872;commitPeak=U64 $m 880;pid='NOT_STORED_IN_RECEIVER_FAILURE_HEADER';authenticatedChannels='NO_HANDSHAKE_NO_EOF_PROOF'}
+$receiver=[ordered]@{magic=I $m 0;version=I $m 4;result=I $m 8;frames=I $m 12;stage=I $m 20;flags=I $m 24;phasesObserved=I $m 108;workCalls=I $m 88;workRead=I $m 92;workWritten=I $m 96;tailCalls=I $m 28;tailRead=I $m 100;tailWritten=I $m 104}
+if($receiver.result -ne 2 -or $receiver.phasesObserved -ne 0 -or $worker.exitHex -cne '0xC0000135' -or $supervisor.exitCode -ne 2 -or $parent.exit -ne 2){throw 'Unexpected failure shape; re-evaluate'}
+$r=[ordered]@{schema='cc02-one-run-actual-failure-acceptance-v1';at=[DateTimeOffset]::Now.ToString('o');verdict='FAIL_FORMAL_ATTEMPT_BEFORE_FIRST_PHASE';goalComplete=$false;formalSuiteAttempts=1;remainingFormalSuiteAttempts=0;automaticReruns=0;actualPhaseStarts=0;phases=[ordered]@{ObserverBefore='NOT_RUN';Writer='NOT_RUN';Recovery='NOT_RUN';ObserverAfter='NOT_RUN'};parent=$parent;parentArmDigestValid=$true;parentRecordDigestValid=$true;parentPhysicalCommitDigestValid=$true;parentFinalCloseAndCounterAcknowledgement='AWAITING_SAME_CONSOLE_LASTRESULT';supervisor=$supervisor;worker=$worker;receiver=$receiver;sourceMembers=$members;actualScopeSha256=$members[0].sha256;scope= $scope;armAndCatalogDigestValid=$true;sourceFileIdMatch=$true;outerRecordDigestValid=$true;originalProcessChainBound=$true;runtimeSourceGate='FAIL_UNQUALIFIED_NATIVE_LOADER_DEPENDENCY';configuredProjectCredentialReads='ZERO_INFERRED_FROM_PRE_ENTRY_LOADER_FAILURE_AND_NO_RUNNER_HANDSHAKE';resourceAcceptance=[ordered]@{R1='ONE_ATTEMPT_CONSUMED_PHASES_ZERO';R2='RECOVERED_COUNTER_SUBSETS_COMPLETE_GLOBAL_ACTUAL_UNKNOWN';R3='SOURCE_BOUND_ONLY_NO_FORMAL_FOUR_ROLE_SAMPLE';R4='MASTER_AND_PARENT_RECEIPT_PRESERVED';R5='THREE_ORIGINAL_PEAKS_ONLY_FOUR_PHASE_TARGET_NOT_EXERCISED';R6='PERSISTED_BYTES_RECOVERED_COMPLETE_REQUEST_TOTAL_UNKNOWN';R7='PARENT_1352_MASTER_131072_ARCHIVED';R8='OUTER_TERMINAL_AND_BOTH_EOF_CONFIRMED_NO_AUTOMATIC_RERUN'};sourceEditsThisAudit=0;credentialReadsThisAudit=0;originalEvidenceMutations=0;postRunArchiveAndAcceptanceIo='SEPARATELY_SCOPED_AFTER_RUNTIME'}
+SaveJson 'CC02_FOUR_PHASE_ONE_RUN_ACCEPTANCE_ACTUAL_V1.json' $r
+[ordered]@{verdict=$r.verdict;parentExit=$parent.exit;supervisorExit=$supervisor.exitCode;workerExitHex=$worker.exitHex;phaseStarts=0;parentEofs=@($parent.outEof,$parent.errEof);supervisorEofs=@($supervisor.stdoutEof,$supervisor.stderrEof);allRecordedDigestsValid=$true;formalAttempts=1;remaining=0}|ConvertTo-Json -Compress

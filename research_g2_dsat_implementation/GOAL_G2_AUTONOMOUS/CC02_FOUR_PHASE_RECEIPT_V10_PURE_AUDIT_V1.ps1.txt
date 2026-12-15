@@ -1,0 +1,57 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$u=[Text.UTF8Encoding]::new($false,$true)
+function Text([string]$n){[IO.File]::ReadAllText([IO.Path]::Combine($root,$n),$u)}
+$chain=Text 'CC02_FOUR_PHASE_POST_FAILURE_HOST_CHAIN_BUILD_V1.json'|ConvertFrom-Json -AsHashtable
+$compiler=Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$begin=$compiler.IndexOf('$runtime=');$end=$compiler.IndexOf('$test=Build ')
+$compiler=$compiler.Substring($begin,$end-$begin).Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(')
+. ([ScriptBlock]::Create($compiler))
+$helper=@'
+    internal static string AuditV10HeaderContract(){
+        var data=new byte[ReceiverHeader+7];
+        I(data,0,0x43325234);I(data,8,0);I(data,12,6);I(data,16,7);
+        I(data,20,40);I(data,24,867);I(data,32,1);I(data,108,4);
+        for(int phase=0;phase<4;phase++)I(data,640+56*phase,1);
+        for(int i=0;i<5;i++){
+            int at=PeakAt+24*i;I(data,at,1);U(data,at+8,1048576);U(data,at+16,1048576);
+        }
+        var supervisor=new Result{PeakKnown=true,PeakWorkingSet=1048576,PeakCommit=1048576};
+        int Check(int version,int pid){
+            I(data,4,version);I(data,156,pid);
+            return ValidatedInnerLength(data,supervisor,out _,out _);
+        }
+        int legacy=Check(9,1234),missing=Check(10,0),negative=Check(10,-1),valid=Check(10,1234),maximum=Check(10,int.MaxValue);
+        if(legacy!=0||missing!=0||negative!=0||valid!=991||maximum!=991)
+            throw new InvalidOperationException("V10_HEADER_IDENTITY_CONTRACT");
+        return System.Text.Json.JsonSerializer.Serialize(new {legacy,missing,negative,valid,maximum,expectedLength=991,originalRecordWidth=984});
+    }
+
+'@
+$receiverText=Text $chain.receiver
+$start=$receiverText.IndexOf('$code=@'+[char]39)
+$start=$start+('$code=@'+[char]39).Length
+$end=$receiverText.LastIndexOf([char]39+'@')
+if($start -lt 10 -or $end -le $start){throw 'Receiver source delimiters'}
+$receiver=$receiverText.Substring($start,$end-$start).Trim([char]13,[char]10)
+if(($receiver.Split([string[]]@('I(receipt,156,workerPid);'),[StringSplitOptions]::None)).Count -ne 2 -or -not $receiver.Contains('I(receipt,4,10);')){throw 'Actual Writer PID encoding anchor'}
+$rows=@()
+foreach($side in @('outer','supervisor')){
+    $links=if($side -ceq 'outer'){$chain.outer.linkedSources}else{$chain.supervisor.links}
+    $witness=if($side -ceq 'outer'){$chain.names.outerWitness}else{$chain.names.innerWitness}
+    $actual=Text $witness
+    $anchor='    internal enum State { Unknown, SupervisorFailed, EvidenceReady }'
+    if(($actual.Split([string[]]@($anchor),[StringSplitOptions]::None)).Count -ne 2){throw 'Witness insertion anchor'}
+    $instrumented=$actual.Replace($anchor,$helper+[char]10+$anchor)
+    if($instrumented.Replace($helper+[char]10,'') -cne $actual){throw 'Fixture source exact recoverability'}
+    $pieces=@($receiver)+@(foreach($leaf in $links){if($leaf -ceq $chain.receiver){}elseif($leaf -ceq $witness){$instrumented}else{Text $leaf}})
+    $raw=Build ('CC02PureReceiptV10Contract_'+$side) $pieces
+    $assembly=[Reflection.Assembly]::Load($raw)
+    $flags=[Reflection.BindingFlags]'Static,Public,NonPublic'
+    $result=[string]$assembly.GetType('CC02OuterTerminalWitnessV6',$true).GetMethod('AuditV10HeaderContract',$flags).Invoke($null,[object[]]@())
+    $rows+=[ordered]@{side=$side;actualWitness=$witness;fixtureSha256=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($raw));result=($result|ConvertFrom-Json -AsHashtable);actualSourceExactlyRecoverable=$true}
+}
+$record=[ordered]@{schema='cc02-v10-receipt-both-real-validator-pure-audit-v1';at=[DateTimeOffset]::Now.ToString('o');cases=$rows;actualReceiverWriterPidEncodingOccurrences=1;receiverRecordBytes=984;fieldOffset=156;newFieldBytes=4;usedReservedBytes=$true;extraFileBytes=0;extraIo=0;fixtures='Pure memory calls of instrumented actual private validators; original production witness exactly recoverable';candidateProductionMainCalls=0;candidateNativeExecutions=0;credentialReads=0;protectedWrites=0;oldFormalAttemptsConsumed=1;additionalApprovedRuns=0}
+$file=[IO.FileStream]::new([IO.Path]::Combine($root,'CC02_FOUR_PHASE_RECEIPT_V10_PURE_AUDIT_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$file.Write($u.GetBytes(($record|ConvertTo-Json -Depth 15 -Compress)+[char]10));$file.Flush($true)}finally{$file.Dispose()}
+$record|ConvertTo-Json -Depth 12 -Compress

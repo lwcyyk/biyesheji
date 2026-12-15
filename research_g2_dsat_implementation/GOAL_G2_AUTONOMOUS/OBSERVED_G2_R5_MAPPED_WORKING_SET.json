@@ -1,0 +1,43 @@
+{
+  "schema": "g2-r5-ordinary-file-mapping-counters/1",
+  "scope": "一次普通自有 Python 进程，只读映射临时合成文件。记录的是实测计数，未设置或启动 Job 内存额度与 G2 目标。",
+  "interpreter": {
+    "path": "C:\\Users\\a1887\\.cache\\codex-runtimes\\codex-primary-runtime\\dependencies\\python\\python.exe",
+    "sha256": "50f885251e42eb8cd1fbf5d4fbcc01efdbe8b9f4d4379e16664d4d0f3d4a9869",
+    "bytes": 107312
+  },
+  "target_not_loaded": {
+    "path": "D:\\毕业设计\\auth-lifecycle\\tests\\test_job_membership_native_qualification.py",
+    "bytes": 72802,
+    "sha256": "bdfcd8a6ff0a66536aa6640aa588ed638e3174939c2c91ed5667ce65da2d3d73"
+  },
+  "mapped_synthetic_file_bytes": 16777216,
+  "actual_observed_child_exit": 37,
+  "counters_before_mapping": {
+    "returned": true,
+    "winerror": 0,
+    "WorkingSetSize": 10776576,
+    "PeakWorkingSetSize": 10776576,
+    "PrivateUsage": 5754880
+  },
+  "counters_while_mapping_live": {
+    "returned": true,
+    "winerror": 0,
+    "WorkingSetSize": 27586560,
+    "PeakWorkingSetSize": 27586560,
+    "PrivateUsage": 5787648
+  },
+  "post_exit_counters_while_original_handle_still_held": {
+    "returned": true,
+    "winerror": 0,
+    "WorkingSetSize": 32768,
+    "PeakWorkingSetSize": 27590656,
+    "PrivateUsage": 77824
+  },
+  "working_set_delta": 16809984,
+  "private_commit_delta": 32768,
+  "temporary_fixture_removed": true,
+  "ordinary_children": 1,
+  "formal_runs": 0,
+  "probe_source": "import ctypes as c\nfrom ctypes import wintypes as w\nimport hashlib\nimport json\nfrom pathlib import Path\nimport subprocess\nimport sys\nimport tempfile\n\nroot=Path(__file__).resolve().parent\nout=root/\"OBSERVED_G2_R5_MAPPED_WORKING_SET.json\"\nassert not out.exists()\nlock=json.loads((root/\"SOURCE_LOCK.json\").read_bytes())\n\n\ndef pin(path):\n    p=Path(path)\n    data=p.read_bytes()\n    return {\"path\":str(p),\"bytes\":len(data),\"sha256\":hashlib.sha256(data).hexdigest()}\n\n\nassert pin(sys.executable)==lock[\"live_baseline\"][\"interpreter\"]\nassert pin(lock[\"target\"][\"path\"])==lock[\"target\"]\n\n\nclass Counters(c.Structure):\n    _fields_=[(\"cb\",w.DWORD),(\"faults\",w.DWORD),\n              (\"peak_ws\",c.c_size_t),(\"ws\",c.c_size_t),\n              (\"quota_peak_paged\",c.c_size_t),(\"quota_paged\",c.c_size_t),\n              (\"quota_peak_nonpaged\",c.c_size_t),(\"quota_nonpaged\",c.c_size_t),\n              (\"pagefile\",c.c_size_t),(\"peak_pagefile\",c.c_size_t),(\"private_usage\",c.c_size_t)]\n\n\nassert c.sizeof(Counters)==80\nk=c.WinDLL(\"kernel32.dll\",use_last_error=True,winmode=0x800)\nquery=k.K32GetProcessMemoryInfo\nquery.restype=w.BOOL\nquery.argtypes=[w.HANDLE,c.POINTER(Counters),w.DWORD]\n\n\ndef counters(process):\n    info=Counters()\n    info.cb=c.sizeof(info)\n    c.set_last_error(0)\n    ok=bool(query(int(process._handle),c.byref(info),c.sizeof(info)))\n    e=c.get_last_error()\n    return {\"returned\":ok,\"winerror\":e,\n            \"WorkingSetSize\":info.ws if ok else None,\n            \"PeakWorkingSetSize\":info.peak_ws if ok else None,\n            \"PrivateUsage\":info.private_usage if ok else None}\n\n\nchild=r'''\nimport mmap,sys\nprint(\"cold\",flush=True)\nassert sys.stdin.buffer.readline()==b\"touch\\n\"\nwith open(sys.argv[1],\"rb\") as f, mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as mapped:\n    size=len(mapped)\n    assert size==16*1024*1024 and mmap.PAGESIZE <= mmap.ALLOCATIONGRANULARITY\n    checksum=sum(mapped[i] for i in range(0,size,mmap.PAGESIZE))\n    assert checksum == size//mmap.PAGESIZE*65\n    print(\"touched\",flush=True)\n    assert sys.stdin.buffer.readline()==b\"end\\n\"\nraise SystemExit(37)\n'''\nwith tempfile.TemporaryDirectory(prefix=\".g2-r5-map-\",dir=root) as folder:\n    p=Path(folder)\n    assert p.parent==root and p.resolve(strict=True)==p\n    file=p/\"owned_mapping.data\"\n    unit=b\"A\"*(1024*1024)\n    with file.open(\"xb\") as f:\n        for _ in range(16):\n            assert f.write(unit)==len(unit)\n    del unit\n    argv=[sys.executable,\"-I\",\"-S\",\"-B\",\"-X\",\"utf8\",\"-c\",child,str(file)]\n    with subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,\n                          creationflags=subprocess.CREATE_NO_WINDOW) as process:\n        try:\n            assert process.stdout.readline().strip()==b\"cold\"\n            before=counters(process)\n            assert before[\"returned\"]\n            process.stdin.write(b\"touch\\n\")\n            process.stdin.flush()\n            assert process.stdout.readline().strip()==b\"touched\"\n            live=counters(process)\n            assert live[\"returned\"] and process.poll() is None\n            process.stdin.write(b\"end\\n\")\n            process.stdin.flush()\n            assert process.wait(timeout=6)==37\n            after=counters(process)\n            assert not process.stdout.read() and not process.stderr.read()\n        finally:\n            if process.poll() is None:\n                process.kill()\n                process.wait(timeout=5)\n    file_size=file.stat().st_size\nassert not p.exists()\ndelta_ws=live[\"WorkingSetSize\"]-before[\"WorkingSetSize\"]\ndelta_private=live[\"PrivateUsage\"]-before[\"PrivateUsage\"]\nassert delta_ws>delta_private and delta_ws>=1024*1024\nresult={\n    \"schema\":\"g2-r5-ordinary-file-mapping-counters/1\",\n    \"scope\":\"一次普通自有 Python 进程，只读映射临时合成文件。记录的是实测计数，未设置或启动 Job 内存额度与 G2 目标。\",\n    \"interpreter\":lock[\"live_baseline\"][\"interpreter\"],\"target_not_loaded\":lock[\"target\"],\n    \"mapped_synthetic_file_bytes\":file_size,\"actual_observed_child_exit\":37,\n    \"counters_before_mapping\":before,\"counters_while_mapping_live\":live,\n    \"post_exit_counters_while_original_handle_still_held\":after,\n    \"working_set_delta\":delta_ws,\"private_commit_delta\":delta_private,\n    \"temporary_fixture_removed\":True,\"ordinary_children\":1,\"formal_runs\":0,\n    \"probe_source\":Path(__file__).read_text(encoding=\"utf-8\"),\n}\nwith out.open(\"x\",encoding=\"utf-8\",newline=\"\\n\") as f:\n    json.dump(result,f,ensure_ascii=False,indent=2)\n    f.write(\"\\n\")\nprint(json.dumps({\"record\":pin(out),\"working_set_delta\":delta_ws,\"private_commit_delta\":delta_private,\n                  \"post_exit\":after,\"formal_runs\":0},ensure_ascii=False))\n"
+}

@@ -1,0 +1,177 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Read-Text([string]$leaf){[IO.File]::ReadAllText((Join-Path $root $leaf),$enc)}
+function Read-Json([string]$leaf){Read-Text $leaf|ConvertFrom-Json -AsHashtable}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+function Write-New([string]$leaf,[byte[]]$b){
+    $f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Once([string]$s,[string]$from,[string]$to){
+    $i=$s.IndexOf($from,[StringComparison]::Ordinal)
+    if($i -lt 0 -or $i -ne $s.LastIndexOf($from,[StringComparison]::Ordinal)){throw "Fixture source boundary $from"}
+    $s.Substring(0,$i)+$to+$s.Substring($i+$from.Length)
+}
+$chain=Read-Json 'CC02_FOUR_PHASE_V29_HOST_CHAIN_BUILD_V1.json'
+$base=Read-Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$i=$base.IndexOf('$runtime=')
+$j=$base.IndexOf('$test=Build ')
+if($i -lt 0 -or $j -le $i){throw 'Public host compiler boundary'}
+$tpa=[IO.File]::ReadAllBytes((Join-Path $root 'CC02_FOUR_PHASE_R5_PUBLIC_CORECLR_TPA_V1.txt'))
+if($tpa.Length -ne $chain.host.tpaBytes -or (Sha $tpa) -cne $chain.host.tpaSha){throw 'TPA source lock'}
+$assemblyPaths=$enc.GetString($tpa).Split([IO.Path]::PathSeparator)
+$managedCompiler=$base.Substring($i,$j-$i).Replace('[IO.Directory]::EnumerateFiles($runtime,''*.dll'')','$assemblyPaths').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication').Replace('function Build(','function Build-PublicManaged(')
+. ([scriptblock]::Create($managedCompiler))
+$runnerLeaf='CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_V29_V1.cs.txt'
+$runnerBin='CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_V29_V1.dll'
+$nativeLeaf='CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_V29_V1.cpp'
+$nativeBin='CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_V29_V1.exe'
+$runner=Read-Text 'CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_RUNNER_V3.cs'
+$runner=Once $runner '5c0d7dec513dfa1dc1751b2e70c05ba5c9a94767264963fed9f56cf156607af4' $chain.binding.sha256
+$runner=Once $runner 'CC02_SYNTHETIC_SLOT_RUNNER_V27.ps1",23797' ($chain.binding.source+'",'+$chain.binding.bytes)
+$runner=Once $runner ',54892,false)' (','+$chain.binding.probeBytes+',false)')
+$loadActual='        var state=InitialSessionState.CreateDefault2();'
+$runner=Once $runner $loadActual (@"
+        var fixedAssembly=Assembly.Load(Read("$($chain.host.dll)",$($chain.host.dllBytes),"$($chain.host.dllSha)"));
+        Need(fixedAssembly.GetType("CC02HostedRunnerFixedEntryV1",true)!=null,"HOSTED_PUBLIC_CURRENT_FIXED_TYPE");
+$loadActual
+"@)
+$runner=Once $runner 'GC.KeepAlive(native);' 'GC.KeepAlive(native);GC.KeepAlive(fixedAssembly);'
+$managedBytes=Build-PublicManaged 'CC02PublicRunnerV29R5Fixture' @($runner)
+$managedSha=Sha $managedBytes
+$native=Once (Read-Text $chain.host.sources[1]) $chain.host.dll $runnerBin
+$native=Once $native ([string]$chain.host.dllBytes+',"'+$chain.host.dllSha+'"') ([string]$managedBytes.Length+',"'+$managedSha+'"')
+Write-New $runnerLeaf ($enc.GetBytes($runner))
+Write-New $runnerBin $managedBytes
+Write-New $nativeLeaf ($enc.GetBytes($native))
+if(Test-Path -LiteralPath $nativeBin){throw 'Public native fixture already exists'}
+& 'C:\Strawberry\c\bin\g++.exe' '-std=c++17' '-Wall' '-Wextra' '-Wno-cast-function-type' '-Os' '-municode' '-static-libgcc' '-static-libstdc++' '-o' $nativeBin $nativeLeaf '-lbcrypt'
+if($LASTEXITCODE -ne 0){throw 'Public fixture native compile'}
+$nativeSha=(Get-FileHash -LiteralPath $nativeBin).Hash.ToLowerInvariant()
+
+$loader=Read-Text 'CC02_FOUR_PHASE_R5_CURRENT_ROLE_DOTNET_LOADER_V1.cs.txt'
+$loader=Once $loader 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V1.dll",154624' ($chain.outer.build+'",'+$chain.outer.bytes)
+$loader=Once $loader 'bdb258cc1c5c73a72a48c725fc17e1585258ac2607fd74fb804e9ff453e52559' $chain.outer.sha256
+$loader=Once $loader 'CC02_FOUR_PHASE_PROTECTED_WORK_CLOSE_CANDIDATE_V1.dll",121856' ($chain.supervisor.build+'",'+$chain.supervisor.bytes)
+$loader=Once $loader 'dbe0959b0d102a8e10b19a402468374fa2e4cab6afad619ce8f73a3f20bd754c' $chain.supervisor.sha256
+$loader=Once $loader 'using System;' ("using System;"+[char]10+"using System.Collections.Generic;"+[char]10+"using System.Diagnostics;")
+$loader=Once $loader '    public static int Main(string[] args)' @'
+    const BindingFlags Static=BindingFlags.NonPublic|BindingFlags.Static;
+    const BindingFlags Instance=BindingFlags.NonPublic|BindingFlags.Instance;
+
+    static int Prepare(string role,Assembly assembly,List<IDisposable> leases)
+    {
+        if(role=="outer"){
+            var entry=assembly.GetType("CC02OuterFormalEntryV1",true);
+            var gate=assembly.GetType("CC02OuterPhysicalPredispatchV1",true);
+            var stateType=entry.GetNestedType("Attempt",BindingFlags.NonPublic);
+            var state=Activator.CreateInstance(stateType,true);
+            var meter=Activator.CreateInstance(gate.GetNestedType("Meter",BindingFlags.NonPublic),true);
+            try{
+                entry.GetMethod("LoadInputs",Static).Invoke(null,new[]{state,meter});
+                var members=stateType.GetField("Members",Instance);
+                if(((byte[][])members.GetValue(state)).Length!=4)
+                    throw new InvalidOperationException("R5_PUBLIC_OUTER_MEMBERS");
+                members.SetValue(state,null);
+                return (int)meter.GetType().GetField("Calls").GetValue(meter);
+            }finally{
+                leases.AddRange((IEnumerable<IDisposable>)stateType.GetField("Pins",Instance).GetValue(state));
+            }
+        }
+        var supervisor=assembly.GetType("CC02FourPhaseEntryV32",true);
+        var prepType=supervisor.GetNestedType("Preparation",BindingFlags.NonPublic|BindingFlags.Public);
+        var prep=Activator.CreateInstance(prepType,true);
+        var image=Path.Combine(Root,"REPLACE_RUNNER_EXE");
+        object[] input={prep,image,REPLACE_EXE_WIDTH,REPLACE_EXE_WIDTH,"REPLACE_EXE_SHA",150681,
+            Stopwatch.GetTimestamp()+8*Stopwatch.Frequency,null};
+        try{
+            supervisor.GetMethod("Pin",Static).Invoke(null,input);
+            return (int)prepType.GetField("Calls").GetValue(prep);
+        }finally{
+            if(input[7] is FileStream original)leases.Add(original);
+        }
+    }
+
+    public static int Main(string[] args)
+'@
+$loader=$loader.Replace('REPLACE_RUNNER_EXE',$chain.host.exe).Replace('REPLACE_EXE_WIDTH',[string]$chain.host.exeBytes).
+    Replace('REPLACE_EXE_SHA',$chain.host.exeSha)
+$start=$loader.IndexOf('        Console.WriteLine(JsonSerializer.Serialize(new{')
+if($start -lt 0){throw 'Loader ready emission'}
+$loader=$loader.Substring(0,$start)+@'
+        var leases=new List<IDisposable>();
+        try{
+            int calls=Prepare(args[0],assembly,leases);
+            Console.WriteLine(JsonSerializer.Serialize(new{
+                state="READY",role=args[0],pid=Environment.ProcessId,sha256=sha,
+                mvid=assembly.ManifestModule.ModuleVersionId.ToString("D"),sourceCalls=calls,pins=leases.Count
+            }));
+            string signal=Console.In.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+            GC.KeepAlive(assembly);GC.KeepAlive(methods);
+            return signal=="release"?0:2;
+        }finally{
+            foreach(var lease in leases)lease.Dispose();
+        }
+    }
+}
+'@
+$loaderLeaf='CC02_FOUR_PHASE_R5_V10_V44_SOURCE_LOADER_V2.cs.txt'
+Write-New $loaderLeaf ($enc.GetBytes($loader))
+
+$fixture=(Read-Text 'CC02_FOUR_PHASE_R5_V12_EMBEDDED_PROBE_OVERLAP_EXECUTED.ps1.txt').
+    Replace('CC02_FOUR_PHASE_R5_CURRENT_ROLE_DOTNET_LOADER_V1.cs.txt',$loaderLeaf).
+    Replace('CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V12.ps1','CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V13.ps1').
+    Replace('d7fd8e32ebb5ffa1854e3939fceebb544d86596dc46116193ab9315f42c0f4a9',$chain.binding.probeSha).
+    Replace('63310',[string]$chain.binding.probeBytes).
+    Replace('CC02_FOUR_PHASE_R5_V12_EMBEDDED_PROBE_OVERLAP_ACTUAL_V1.json','CC02_FOUR_PHASE_R5_V10_SOURCE_PIN_OVERLAP_ACTUAL_V1.json').
+    Replace('two dotnet loaders, same SMA hosted runner V27 plus Native, one -File compilation of working-copy Probe V12 preamble with both embedded modules',
+        'V10 LoadInputs and V44 Pin in public loaders; V29, Native and V3 managed entry loaded by a public embedded runner; V13 Probe preamble').
+    Replace('$warm.work -ne 17','$warm.work -ne 12')
+$fixture=Once $fixture '    $hosted=Get-Content -LiteralPath (Join-Path $root ''CC02_FOUR_PHASE_R5_HOSTED_RUNNER_BUILD_V3.json'') -Raw|ConvertFrom-Json -AsHashtable' @"
+    $([char]36)hosted=@{artifacts=@(
+        @{leaf='$nativeBin';bytes=$((Get-Item -LiteralPath $nativeBin).Length);sha256='$nativeSha'},
+        @{leaf='$runnerBin';bytes=$($managedBytes.Length);sha256='$managedSha'}
+    )}
+"@
+$fixture=Once $fixture '    Start-Role ''runner'' $hostedArgs[0] @($hostedArgs[2],$hostedArgs[1])' '    Start-Role ''runner'' $hostedArgs[0] @(''public-fixture'')'
+$fixture=Once $fixture '    $quiet=Sample ''all-four-loaded''' @'
+    $outerReady=$ready|Where-Object role -CEQ 'outer'
+    $supervisorReady=$ready|Where-Object role -CEQ 'supervisor'
+    if($outerReady.sourceCalls -ne 37 -or $outerReady.pins -ne 4 -or
+        $supervisorReady.sourceCalls -ne 6 -or $supervisorReady.pins -ne 1){
+        throw 'V10 and V44 native source operations'
+    }
+    $quiet=Sample 'all-four-loaded'
+'@
+$faultProbe=@'
+    if([Console]::ReadLine() -cne 'fault'){exit 2}
+    $again=@(Race-ClaimOpen $leaf)
+    if($again.Count -ne 2 -or @($again|Where-Object {$_.error -in @(80,183)}).Count -ne 2 -or $script:Held.Count){throw 'Public occupied-race failure'}
+    [Console]::WriteLine(([ordered]@{state='FAULT_WARMED';role=$Role;pid=$PID;conflicts=2;
+        afterFaultWork=$script:Counts.calls;confirmedClosed=$script:Counts.closeCalls}|ConvertTo-Json -Compress))
+    if([Console]::ReadLine() -cne 'release'){exit 2}
+'@
+# Put the public fault suffix in the outer fixture as an inert base64 constant.
+$wireFault=[Convert]::ToBase64String($enc.GetBytes($faultProbe))
+$injection=@'
+$signal="    if([Console]::ReadLine() -cne 'release'){exit 2}"
+if(!$suffix.Contains($signal)){throw 'Probe known failure signal boundary'}
+$suffix=$suffix.Replace($signal,$utf8.GetString([Convert]::FromBase64String('FIXTURE_FAULT_WIRE')))
+$whole=$before+[char]10+$prefix+[char]10+$suffix
+'@
+$fixture=Once $fixture '$whole=$before+[char]10+$prefix+[char]10+$suffix' ($injection.Replace('FIXTURE_FAULT_WIRE',$wireFault))
+$fixture=Once $fixture '    $afterWarm=Sample ''all-four-alive-after-public-writer-race''' @'
+    $afterWarm=Sample 'all-four-alive-after-public-writer-race'
+    $probe.StandardInput.WriteLine('fault')
+    $probe.StandardInput.Flush()
+    $fault=Receive-Line ($probe.StandardOutput.ReadLineAsync()) 'FAULT_WARMED' 'probe' $probe.Id
+    if($fault.conflicts -ne 2 -or $fault.afterFaultWork -ne 24 -or $fault.confirmedClosed -ne 1){
+        throw 'Public failure overlap did not verify'
+    }
+    $afterFault=Sample 'all-four-alive-after-occupied-race-rejection'
+'@
+$fixture=Once $fixture 'ready=$ready;warm=$warm;samples=@($quiet,$afterWarm,$peaks);shutdown=$shutdown' 'ready=$ready;warm=$warm;fault=$fault;samples=@($quiet,$afterWarm,$afterFault,$peaks);shutdown=$shutdown'
+Write-New 'CC02_FOUR_PHASE_R5_V10_SOURCE_PIN_OVERLAP_EXECUTED.ps1.txt' ($enc.GetBytes($fixture))
+& ([ScriptBlock]::Create($fixture))

@@ -1,0 +1,365 @@
+SOURCE https://raw.githubusercontent.com/systemd/systemd/v255/src/core/namespace.c
+162: };
+163: 
+164: static const MountEntry protect_kernel_logs_dev_table[] = {
+165:         { "/dev/kmsg",           MOUNT_INACCESSIBLE, true },
+166: };
+167: 
+168: /*
+169:  * ProtectHome=read-only table, protect $HOME and $XDG_RUNTIME_DIR and rest of
+170:  * system should be protected by ProtectSystem=
+171:  */
+172: static const MountEntry protect_home_read_only_table[] = {
+173:         { "/home",               MOUNT_READ_ONLY,     true  },
+174:         { "/run/user",           MOUNT_READ_ONLY,     true  },
+175:         { "/root",               MOUNT_READ_ONLY,     true  },
+176: };
+209:  * protect those, and these options should be fully orthogonal.  (And of course /home and friends are also
+210:  * left writable, as ProtectHome= shall manage those, orthogonally).
+211:  */
+212: static const MountEntry protect_system_strict_table[] = {
+213:         { "/",                   MOUNT_READ_ONLY,          false },
+214:         { "/proc",               MOUNT_READ_WRITE_IMPLICIT, false },      /* ProtectKernelTunables= */
+215:         { "/sys",                MOUNT_READ_WRITE_IMPLICIT, false },      /* ProtectKernelTunables= */
+216:         { "/dev",                MOUNT_READ_WRITE_IMPLICIT, false },      /* PrivateDevices= */
+675:                 return 0;
+676: 
+677:         case PROTECT_HOME_READ_ONLY:
+678:                 return append_static_mounts(ml, protect_home_read_only_table, ELEMENTSOF(protect_home_read_only_table), ignore_protect);
+679: 
+680:         case PROTECT_HOME_TMPFS:
+681:                 return append_static_mounts(ml, protect_home_tmpfs_table, ELEMENTSOF(protect_home_tmpfs_table), ignore_protect);
+682: 
+697:                 return 0;
+698: 
+699:         case PROTECT_SYSTEM_STRICT:
+700:                 return append_static_mounts(ml, protect_system_strict_table, ELEMENTSOF(protect_system_strict_table), ignore_protect);
+701: 
+702:         case PROTECT_SYSTEM_YES:
+703:                 return append_static_mounts(ml, protect_system_yes_table, ELEMENTSOF(protect_system_yes_table), ignore_protect);
+704: 
+925: 
+926:         /* Fallback to bind-mounting: The assumption here is that all used device nodes carry standard
+927:          * properties. Specifically, the devices nodes we bind-mount should either be owned by root:root or
+928:          * root:tty (e.g. /dev/tty, /dev/ptmx) and should not carry ACLs. */
+929:         r = mount_nofollow_verbose(LOG_DEBUG, d, dn, NULL, MS_BIND, NULL);
+930:         if (r < 0)
+931:                 return r;
+932: 
+933: add_symlink:
+934:         bn = path_startswith(d, "/dev/");
+935:         if (!bn)
+936:                 return 0;
+937: 
+938:         /* Create symlinks like /dev/char/1:9 → ../urandom */
+939:         if (asprintf(&sl, "%s/dev/%s/" DEVNUM_FORMAT_STR,
+940:                      temporary_mount,
+941:                      S_ISCHR(st.st_mode) ? "char" : "block",
+942:                      DEVNUM_FORMAT_VAL(st.st_rdev)) < 0)
+943:                 return log_oom_debug();
+985: 
+986: static int mount_private_dev(MountEntry *m, RuntimeScope scope) {
+987:         static const char devnodes[] =
+988:                 "/dev/null\0"
+989:                 "/dev/zero\0"
+990:                 "/dev/full\0"
+991:                 "/dev/random\0"
+992:                 "/dev/urandom\0"
+993:                 "/dev/tty\0";
+994: 
+995:         _cleanup_free_ char *temporary_mount = NULL;
+996:         const char *dev = NULL, *devpts = NULL, *devshm = NULL, *devhugepages = NULL, *devmqueue = NULL, *devlog = NULL, *devptmx = NULL;
+997:         bool can_mknod = true;
+1015:                 goto fail;
+1016:         }
+1017: 
+1018:         devpts = strjoina(temporary_mount, "/dev/pts");
+1019:         (void) mkdir(devpts, 0755);
+1020:         r = mount_nofollow_verbose(LOG_DEBUG, "/dev/pts", devpts, NULL, MS_BIND, NULL);
+1021:         if (r < 0)
+1022:                 goto fail;
+1023: 
+1024:         /* /dev/ptmx can either be a device node or a symlink to /dev/pts/ptmx.
+1025:          * When /dev/ptmx a device node, /dev/pts/ptmx has 000 permissions making it inaccessible.
+1026:          * Thus, in that case make a clone.
+1027:          * In nspawn and other containers it will be a symlink, in that case make it a symlink. */
+1028:         r = is_symlink("/dev/ptmx");
+1029:         if (r < 0) {
+1030:                 log_debug_errno(r, "Failed to detect whether /dev/ptmx is a symlink or not: %m");
+1031:                 goto fail;
+1032:         } else if (r > 0) {
+1033:                 devptmx = strjoina(temporary_mount, "/dev/ptmx");
+1034:                 if (symlink("pts/ptmx", devptmx) < 0) {
+1035:                         r = log_debug_errno(errno, "Failed to create a symlink '%s' to pts/ptmx: %m", devptmx);
+1036:                         goto fail;
+1037:                 }
+1038:         } else {
+1039:                 r = clone_device_node("/dev/ptmx", temporary_mount, &can_mknod);
+1040:                 if (r < 0)
+1041:                         goto fail;
+1042:         }
+1043: 
+1044:         devshm = strjoina(temporary_mount, "/dev/shm");
+1045:         (void) mkdir(devshm, 0755);
+1046:         r = mount_nofollow_verbose(LOG_DEBUG, "/dev/shm", devshm, NULL, MS_BIND, NULL);
+1047:         if (r < 0)
+1048:                 goto fail;
+1049: 
+1050:         devmqueue = strjoina(temporary_mount, "/dev/mqueue");
+1051:         (void) mkdir(devmqueue, 0755);
+1052:         (void) mount_nofollow_verbose(LOG_DEBUG, "/dev/mqueue", devmqueue, NULL, MS_BIND, NULL);
+1053: 
+1054:         devhugepages = strjoina(temporary_mount, "/dev/hugepages");
+1055:         (void) mkdir(devhugepages, 0755);
+1056:         (void) mount_nofollow_verbose(LOG_DEBUG, "/dev/hugepages", devhugepages, NULL, MS_BIND, NULL);
+1057: 
+1058:         devlog = strjoina(temporary_mount, "/dev/log");
+1059:         if (symlink("/run/systemd/journal/dev-log", devlog) < 0)
+1060:                 log_debug_errno(errno, "Failed to create a symlink '%s' to /run/systemd/journal/dev-log, ignoring: %m", devlog);
+1061: 
+1062:         NULSTR_FOREACH(d, devnodes) {
+1735:                 return 0;
+1736: 
+1737:         /* We generally apply these changes recursively, except for /dev, and the cases we know there's
+1738:          * nothing further down.  Set /dev readonly, but not submounts like /dev/shm. Also, we only set the
+1739:          * per-mount read-only flag.  We can't set it on the superblock, if we are inside a user namespace
+1740:          * and running Linux <= 4.17. */
+1741:         submounts =
+1742:                 mount_entry_read_only(m) &&
+1743:                 !IN_SET(m->mode, MOUNT_EMPTY_DIR, MOUNT_TMPFS);
+1744:         if (submounts)
+1745:                 r = bind_remount_recursive_with_mountinfo(mount_entry_path(m), new_flags, flags_mask, deny_list, proc_self_mountinfo);
+1746:         else
+1747:                 r = bind_remount_one_with_mountinfo(mount_entry_path(m), new_flags, flags_mask, proc_self_mountinfo);
+1748: 
+1749:         /* Note that we only turn on the MS_RDONLY flag here, we never turn it off. Something that was marked
+1783:         submounts = !IN_SET(m->mode, MOUNT_EMPTY_DIR, MOUNT_TMPFS);
+1784: 
+1785:         if (submounts)
+1786:                 r = bind_remount_recursive_with_mountinfo(mount_entry_path(m), new_flags, flags_mask, deny_list, proc_self_mountinfo);
+1787:         else
+1788:                 r = bind_remount_one_with_mountinfo(mount_entry_path(m), new_flags, flags_mask, proc_self_mountinfo);
+1789: 
+1790:         if (r == -ENOENT && m->ignore)
+1807: 
+1808:         submounts = !IN_SET(m->mode, MOUNT_EMPTY_DIR, MOUNT_TMPFS);
+1809:         if (submounts)
+1810:                 r = bind_remount_recursive_with_mountinfo(mount_entry_path(m), MS_NOSUID, MS_NOSUID, NULL, proc_self_mountinfo);
+1811:         else
+1812:                 r = bind_remount_one_with_mountinfo(mount_entry_path(m), MS_NOSUID, MS_NOSUID, proc_self_mountinfo);
+1813:         if (r == -ENOENT && m->ignore)
+1814:                 return 0;
+1818:         return 0;
+1819: }
+1820: 
+1821: static bool namespace_parameters_mount_apivfs(const NamespaceParameters *p) {
+1822:         assert(p);
+1823: 
+1824:         /*
+1825:          * ProtectControlGroups= and ProtectKernelTunables= imply MountAPIVFS=,
+1827:          * first place...
+1828:          */
+1829: 
+1830:         return p->mount_apivfs ||
+1831:                 p->protect_control_groups ||
+1832:                 p->protect_kernel_tunables ||
+1833:                 p->protect_proc != PROTECT_PROC_DEFAULT ||
+1834:                 p->proc_subset != PROC_SUBSET_ALL;
+2335:         if (r < 0)
+2336:                 return r;
+2337: 
+2338:         if (namespace_parameters_mount_apivfs(p)) {
+2339:                 r = append_static_mounts(&ml,
+2340:                                          apivfs_table,
+2341:                                          ELEMENTSOF(apivfs_table),
+2342:                                          p->ignore_protect_paths);
+2373:                         return log_oom_debug();
+2374: 
+2375:                 *me = (MountEntry) {
+2376:                         .path_const = "/dev/mqueue",
+2377:                         .mode = MOUNT_MQUEUEFS,
+2378:                         .flags = MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RELATIME,
+2379:                 };
+2380:         }
+SOURCE https://raw.githubusercontent.com/systemd/systemd/v255/src/core/exec-invoke.c
+183: 
+184:         assert(nfd >= 0);
+185: 
+186:         fd = open("/dev/null", flags|O_NOCTTY);
+187:         if (fd < 0)
+188:                 return -errno;
+189: 
+190:         return move_fd(fd, nfd, false);
+570:                 if (i == EXEC_INPUT_NULL && is_terminal_input(context->std_input))
+571:                         return open_terminal_as(exec_context_tty_path(context), O_WRONLY, fileno);
+572: 
+573:                 /* If the input is connected to anything that's not a /dev/null or a data fd, inherit that... */
+574:                 if (!IN_SET(i, EXEC_INPUT_NULL, EXEC_INPUT_DATA))
+575:                         return RET_NERRNO(dup2(STDIN_FILENO, fileno));
+576: 
+577:                 /* If we are not started from PID 1 we just inherit STDOUT from our parent process. */
+578:                 if (getppid() != 1)
+579:                         return fileno;
+580: 
+581:                 /* We need to open /dev/null here anew, to get the right access mode. */
+582:                 return open_null_as(O_WRONLY, fileno);
+583:         }
+584: 
+585:         switch (o) {
+1162:                  * out if that's the case, and read the TTY off it. */
+1163: 
+1164:                 if (getttyname_malloc(STDIN_FILENO, &q) >= 0)
+1165:                         tty = strjoina("/dev/", q);
+1166:         }
+1167: 
+1168:         if (tty) {
+1169:                 pam_code = pam_set_item(handle, PAM_TTY, tty);
+1828:                 const char *shell,
+1829:                 dev_t journal_stream_dev,
+1830:                 ino_t journal_stream_ino,
+1831:                 const char *memory_pressure_path,
+1832:                 char ***ret) {
+1833: 
+1834:         _cleanup_strv_free_ char **our_env = NULL;
+1835:         size_t n_env = 0;
+1949: 
+1950:                 tty_path = exec_context_tty_path(c);
+1951: 
+1952:                 /* If we are forked off PID 1 and we are supposed to operate on /dev/console, then let's try
+1953:                  * to inherit the $TERM set for PID 1. This is useful for containers so that the $TERM the
+1954:                  * container manager passes to PID 1 ends up all the way in the console login shown. */
+1955: 
+1956:                 if (path_equal_ptr(tty_path, "/dev/console") && getppid() == 1)
+1957:                         term = getenv("TERM");
+1958:                 else if (tty_path && in_charset(skip_dev_prefix(tty_path), ALPHANUMERICAL)) {
+1959:                         _cleanup_free_ char *key = NULL;
+1960: 
+2046: 
+2047:         our_env[n_env++] = x;
+2048: 
+2049:         if (memory_pressure_path) {
+2050:                 x = strjoin("MEMORY_PRESSURE_WATCH=", memory_pressure_path);
+2051:                 if (!x)
+2052:                         return -ENOMEM;
+2053: 
+2054:                 our_env[n_env++] = x;
+2055: 
+2056:                 if (cgroup_context && !path_equal(memory_pressure_path, "/dev/null")) {
+2057:                         _cleanup_free_ char *b = NULL, *e = NULL;
+2058: 
+2059:                         if (asprintf(&b, "%s " USEC_FMT " " USEC_FMT,
+2060:                                      MEMORY_PRESSURE_DEFAULT_TYPE,
+2061:                                      cgroup_context->memory_pressure_threshold_usec == USEC_INFINITY ? MEMORY_PRESSURE_DEFAULT_THRESHOLD_USEC :
+2062:                                      CLAMP(cgroup_context->memory_pressure_threshold_usec, 1U, MEMORY_PRESSURE_DEFAULT_WINDOW_USEC),
+2063:                                      MEMORY_PRESSURE_DEFAULT_WINDOW_USEC) < 0)
+2064:                                 return -ENOMEM;
+2065: 
+2066:                         if (base64mem(b, strlen(b) + 1, &e) < 0)
+2067:                                 return -ENOMEM;
+2068: 
+2069:                         x = strjoin("MEMORY_PRESSURE_WRITE=", e);
+2070:                         if (!x)
+2071:                                 return -ENOMEM;
+2072: 
+2073:                         our_env[n_env++] = x;
+2997:                 const ExecContext *context,
+2998:                 const ExecParameters *params,
+2999:                 ExecRuntime *runtime,
+3000:                 const char *memory_pressure_path,
+3001:                 char **error_path) {
+3002: 
+3003:         _cleanup_(verity_settings_done) VeritySettings verity = VERITY_SETTINGS_DEFAULT;
+3004:         _cleanup_strv_free_ char **empty_directories = NULL, **symlinks = NULL,
+3033: 
+3034:         /* We need to make the pressure path writable even if /sys/fs/cgroups is made read-only, as the
+3035:          * service will need to write to it in order to start the notifications. */
+3036:         if (context->protect_control_groups && memory_pressure_path && !streq(memory_pressure_path, "/dev/null")) {
+3037:                 read_write_paths_cleanup = strv_copy(context->read_write_paths);
+3038:                 if (!read_write_paths_cleanup)
+3039:                         return -ENOMEM;
+3040: 
+3041:                 r = strv_extend(&read_write_paths_cleanup, memory_pressure_path);
+3042:                 if (r < 0)
+3043:                         return r;
+3044: 
+3045:                 read_write_paths = read_write_paths_cleanup;
+3066:         }
+3067: 
+3068:         /* Symlinks (exec dirs, os-release) are set up after other mounts, before they are made read-only. */
+3069:         setup_os_release_symlink = needs_sandboxing && exec_context_get_effective_mount_apivfs(context) && (root_dir || root_image);
+3070:         r = compile_symlinks(context, params, setup_os_release_symlink, &symlinks);
+3071:         if (r < 0)
+3072:                 return r;
+3073: 
+3190:                 .private_network = needs_sandboxing && exec_needs_network_namespace(context),
+3191:                 .private_ipc = needs_sandboxing && exec_needs_ipc_namespace(context),
+3192: 
+3193:                 .mount_apivfs = needs_sandboxing && exec_context_get_effective_mount_apivfs(context),
+3194: 
+3195:                 /* If NNP is on, we can turn on MS_NOSUID, since it won't have any effect anymore. */
+3196:                 .mount_nosuid = needs_sandboxing && context->no_new_privileges && !mac_selinux_use(),
+3197: 
+3809:                context->network_namespace_path ||
+3810:                context->private_ipc ||
+3811:                context->ipc_namespace_path ||
+3812:                context->private_mounts > 0 ||
+3813:                context->mount_apivfs ||
+3814:                context->n_bind_mounts > 0 ||
+3815:                context->n_temporary_filesystems > 0 ||
+3816:                context->root_directory ||
+3817:                !strv_isempty(context->extension_directories) ||
+3932:         int r, ngids = 0, exec_fd;
+3933:         _cleanup_free_ gid_t *supplementary_gids = NULL;
+3934:         const char *username = NULL, *groupname = NULL;
+3935:         _cleanup_free_ char *home_buffer = NULL, *memory_pressure_path = NULL;
+3936:         const char *home = NULL, *shell = NULL;
+3937:         char **final_argv = NULL;
+3938:         dev_t journal_stream_dev = 0;
+3939:         ino_t journal_stream_ino = 0;
+4371: #if ENABLE_UTMP
+4372:         if (context->utmp_id) {
+4373:                 const char *line = context->tty_path ?
+4374:                         (path_startswith(context->tty_path, "/dev/") ?: context->tty_path) :
+4375:                         NULL;
+4376:                 utmp_put_init_process(context->utmp_id, getpid_cached(), getsid(0),
+4377:                                       line,
+4378:                                       context->utmp_mode == EXEC_UTMP_INIT  ? INIT_PROCESS :
+4420:                 }
+4421: 
+4422:                 if (cgroup_context && cg_unified() > 0 && is_pressure_supported() > 0) {
+4423:                         if (cgroup_context_want_memory_pressure(cgroup_context)) {
+4424:                                 r = cg_get_path("memory", params->cgroup_path, "memory.pressure", &memory_pressure_path);
+4425:                                 if (r < 0) {
+4426:                                         *exit_status = EXIT_MEMORY;
+4427:                                         return log_oom();
+4428:                                 }
+4429: 
+4430:                                 r = chmod_and_chown(memory_pressure_path, 0644, uid, gid);
+4431:                                 if (r < 0) {
+4432:                                         log_exec_full_errno(context, params, r == -ENOENT || ERRNO_IS_PRIVILEGE(r) ? LOG_DEBUG : LOG_WARNING, r,
+4433:                                                             "Failed to adjust ownership of '%s', ignoring: %m", memory_pressure_path);
+4434:                                         memory_pressure_path = mfree(memory_pressure_path);
+4435:                                 }
+4436:                         } else if (cgroup_context->memory_pressure_watch == CGROUP_PRESSURE_WATCH_OFF) {
+4437:                                 memory_pressure_path = strdup("/dev/null"); /* /dev/null is explicit indicator for turning of memory pressure watch */
+4438:                                 if (!memory_pressure_path) {
+4439:                                         *exit_status = EXIT_MEMORY;
+4440:                                         return log_oom();
+4441:                                 }
+4442:                         }
+4470:                         shell,
+4471:                         journal_stream_dev,
+4472:                         journal_stream_ino,
+4473:                         memory_pressure_path,
+4474:                         &our_env);
+4475:         if (r < 0) {
+4476:                 *exit_status = EXIT_MEMORY;
+4477:                 return log_oom();
+4664:         if (needs_mount_namespace) {
+4665:                 _cleanup_free_ char *error_path = NULL;
+4666: 
+4667:                 r = apply_mount_namespace(command->flags, context, params, runtime, memory_pressure_path, &error_path);
+4668:                 if (r < 0) {
+4669:                         *exit_status = EXIT_NAMESPACE;
+4670:                         return log_exec_error_errno(context, params, r, "Failed to set up mount namespacing%s%s: %m",
+4671:                                                     error_path ? ": " : "", strempty(error_path));

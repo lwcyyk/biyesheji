@@ -1,0 +1,149 @@
+"""Token-only qualification; no target process, credential or source input read."""
+import ctypes as c
+from ctypes import wintypes as w
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import traceback
+
+ROOT = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+OUT = ROOT / "CC02_FORMAL_TOKEN_AND_DESKTOP_CONTEXT_ACTUAL_V1.json"
+if OUT.exists():
+    raise RuntimeError("RESTRICTED_TOKEN_QUALIFICATION_ALREADY_RECORDED")
+source = ROOT / "CC02_FORMAL_HOST_SOURCE_DRAFT_V9.py.bin"
+raw = source.read_bytes()
+if hashlib.sha256(raw).hexdigest() != "e13fe5c1212dc1556316080729d53a8fdec05edb59e9dda3510174297ab21f37":
+    raise RuntimeError("TOKEN_SOURCE_BINDING")
+spec = importlib.util.spec_from_loader("_cc02_caller_restricted", loader=None, origin=str(source))
+m = importlib.util.module_from_spec(spec)
+m.__file__ = str(source)
+sys.modules[spec.name] = m
+exec(compile(raw, str(source), "exec"), m.__dict__)
+api = m.Win32(m.new_budget())
+adv = c.WinDLL(r"C:\Windows\System32\advapi32.dll", use_last_error=True)
+restrict = adv.CreateRestrictedToken
+restrict.restype = w.BOOL
+restrict.argtypes = (w.HANDLE, w.DWORD, w.DWORD, c.c_void_p, w.DWORD, c.c_void_p,
+                     w.DWORD, c.c_void_p, c.c_void_p)
+parse_sid = adv.ConvertStringSidToSidW
+parse_sid.restype = w.BOOL
+parse_sid.argtypes = (w.LPCWSTR, c.c_void_p)
+lookup = adv.LookupPrivilegeNameW
+lookup.restype = w.BOOL
+lookup.argtypes = (w.LPCWSTR, c.c_void_p, w.LPWSTR, c.c_void_p)
+
+class SidAttributes(c.Structure):
+    _fields_ = [("sid", c.c_void_p), ("attributes", w.DWORD)]
+
+def info(token, kind, maximum):
+    raw = c.create_string_buffer(maximum)
+    used = w.DWORD()
+    api.budget.charge("GetTokenInformation_public_" + str(kind), read=maximum)
+    api.win(api.GetTokenInformation(token.value, kind, raw, maximum, c.byref(used)), "token class")
+    m.need(0 < used.value <= maximum, "PUBLIC_TOKEN_CLASS_BOUND")
+    return raw
+
+def describe(token):
+    data = {str(kind): int.from_bytes(info(token, kind, 4).raw, "little") for kind in (8, 18, 20, 21, 29)}
+    user = info(token, 1, 512)
+    api.budget.charge("public_token_user_sid_and_release", calls=2)
+    data["user_sid"] = api.sid_text(c.c_void_p.from_buffer(user))
+    groups = info(token, 2, 4096)
+    count = int.from_bytes(groups.raw[:4], "little")
+    m.need(count <= 128, "PUBLIC_TOKEN_GROUP_BOUND")
+    data["administrators_group"] = None
+    for index in range(count):
+        item = SidAttributes.from_buffer(groups, 8 + index * c.sizeof(SidAttributes))
+        api.budget.charge("public_group_sid_and_release", calls=2)
+        if api.sid_text(item.sid) == "S-1-5-32-544":
+            data["administrators_group"] = {"attributes": int(item.attributes),
+                "enabled": bool(item.attributes & 4), "deny_only": bool(item.attributes & 16)}
+    privileges = info(token, 3, 4096)
+    count = int.from_bytes(privileges.raw[:4], "little")
+    m.need(count <= 64, "PUBLIC_TOKEN_PRIVILEGE_BOUND")
+    data["privileges"] = []
+    for index in range(count):
+        name = c.create_unicode_buffer(128)
+        length = w.DWORD(128)
+        offset = 4 + 12 * index
+        api.budget.charge("LookupPrivilegeNameW_public", read=256)
+        api.win(lookup(None, c.byref(privileges, offset), name, c.byref(length)), "privilege name")
+        attributes = int.from_bytes(privileges.raw[offset + 8:offset + 12], "little")
+        data["privileges"].append({"name": name.value, "attributes": attributes})
+    return data
+
+
+user32=c.WinDLL(r"C:\Windows\System32\user32.dll",use_last_error=True)
+kernel=c.WinDLL(r"C:\Windows\System32\kernel32.dll",use_last_error=True)
+def bind(lib,name,result,*args):
+ f=getattr(lib,name);f.restype=result;f.argtypes=args;return f
+station=bind(user32,"GetProcessWindowStation",w.HANDLE)
+tid=bind(kernel,"GetCurrentThreadId",w.DWORD)
+desktop=bind(user32,"GetThreadDesktop",w.HANDLE,w.DWORD)
+sec=bind(user32,"GetUserObjectSecurity",w.BOOL,w.HANDLE,c.c_void_p,c.c_void_p,w.DWORD,c.c_void_p)
+user_info=bind(user32,"GetUserObjectInformationW",w.BOOL,w.HANDLE,c.c_int,c.c_void_p,w.DWORD,c.c_void_p)
+def user_object(handle,label,mapping):
+ b=c.create_string_buffer(4096);used=w.DWORD();security=w.DWORD(7)
+ api.budget.charge("GetUserObjectSecurity_"+label,read=4096)
+ api.win(sec(handle,c.byref(security),b,len(b),c.byref(used)),"user object security")
+ name=c.create_unicode_buffer(256)
+ api.budget.charge("GetUserObjectInformation_name_"+label,read=512)
+ api.win(user_info(handle,2,name,c.sizeof(name),c.byref(used)),"user object name")
+ return {"name":name.value,"raw":b,"mapping":mapping}
+def access(raw,token,mapping):
+ privileges=c.create_string_buffer(1024);size=w.DWORD(len(privileges));granted=w.DWORD();ok=w.BOOL()
+ api.budget.charge("AccessCheck_user_object",read=1024)
+ api.win(api.AccessCheck(raw,token.value,0x02000000,c.byref(mapping),privileges,c.byref(size),c.byref(granted),c.byref(ok)),"user object access")
+ return int(granted.value) if ok.value else 0
+def extra(token):
+ result=describe(token)
+ label=info(token,25,256);api.budget.charge("integrity_sid_and_release",calls=2)
+ result["integrity_sid"]=api.sid_text(c.c_void_p.from_buffer(label))
+ result["session"]=int.from_bytes(info(token,12,4).raw,"little")
+ result["authentication_id_hex"]=info(token,10,56).raw[8:16].hex()
+ logon=info(token,28,1024);api.budget.charge("logon_sid_and_release",calls=2)
+ result["logon_sid"]=api.sid_text(SidAttributes.from_buffer(logon,8).sid)
+ result["restricted_sid_count"]=int.from_bytes(info(token,11,1024).raw[:4],"little")
+ default=info(token,6,4096);acl=c.c_void_p.from_buffer(default).value
+ length=int.from_bytes(c.string_at(acl+2,2),"little");m.need(8<=length<=1024,"DEFAULT_ACL_BOUND")
+ result["default_acl_hex"]=c.string_at(acl,length).hex()
+ duplicate=w.HANDLE();api.budget.charge("duplicate_context_identification_token")
+ api.win(api.DuplicateTokenEx(token.value,8,None,1,2,c.byref(duplicate)),"context identification token")
+ with m.OwnedHandle(api,duplicate.value,"context_identification") as checked:
+  result["maximum_user_object_access"]={name:access(obj["raw"],checked,obj["mapping"]) for name,obj in objects.items()}
+ return result
+output={"schema":"cc02-token-and-desktop-context-v1","rows":{},"process_creations":0,"formal_starts":0,"credential_reads":0,"acl_changes":0}
+owned=[];admin=c.c_void_p()
+try:
+ output["administrator"]=m.verified_admin(api,job_free=False)
+ api.budget.charge("borrow_process_window_station")
+ ws=station();m.need(ws,"WINDOW_STATION_REQUIRED")
+ api.budget.charge("borrow_current_thread_desktop",calls=2)
+ ds=desktop(tid());m.need(ds,"DESKTOP_REQUIRED")
+ objects={"window_station":user_object(ws,"station",m.GenericMapping(0x20303,0x2001c,0x20060,0xf037f)),
+          "desktop":user_object(ds,"desktop",m.GenericMapping(0x20041,0x200be,0x20100,0xf01ff))}
+ output["user_objects"]={name:{"name":obj["name"]} for name,obj in objects.items()}
+ value=w.HANDLE();api.budget.charge("open_context_original",calls=2)
+ api.win(api.OpenProcessToken(api.GetCurrentProcess(),0x0a,c.byref(value)),"context original")
+ original=m.OwnedHandle(api,value.value,"context_original");owned.append(original)
+ output["rows"]["original"]=extra(original)
+ api.budget.charge("parse_context_admin_sid_and_release",calls=2)
+ api.win(parse_sid("S-1-5-32-544",c.byref(admin)),"context admin SID")
+ disabled=SidAttributes(admin,0);value=w.HANDLE();api.budget.charge("CreateRestrictedToken_context")
+ api.win(restrict(original.value,5,1,c.byref(disabled),0,None,0,None,c.byref(value)),"context own LUA")
+ lua=m.OwnedHandle(api,value.value,"context_LUA");owned.append(lua)
+ output["rows"]["own_LUA"]=extra(lua)
+ ordinary=api.ordinary_desktop_primary();owned.append(ordinary)
+ output["rows"]["desktop_primary"]=extra(ordinary)
+ output["state"]="CONTEXT_OBSERVATIONS_COMPLETE"
+except BaseException:
+ output["state"]="UNKNOWN";output["traceback"]=traceback.format_exc()
+finally:
+ for handle in reversed(owned):handle.close(tail=True)
+ if admin.value:api.LocalFree(admin)
+output["counter"]=api.budget.snapshot()
+with OUT.open("xb") as file:
+ file.write((json.dumps(output,ensure_ascii=False,separators=(",",":"))+"\n").encode());file.flush();os.fsync(file.fileno())

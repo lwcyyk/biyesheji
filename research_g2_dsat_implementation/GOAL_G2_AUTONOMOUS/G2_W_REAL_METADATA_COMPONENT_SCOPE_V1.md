@@ -1,0 +1,13 @@
+# Existing Worker metadata and output qualification component
+
+本组件沿用既有通用Windows元数据、原进程句柄和原C终端输出方法。研究候选机制0，研究分离预测0，未实现新研究机制。
+
+只启动一个固定CPython3.12.14辅助进程，使用当前P12原runtime、Native、Meter、Bus、child_role和main。完整admit/entered_main不调用，原资源批准及执行旗标保持false。SELF仅在组件内绑定到已核项目源码以准备原源码视图。Claim和上游L角色来自独立工具父进程，实际父PID/创建时刻/映像保留，不将其称为真实L链。
+
+父进程只对自己刚创建并保有原柄的辅助子进程，设置204800/67108864、HARDWS_MAX_ENABLE并回读；必要时只启用自己现有SeIncreaseWorkingSetPrivilege，操作后恢复。无账户、系统权限策略、目录ACL、凭据或服务变更；没有RunAs或管理员窗口接管。
+
+子进程等待一个显式GO字节，随后读取由父进程封存的合成描述符与固定Bootstrap。原Native构造实际核主令牌和工作集，原Worker仅执行GetCurrentProcess/身份/已有Job归属、stdin读取和READY一次写入。原20秒截止产生故障，原C异常hook输出到独立原始文件。匿名stdin使用当前工具继承Job；没有创建R/O/I/Y等Job，没有启动其它研究角色。
+
+辅助进程在45秒外层观察内等待终态，必要时只停止这个原柄对应进程一次；真实终态未知时保管原柄并记录UNKNOWN，保持零重跑。子进程 stdout/stderr 各上界524288字节用于本独立取证，读取仅为项目源码、已有合成草稿、既有最小运行时和新合成描述符。写入上界合计1572864字节，工作集硬上限64MiB；commit峰值观测与commit硬限制分列。完整G2的2MiB/32MiB预算、正式Native额度和八个默认null保持。
+
+验收只证明本Worker组件的实际元数据、原方法和完整辅助输出。保护发布、真实H/L/W链、真实Windows Job场景、完整资源证书均继续独立。

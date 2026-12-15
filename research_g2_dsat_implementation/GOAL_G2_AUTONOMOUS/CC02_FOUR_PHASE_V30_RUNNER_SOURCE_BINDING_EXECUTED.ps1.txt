@@ -1,0 +1,74 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Read-Json([string]$leaf){Get-Content -Raw -LiteralPath $leaf|ConvertFrom-Json -AsHashtable}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+function Write-New([string]$leaf,[byte[]]$bytes){
+    $f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($bytes);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Read-Pin($pin){
+    $b=[IO.File]::ReadAllBytes((Join-Path $root $pin.leaf))
+    if($b.Length -ne $pin.bytes -or (Sha $b) -cne $pin.sha256){throw "Physical $($pin.leaf)"}
+    return ,$b
+}
+$tested=Read-Json 'CC02_FOUR_PHASE_RUNNER_STDOUT_VERIFIED_CHECK_ACTUAL_V1.json'
+$native=Read-Json 'CC02_FOUR_PHASE_RUNNER_STDOUT_MESSAGE_BUILD_V1.json'
+$old=Read-Json 'CC02_FOUR_PHASE_V29_RUNNER_SOURCE_BINDING_ACTUAL_V1.json'
+$previousWork=Read-Json 'CC02_FOUR_PHASE_R2_PREP_SELF_AND_CHUNK_ACTUAL_V1.json'
+if($tested.rows.Count -ne 10 -or @($tested.rows|Where-Object EligibleStdoutBoundary).Count -ne 2 -or
+    $tested.candidate.sha256 -cne $native.candidate.sha256 -or $tested.realLaunchAndLogonInvocations -ne 0){throw 'Actual public pipe evidence'}
+$actualNative=Read-Pin $native.candidate
+$base=Read-Pin @{leaf=$old.source;bytes=$old.bytes;sha256=$old.sha256}
+$source=$enc.GetString($base)
+if(([regex]::Matches($source,[string]$native.baseline.bytes)).Count -ne 2 -or !$source.Contains($native.baseline.sha256)){
+    throw 'Exact V29 compiled native pins'
+}
+$source=$source.Replace([string]$native.baseline.bytes,[string]$native.candidate.bytes).
+    Replace($native.baseline.sha256,$native.candidate.sha256)
+$t=$null;$e=$null
+$ast=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$t,[ref]$e)
+if($e.Count){throw 'V30 parser'}
+$lengthGuard=$ast.Find({param($v) $v -is [Management.Automation.Language.CommandAst] -and
+    $v.GetCommandName() -ceq 'Require' -and $v.Extent.Text.EndsWith("'RUN_NATIVE_LENGTH'")},$true)
+$digestGuard=$ast.Find({param($v) $v -is [Management.Automation.Language.CommandAst] -and
+    $v.GetCommandName() -ceq 'Require' -and $v.Extent.Text.EndsWith("'RUN_NATIVE_SHA'")},$true)
+if(!$lengthGuard -or !$digestGuard){throw 'Actual scope gates'}
+$lenTest=[scriptblock]::Create($lengthGuard.Extent.Text)
+$shaTest=[scriptblock]::Create($digestGuard.Extent.Text)
+function Require([bool]$ok,[string]$errorCode){if(!$ok){throw $errorCode}}
+function Binds([byte[]]$nativeBytes,[string]$nativeDigest){
+    try{& $lenTest;& $shaTest;'ACCEPTED'}catch{$_.Exception.GetBaseException().Message}
+}
+$matrix=[ordered]@{exact=Binds $actualNative $native.candidate.sha256;
+    previous=Binds (Read-Pin $native.baseline) $native.baseline.sha256;wrongSha=Binds $actualNative ('0'*64)}
+if($matrix.exact -cne 'ACCEPTED' -or $matrix.previous -cne 'RUN_NATIVE_LENGTH' -or $matrix.wrongSha -cne 'RUN_NATIVE_SHA'){
+    throw 'V30 new and old proof matrix'
+}
+$new='CC02_SYNTHETIC_SLOT_RUNNER_V30.ps1'
+$newBytes=$enc.GetBytes($source)
+$archive='CC02_FOUR_PHASE_STARTUP_PACK_V3.bin'
+$last=@($old.startupPack.members|Select-Object -Skip 2)
+$bundle=[byte[]]::new($newBytes.Length+$actualNative.Length+$last[0].bytes+$last[1].bytes)
+$members=@(
+    [ordered]@{leaf=$new;bytes=$newBytes.Length;sha256=(Sha $newBytes)},
+    [ordered]@{leaf=$native.candidate.leaf;bytes=$actualNative.Length;sha256=$native.candidate.sha256},
+    $last[0],$last[1]
+)
+$parts=@($newBytes,$actualNative,(Read-Pin $last[0]),(Read-Pin $last[1]))
+$offset=0
+foreach($part in $parts){[Buffer]::BlockCopy($part,0,$bundle,$offset,$part.Length);$offset+=$part.Length}
+$envelopeUse=8192+$newBytes.Length+$actualNative.Length+136
+if($offset -ne $bundle.Length -or $envelopeUse -gt 81920){throw 'Runtime source catalog width'}
+Write-New $new $newBytes
+Write-New $archive $bundle
+$record=[ordered]@{schema='cc02-v30-message-native-source-binding-v1';recordedAt=(Get-Date).ToString('o');
+    source=$new;bytes=$newBytes.Length;sha256=Sha $newBytes;
+    probeBytes=$old.probeBytes;probeSha=$old.probeSha;probeFileId=$old.probeFileId;probeDaclSha=$old.probeDaclSha;
+    native=$native.candidate;matrix=$matrix;maxKnownSourceCatalogBytes=$envelopeUse;catalogCapacity=81920;
+    startupPack=[ordered]@{leaf=$archive;bytes=$bundle.Length;sha256=Sha $bundle;members=$members};
+    originalConditionalWork=$previousWork.workConditional;projectedSameScopeWork=$previousWork.workConditional-$tested.conditionalPriorSuccessWorkCallsSaved;
+    actualHostRebound=$false;formalStarts=0;mainInvocations=0;credentialReads=0}
+$json=$record|ConvertTo-Json -Depth 11 -Compress
+Write-New 'CC02_FOUR_PHASE_V30_RUNNER_SOURCE_BINDING_ACTUAL_V1.json' ($enc.GetBytes($json+[char]10))
+$json

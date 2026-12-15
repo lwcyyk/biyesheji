@@ -1,0 +1,120 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$encoding=[Text.UTF8Encoding]::new($false,$true)
+function Text([string]$leaf){[IO.File]::ReadAllText((Join-Path $root $leaf),$encoding)}
+function Json([string]$leaf){Text $leaf|ConvertFrom-Json -AsHashtable}
+function Sha([byte[]]$bytes){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))}
+function Write-New([string]$leaf,[byte[]]$bytes){
+    $file=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$file.Write($bytes);$file.Flush($true)}finally{$file.Dispose()}
+}
+function Edit([string]$text,$changes){
+    foreach($change in $changes.GetEnumerator()){
+        if(-not $text.Contains($change.Key)){throw ('Frozen source anchor '+$change.Key)}
+        $text=$text.Replace($change.Key,$change.Value)
+    }
+    return $text
+}
+$old=Json 'CC02_FOUR_PHASE_R2_EXIT_PIN_HOST_CHAIN_BUILD_V1.json'
+$measurement=Json 'CC02_FOUR_PHASE_R5_FIXED_COMMAND_STATE_ACTUAL_V6.json'
+$epoch=Json 'CC02_FOUR_PHASE_RUNTIME_REBOOT_REBASE_ACTUAL_V2.json'
+if(-not $measurement.targetMet -or $measurement.rows.Count -ne 2 -or
+    [datetimeoffset](Get-CimInstance Win32_OperatingSystem).LastBootUpTime -ne [datetimeoffset]$epoch.bootTime){throw 'Fixed state evidence prerequisite'}
+$tpa=[IO.File]::ReadAllBytes((Join-Path $root $epoch.tpaLeaf))
+if((Sha $tpa) -cne $old.host.tpaSha){throw 'Current TPA digest'}
+$assemblyPaths=$encoding.GetString($tpa).Split([IO.Path]::PathSeparator)
+$compiler=Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$start=$compiler.IndexOf('$runtime=');$end=$compiler.IndexOf('$test=Build ')
+if($start -lt 0 -or $end -le $start){throw 'Compiler boundary'}
+$compiler=$compiler.Substring($start,$end-$start)
+$managedCompiler=$compiler.Replace('[IO.Directory]::EnumerateFiles($runtime,''*.dll'')','$assemblyPaths').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication').Replace('function Build(','function Build-Hosted(')
+. ([ScriptBlock]::Create($managedCompiler))
+$hostText=Text $old.host.sources[0]
+$control=Build-Hosted 'CC02HostedRunnerEntryV12' @($hostText)
+if((Sha $control) -cne $old.host.dllSha -or $control.Length -ne $old.host.dllBytes){throw 'Host V12 deterministic source control'}
+$factory=@'
+    static InitialSessionState CreateCommandState()
+    {
+        var state=InitialSessionState.Create();
+        state.LanguageMode=PSLanguageMode.FullLanguage;
+        state.Variables.Add(new SessionStateVariableEntry("IsWindows",OperatingSystem.IsWindows(),"Runtime platform"));
+        state.Variables.Add(new SessionStateVariableEntry("PSModuleAutoLoadingPreference","None","Fixed source commands"));
+        var core=typeof(PowerShell).Assembly;
+        var utility=Assembly.Load(new AssemblyName("Microsoft.PowerShell.Commands.Utility"));
+        var management=Assembly.Load(new AssemblyName("Microsoft.PowerShell.Commands.Management"));
+        void Add(string name,Assembly source,string type) =>
+            state.Commands.Add(new SessionStateCmdletEntry(name,source.GetType("Microsoft.PowerShell.Commands."+type,true),null));
+        Add("Set-StrictMode",core,"SetStrictModeCommand");
+        Add("Where-Object",core,"WhereObjectCommand");
+        Add("ConvertTo-Json",utility,"ConvertToJsonCommand");
+        Add("ConvertFrom-Json",utility,"ConvertFromJsonCommand");
+        Add("Get-Service",management,"GetServiceCommand");
+        return state;
+    }
+
+'@
+$main='    public static int Main(string[] args)'
+if([regex]::Matches($hostText,[regex]::Escape($main)).Count -ne 1){throw 'Fixed host Main anchor'}
+$hostText=$hostText.Replace($main,$factory+[char]10+$main)
+$hostExe='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V13.exe'
+$hostDll='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V13.dll'
+$hostText=Edit $hostText ([ordered]@{$old.host.exe=$hostExe;'InitialSessionState.CreateDefault2()'='CreateCommandState()'})
+$payload=Build-Hosted 'CC02HostedRunnerEntryV13' @($hostText)
+$payloadSha=Sha $payload
+$hostSource='CC02_FOUR_PHASE_HOSTED_RUNNER_FIXED_ENTRY_V13.cs'
+$hostCpp='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_EMBEDDED_TPA_V15.cpp'
+$cpp=Edit (Text $old.host.sources[1]) ([ordered]@{
+    $old.host.dll=$hostDll
+    ($old.host.dllBytes.ToString()+',"'+$old.host.dllSha+'"')=($payload.Length.ToString()+',"'+$payloadSha+'"')
+})
+Write-New $hostSource ($encoding.GetBytes($hostText));Write-New $hostCpp ($encoding.GetBytes($cpp));Write-New $hostDll $payload
+if(Test-Path -LiteralPath $hostExe){throw 'New host exists'}
+& 'C:\Strawberry\c\bin\g++.exe' '-std=c++17' '-Wall' '-Wextra' '-Wno-cast-function-type' '-Os' '-municode' '-DNTDDI_VERSION=0x0A000000' '-D_WIN32_WINNT=0x0A00' '-static-libgcc' '-static-libstdc++' '-o' $hostExe $hostCpp '-lbcrypt'
+if($LASTEXITCODE -ne 0){throw 'New host compiler'}
+$exe=[IO.File]::ReadAllBytes((Join-Path $root $hostExe))
+$binaryText=[Text.Encoding]::Latin1.GetString($exe);$tpaText=[Text.Encoding]::Latin1.GetString($tpa)
+$tpaOffset=$binaryText.IndexOf($tpaText,[StringComparison]::Ordinal)
+if($tpaOffset -lt 0 -or -not $binaryText.Contains($payloadSha)){throw 'Embedded source binding'}
+$supervisorCompiler=$compiler.Replace('::DynamicallyLinkedLibrary','::ConsoleApplication').Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(')
+. ([ScriptBlock]::Create($supervisorCompiler))
+$supervisorSource='CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V56.cs'
+$supervisorDll='CC02_FOUR_PHASE_SUPERVISOR_FIXED_COMMANDS_V1.dll'
+$supervisor=Edit (Text $old.supervisor.source) ([ordered]@{
+    $old.host.exe=$hostExe;$old.host.exeSha=(Sha $exe)
+    ('Pin(m,RunnerImage,'+$old.host.exeBytes+','+$old.host.exeBytes+',')=('Pin(m,RunnerImage,'+$exe.Length+','+$exe.Length+',')
+})
+Write-New $supervisorSource ($encoding.GetBytes($supervisor))
+$receiverLeaf='CC02_SYNTHETIC_SLOT_SUPERVISOR_V28.ps1'
+$receiver=[regex]::Match((Text $receiverLeaf),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(-not $receiver){throw 'Frozen receiver'}
+$links=@($old.supervisor.links|ForEach-Object {$_.Replace($old.supervisor.source,$supervisorSource)})
+$supervisorImage=Build 'CC02SupervisorV56FixedCommands' (@($receiver)+@(foreach($n in $links){if($n -cne $receiverLeaf){Text $n}}))
+Write-New $supervisorDll $supervisorImage
+$supervisorAssembly=[Reflection.Assembly]::Load($supervisorImage)
+$supervisorMvid=$supervisorAssembly.ManifestModule.ModuleVersionId.ToString('D')
+$import='CC02_FOUR_PHASE_OUTER_SUPERVISOR_GATE_IMPORT_V14.cs.txt'
+$gate='CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V18.cs.txt'
+$entry='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V21.cs.txt'
+$outerDll='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V26.dll'
+$importText=Edit $supervisor ([ordered]@{'    static void CheckGuard(JsonElement scope)'='    internal static void CheckGuard(JsonElement scope)';'    static void CheckScopeSources(JsonElement scope)'='    internal static void CheckScopeSources(JsonElement scope)'})
+$gateText=Edit (Text 'CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V17.cs.txt') ([ordered]@{
+    ($old.supervisor.build+'",'+$old.supervisor.bytes+',"'+$old.supervisor.sha256+'"')=($supervisorDll+'",'+$supervisorImage.Length+',"'+(Sha $supervisorImage)+'"')
+    ($old.host.dll+'",'+$old.host.dllBytes+',"'+$old.host.dllSha+'"')=($hostDll+'",'+$payload.Length+',"'+$payloadSha+'"')
+})
+$entryText=Edit (Text 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V20.cs.txt') ([ordered]@{$old.supervisor.build=$supervisorDll;$old.supervisor.mvid=$supervisorMvid})
+Write-New $import ($encoding.GetBytes($importText));Write-New $gate ($encoding.GetBytes($gateText));Write-New $entry ($encoding.GetBytes($entryText))
+$outerCompiler=$supervisorCompiler.Replace('function Build(','function Build-Outer(').Replace('WithDeterministic($true)','WithDeterministic($true).WithMainTypeName("CC02OuterFormalEntryV1")')
+. ([ScriptBlock]::Create($outerCompiler))
+$outerLinks=@($old.outer.linkedSources|ForEach-Object {$_.Replace('CC02_FOUR_PHASE_OUTER_SUPERVISOR_GATE_IMPORT_V13.cs.txt',$import).
+    Replace('CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V17.cs.txt',$gate).Replace('CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V20.cs.txt',$entry)})
+$outer=Build-Outer 'CC02FourPhaseOuterFormalEntryCandidateV26' (@($receiver)+@(foreach($n in $outerLinks){if($n -cne $receiverLeaf){Text $n}}))
+Write-New $outerDll $outer
+$outerAssembly=[Reflection.Assembly]::Load($outer)
+$record=[ordered]@{schema='cc02-fixed-command-host-chain-build-v1';recordedAt=[DateTimeOffset]::Now.ToString('o');binding=$old.binding
+    host=[ordered]@{exe=$hostExe;exeBytes=$exe.Length;exeSha=Sha $exe;dll=$hostDll;dllBytes=$payload.Length;dllSha=$payloadSha;sources=@($hostSource,$hostCpp);tpaBytes=$tpa.Length;tpaSha=$epoch.tpaSha256;actualTpaOffset=$tpaOffset;paths=279;fixedCommands=5;providers=0}
+    supervisor=[ordered]@{source=$supervisorSource;build=$supervisorDll;bytes=$supervisorImage.Length;sha256=Sha $supervisorImage;mvid=$supervisorMvid;links=$links}
+    outer=[ordered]@{build=$outerDll;bytes=$outer.Length;sha256=Sha $outer;mvid=$outerAssembly.ManifestModule.ModuleVersionId.ToString('D');linkedSources=$outerLinks}
+    runtimeTrust='INCOMPLETE';jointAdmission='INCOMPLETE';formalStarts=0;remaining=1;credentialReads=0;protectedWrites=0}
+Write-New 'CC02_FOUR_PHASE_FIXED_COMMAND_HOST_CHAIN_BUILD_V1.json' ($encoding.GetBytes(($record|ConvertTo-Json -Depth 16 -Compress)+[char]10))
+[pscustomobject]$record.outer|Select-Object build,bytes,sha256,mvid|ConvertTo-Json -Compress

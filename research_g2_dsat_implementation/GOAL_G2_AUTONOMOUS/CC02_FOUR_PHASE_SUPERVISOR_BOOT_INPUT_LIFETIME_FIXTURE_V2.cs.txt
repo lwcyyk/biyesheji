@@ -1,0 +1,165 @@
+using System;
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02BootLifetimeWitness
+{
+    const BindingFlags Static=BindingFlags.Static|BindingFlags.NonPublic;
+    const BindingFlags Instance=BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public;
+    static readonly string[] Members={"Scope","Proof","Bootstrap","Binder","MasterFrame"};
+    delegate object Decode(ReadOnlySpan<byte> wire);
+    static void Need(bool yes,string issue){if(!yes)throw new InvalidOperationException(issue);}
+    static object Member(object value,string name){
+        var type=value.GetType();
+        return (type.GetProperty(name,Instance)?.GetValue(value))??type.GetField(name,Instance)?.GetValue(value);
+    }
+    static byte[] Bytes(int length,int multiplier){
+        var body=new byte[length];
+        for(int i=0;i<length;i++)body[i]=(byte)(7+i*multiplier);
+        return body;
+    }
+    static long Deadline()=>Stopwatch.GetTimestamp()+5*Stopwatch.Frequency;
+    static object Meter(Type receiver,long deadline){
+        var meterType=receiver.GetNestedType("Meter",Instance);
+        return Activator.CreateInstance(meterType,Instance,null,new object[]{deadline,deadline},null);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static (object,WeakReference[]) DecodeExample(Assembly linked,bool drop){
+        Type wire=linked.GetType("CC02OuterAdmissionWireV4",true);
+        var scope=Bytes(2923,17);var proof=Bytes(1915,61);
+        byte[] frame=(byte[])wire.GetMethod("Pack",Static).Invoke(null,new object[]{
+            Bytes(24,13),Bytes(32,41),SHA256.HashData(scope),SHA256.HashData(proof),Bytes(112,73),scope,proof,
+            Bytes(2694,79),Bytes(9216,83)});
+        var decode=(Decode)wire.GetMethod("Decode",Static).CreateDelegate(typeof(Decode));
+        var material=decode(frame);
+        var refs=new WeakReference[Members.Length];
+        int total=0;
+        for(int i=0;i<refs.Length;i++){
+            var arr=(byte[])Member(material,Members[i]);
+            refs[i]=new WeakReference(arr);
+            total+=arr.Length;
+        }
+        Need(total==16860,"ACTUAL_DECODED_WIDTH");
+        if(drop){
+            var method=material.GetType().GetMethod("RelinquishPayload",Instance);
+            method.Invoke(material,null);
+            foreach(string name in Members)Need(Member(material,name)==null,"DECODED_ALIAS_RETAINED");
+            Need(Member(material,"Adoption")!=null&&Member(material,"ScopeSha") is string&&Member(material,"ProofSha") is string,
+                "ADOPTED_METADATA_RETIRED");
+            string duplicate=null;
+            try{method.Invoke(material,null);}
+            catch(TargetInvocationException e){duplicate=e.InnerException.Message;}
+            Need(duplicate=="OUTER_WIRE_PAYLOAD_RELEASED","DUPLICATE_RELEASE");
+        }
+        return (material,refs);
+    }
+    static void Collect(){
+        GC.Collect(GC.MaxGeneration,GCCollectionMode.Forced,true,true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(GC.MaxGeneration,GCCollectionMode.Forced,true,true);
+    }
+    static int Count(WeakReference[] refs){
+        int count=0;
+        foreach(var r in refs){if(r.IsAlive)count++;}
+        return count;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static (JsonDocument,WeakReference) ScopeDocument(){
+        var text=Encoding.UTF8.GetBytes("{\"anchor\":\""+new string('x',2910)+"\"}");
+        Need(text.Length==2923,"SCOPE_FIXTURE_WIDTH");
+        return (JsonDocument.Parse(text,new JsonDocumentOptions{MaxDepth=12}),new WeakReference(text));
+    }
+
+    static object Send(Assembly linked,bool refuse,bool revised){
+        var type=linked.GetType("CC02RunReceiverV18",true);
+        var send=type.GetMethod("SendBootstrap",Static);
+        var binder=Bytes(9216,163);
+        string key="cc02-actual-boot-ownership-"+Guid.NewGuid().ToString("N");
+        string temp=Path.Combine(Path.GetTempPath(),key);
+        object details;
+        using(var file=new FileStream(temp,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.Read,1,
+            FileOptions.DeleteOnClose|FileOptions.WriteThrough))
+        using(var reader=new NamedPipeClientStream(".",key,PipeDirection.In,PipeOptions.Asynchronous))
+        using(var writer=new NamedPipeServerStream(key,PipeDirection.Out,1,PipeTransmissionMode.Message,
+            PipeOptions.Asynchronous,4096,16384))
+        using(var current=Process.GetCurrentProcess()){
+            byte[] original={7,9,11};
+            file.Write(original);file.Flush(true);
+            var conn=writer.WaitForConnectionAsync();
+            reader.Connect(4000);
+            conn.WaitAsync(TimeSpan.FromSeconds(4)).GetAwaiter().GetResult();
+            long end=Deadline();
+            object meter=Meter(type,end);
+            var countField=meter.GetType().GetField("Work",Instance);
+            if(refuse)countField.SetValue(meter,2000);
+            using var timer=new CancellationTokenSource(4000);
+            byte[] bytes=new byte[9224];
+            Task observed=reader.ReadExactlyAsync(bytes,timer.Token).AsTask();
+            using var borrowed=new SafeFileHandle(current.SafeHandle.DangerousGetHandle(),false);
+            object[] args={meter,writer,file.SafeFileHandle,borrowed,binder,end};
+            string issue=null;
+            try{send.Invoke(null,args);}
+            catch(TargetInvocationException e){issue=e.InnerException.Message;}
+            int calls=(int)countField.GetValue(meter)-(refuse?2000:0);
+            int writes=(int)Member(meter,"Written");
+            if(refuse){
+                Need(issue!=null&&ReferenceEquals(args[4],binder)&&calls==0&&writes==0,"REJECTED_BINDER_NOT_PRESERVED");
+                timer.Cancel();
+                try{observed.GetAwaiter().GetResult();}
+                catch(OperationCanceledException) when(timer.IsCancellationRequested){}
+                details=new{calls,writes,issue,sourceRetained=true,read=0};
+            }else{
+                Need(issue==null&&calls==2&&writes==9224&&
+                    (revised?args[4]==null:ReferenceEquals(args[4],binder)),"BOOT_SEND_REFERENCE_OR_COST");
+                observed.WaitAsync(TimeSpan.FromSeconds(4)).GetAwaiter().GetResult();
+                long value=BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(9216));
+                Need(value>0,"BOOT_DUPLICATE_VALUE");
+                using var transferred=new SafeFileHandle(new IntPtr(value),true);
+                var back=new byte[4];
+                Need(RandomAccess.Read(transferred,back,0)==3&&back.AsSpan(0,3).SequenceEqual(original)&&
+                    bytes.AsSpan(0,9216).SequenceEqual(binder),"ORIGINAL_MESSAGE_OR_FILE");
+                details=new{calls,writes,read=bytes.Length,binderExact=true,originalFile=true,sourceCleared=args[4]==null};
+            }
+        }
+        Need(!File.Exists(temp),"FIXTURE_FILE_NOT_REAPED");
+        return details;
+    }
+
+    public static int Main(string[] args) {
+        Need(args.Length==2,"FIXTURE_ARGUMENT_COUNT");
+        var baseline=Assembly.LoadFrom(Path.GetFullPath(args[0]));
+        var next=Assembly.LoadFrom(Path.GetFullPath(args[1]));
+        var (older,oldRefs)=DecodeExample(baseline,false);
+        var (newer,newRefs)=DecodeExample(next,true);
+        Collect();
+        int oldAlive=Count(oldRefs),newAlive=Count(newRefs);
+        Need(oldAlive==5&&newAlive==0,"DECODED_ARRAY_LIFETIME");
+        GC.KeepAlive(older);GC.KeepAlive(newer);
+        var (document,documentSource)=ScopeDocument();
+        Collect();
+        bool before=documentSource.IsAlive;
+        document.Dispose();
+        Collect();
+        bool after=documentSource.IsAlive;
+        GC.KeepAlive(document);
+        Need(before&&!after,"SCOPE_DOCUMENT_BORROW");
+        Console.WriteLine(JsonSerializer.Serialize(new{schema="cc02-supervisor-boot-ownership-real-win32-v1",
+            runtime=Environment.Version.ToString(),oldAlive,newAlive,originalNamedPayload=16860,
+            scopeFixtureBytes=2923,documentSourceBeforeDispose=before,documentSourceAfterDispose=after,
+            oldDelivery=Send(baseline,false,false),newDelivery=Send(next,false,true),rejectedDelivery=Send(next,true,true),
+            formalStarts=0,protectedWrites=0,credentialReads=0}));
+        return 0;
+    }
+}

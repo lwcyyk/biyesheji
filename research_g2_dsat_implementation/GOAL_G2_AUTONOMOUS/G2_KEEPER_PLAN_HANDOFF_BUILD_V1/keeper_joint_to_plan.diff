@@ -1,0 +1,150 @@
+--- keeper_joint_candidate.c
++++ keeper_plan_component_v2.c
+@@ -22,6 +22,8 @@
+     DWORD entry_pid, entry_exit;
+     uint64_t entry_created, entry_exited;
+     BOOL entry_create_issued, entry_create_returned, entry_terminal, entry_launch_copies_closed;
++    BOOL plan_peers_matched, plan_sender_closed;
++    DWORD plan_writes, plan_bytes;
+ } G2SourceKeeper;
+ static G2SourceKeeper keeper;
+ #if !G2_KEEPER_RELEASE
+@@ -133,15 +135,63 @@
+ }
+ 
+ #if !G2_KEEPER_RELEASE
+-#define G2_KEEPER_COMPONENT_ENTRY RESEARCH_PATH L"\\G2_KEEPER_JOINT_HANDOFF_BUILD_V1\\entry_diagnostic.exe"
++#define G2_KEEPER_COMPONENT_ENTRY RESEARCH_PATH L"\\G2_KEEPER_PLAN_HANDOFF_BUILD_V1\\entry_diagnostic_v2.exe"
+ #define G2_KEEPER_COMPONENT_CREATE ((Op)(O_LAST + 83))
+ #define G2_KEEPER_COMPONENT_STOP ((Op)(O_LAST + 84))
++#define JOINT_CREATE_PIPE ((Op)(O_LAST + 90))
++#define JOINT_CONNECT_PIPE ((Op)(O_LAST + 91))
++#define JOINT_CLIENT_PID ((Op)(O_LAST + 92))
++#define JOINT_SERVER_PID ((Op)(O_LAST + 93))
++#define JOINT_UTF8 ((Op)(O_LAST + 94))
++#define JOINT_FRAME_CAP 4096U
++#define JOINT_PLAN_PATH RESEARCH_PATH L"\\G2_KEEPER_PLAN_HANDOFF_BUILD_V1\\fixture-plan.json"
++static BOOL joint_input(HANDLE *input, HANDLE *sender)
++{
++    wchar_t name[128]; SECURITY_ATTRIBUTES inheritable={sizeof(inheritable),NULL,TRUE};
++    DWORD self,client=0,server=0,flags=0;
++    self=(DWORD)CALL(O_PID,4,0,GetProcessId((HANDLE)(LONG_PTR)-1));
++    if (!self || swprintf_s(name,_countof(name),L"\\\\.\\pipe\\G2-Joint-Plan-%lu-%llu",self,(unsigned long long)C.last_qpc)<=0)
++        return fail("JOINT_PIPE_NAME",0);
++    *input=hold((HANDLE)(UINT_PTR)CALL(JOINT_CREATE_PIPE,0,0,CreateNamedPipeW(name,
++        PIPE_ACCESS_INBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE,
++        PIPE_TYPE_MESSAGE|PIPE_READMODE_MESSAGE|PIPE_NOWAIT|PIPE_REJECT_REMOTE_CLIENTS,
++        1,0,JOINT_FRAME_CAP,1000,&inheritable)),"joint_plan_reader");
++    if (!*input) return fail("JOINT_PIPE_CREATE",C.last_error);
++    *sender=hold((HANDLE)(UINT_PTR)CALL(O_OPEN,0,0,CreateFileW(name,GENERIC_WRITE,0,NULL,OPEN_EXISTING,0,NULL)),"joint_plan_sender");
++    if (!*sender || (!CALL(JOINT_CONNECT_PIPE,0,0,ConnectNamedPipe(*input,NULL)) && C.last_error!=ERROR_PIPE_CONNECTED) ||
++        !CALL(JOINT_CLIENT_PID,4,0,GetNamedPipeClientProcessId(*input,&client)) || client!=self ||
++        !CALL(JOINT_SERVER_PID,4,0,GetNamedPipeServerProcessId(*sender,&server)) || server!=self ||
++        !CALL(O_HANDLE_INFO,4,0,GetHandleInformation(*sender,&flags)) || (flags&HANDLE_FLAG_INHERIT))
++        return fail("JOINT_PIPE_PEERS_OR_INHERITANCE",C.last_error);
++    keeper.plan_peers_matched=TRUE;return TRUE;
++}
++static BOOL joint_send_birth_frame(HANDLE sender,DWORD pid,uint64_t born,BOOL wrong_digest)
++{
++    char stamp[48],digest[65],path[PATH_CAP*3],frame[JOINT_FRAME_CAP];
++    DWORD wrote=0;int stamp_bytes,path_bytes,frame_bytes;
++    stamp_bytes=snprintf(stamp,sizeof(stamp),"%lu/%llu",pid,(unsigned long long)born);
++    if (stamp_bytes<=0 || (size_t)stamp_bytes>=sizeof(stamp)) return fail("JOINT_PLAN_STAMP",0);
++    hash_memory(stamp,(size_t)stamp_bytes,digest);
++    if (wrong_digest) digest[0]=digest[0]=='0'?'1':'0';
++    path_bytes=(int)CALL(JOINT_UTF8,sizeof(path),0,WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,
++        JOINT_PLAN_PATH,-1,path,sizeof(path),NULL,NULL));
++    if (!path_bytes) return fail("JOINT_PLAN_PATH",C.last_error);
++    frame_bytes=snprintf(frame,sizeof(frame),"G2NATIVE1\n%s\n%s\n",digest,path);
++    if (frame_bytes<=0 || (size_t)frame_bytes>=sizeof(frame) || keeper.plan_writes) return fail("JOINT_PLAN_FRAME",0);
++    ++keeper.plan_writes;
++    if (!CALL_IO(O_WRITE,0,(DWORD)frame_bytes,WriteFile(sender,frame,(DWORD)frame_bytes,&wrote,NULL),wrote) || wrote!=(DWORD)frame_bytes) {
++        C.uncertain=TRUE;return fail("JOINT_PLAN_WRITE_UNKNOWN",C.last_error);
++    }
++    keeper.plan_bytes=wrote;
++    if (!close_held(sender)) return FALSE;
++    keeper.plan_sender_closed=TRUE;return TRUE;
++}
+ static BOOL fixture_entry_lanes(BOOL bad_section)
+ {
+     size_t n;
+     const wchar_t *paths[2];
+-    paths[0] = bad_section ? RESEARCH_PATH L"\\G2_KEEPER_JOINT_HANDOFF_BUILD_V1\\bad-entry-stdout.raw" : RESEARCH_PATH L"\\G2_KEEPER_JOINT_HANDOFF_BUILD_V1\\good-entry-stdout.raw";
+-    paths[1] = bad_section ? RESEARCH_PATH L"\\G2_KEEPER_JOINT_HANDOFF_BUILD_V1\\bad-entry-stderr.raw" : RESEARCH_PATH L"\\G2_KEEPER_JOINT_HANDOFF_BUILD_V1\\good-entry-stderr.raw";
++    paths[0] = bad_section ? RESEARCH_PATH L"\\G2_KEEPER_PLAN_HANDOFF_BUILD_V1\\bad-entry-stdout.raw" : RESEARCH_PATH L"\\G2_KEEPER_PLAN_HANDOFF_BUILD_V1\\good-entry-stdout.raw";
++    paths[1] = bad_section ? RESEARCH_PATH L"\\G2_KEEPER_PLAN_HANDOFF_BUILD_V1\\bad-entry-stderr.raw" : RESEARCH_PATH L"\\G2_KEEPER_PLAN_HANDOFF_BUILD_V1\\good-entry-stderr.raw";
+     for (n = 0; n < 2; ++n) {
+         Sink *sink = &entry_lanes[n]; Identity writer = {0};
+         wcscpy_s(sink->path, PATH_CAP, paths[n]); sink->cap = 8192; sink->lock.Offset = sink->cap;
+@@ -163,7 +213,7 @@
+ static BOOL g2_keeper_component_entry(const char *expected_sha, BOOL bad_section)
+ {
+     Pin image_pin = {0};
+-    HANDLE meta = NULL, section = NULL, wrong = NULL, input = NULL, issuer_handle = NULL;
++    HANDLE meta = NULL, section = NULL, input = NULL, sender = NULL, issuer_handle = NULL;
+     HANDLE list[2 * G2_FORMAL_PROVIDER_COUNT + 6];
+     STARTUPINFOEXW startup = {0};
+     PROCESS_INFORMATION pi = {0};
+@@ -185,10 +235,9 @@
+     meta = g2_source_observer_duplicate(image_pin.handle, TRUE);
+     section = g2_source_map_grant(image_pin.handle);
+     if (!meta || !section) return FALSE;
+-    if (bad_section) { wrong = g2_source_map_grant(keeper.provider[0].handle); if (!wrong) return FALSE; }
+     for (i = 0; i < 2 * G2_FORMAL_PROVIDER_COUNT; ++i) list[i] = keeper.grants[i];
+     list[2 * G2_FORMAL_PROVIDER_COUNT] = meta;
+-    list[2 * G2_FORMAL_PROVIDER_COUNT + 1] = bad_section ? wrong : section;
++    list[2 * G2_FORMAL_PROVIDER_COUNT + 1] = section;
+     if (!fixture_entry_lanes(bad_section)) return FALSE;
+     issuer_pid = (DWORD)CALL(O_PID, sizeof(DWORD), 0, GetProcessId((HANDLE)(LONG_PTR)-1));
+     if (!issuer_pid || !CALL(O_TIMES, 32, 0, GetProcessTimes((HANDLE)(LONG_PTR)-1, &issuer_born, &issuer_exit, &issuer_kernel, &issuer_user)) ||
+@@ -197,8 +246,7 @@
+              (HANDLE)(LONG_PTR)-1, &issuer_handle, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, TRUE, 0)) || !issuer_handle)
+         return fail("JOINT_ISSUER_HANDLE_CREATE", C.last_error);
+     hold(issuer_handle,"joint_fixture_self_query_wait");
+-    input = open_file(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FALSE, TRUE, NULL);
+-    if (!input) return FALSE;
++    if (!joint_input(&input,&sender)) return FALSE;
+     list[2 * G2_FORMAL_PROVIDER_COUNT + 2] = input;
+     list[2 * G2_FORMAL_PROVIDER_COUNT + 3] = entry_lanes[0].writer;
+     list[2 * G2_FORMAL_PROVIDER_COUNT + 4] = entry_lanes[1].writer;
+@@ -247,11 +295,14 @@
+         !CALL(O_IMAGE, sizeof(observed), 0, QueryFullProcessImageNameW(keeper.entry_process, 0, observed, &chars)) ||
+         chars >= PATH_CAP || _wcsicmp(observed, image_pin.path)) goto finish;
+     keeper.entry_created = ft64(born);
++    if (!joint_send_birth_frame(sender,keeper.entry_pid,keeper.entry_created,bad_section) ||
++        !keeper.plan_sender_closed || keeper.plan_writes!=1) goto finish;
++    sender = NULL;
+     if (!CALL(O_ATTRIBUTE_DELETE, 0, 0, (DeleteProcThreadAttributeList(startup.lpAttributeList), 1))) goto finish;
+     attributes_ready = FALSE;
+     for (i = 0; i < 2 * G2_FORMAL_PROVIDER_COUNT; ++i)
+         if (!close_held(keeper.grants[i])) goto finish;
+-    if (!close_held(meta) || !close_held(section) || (wrong && !close_held(wrong)) ||
++    if (!close_held(meta) || !close_held(section) ||
+         !close_held(input) || !close_held(entry_lanes[0].writer) || !close_held(entry_lanes[1].writer) ||
+         !close_held(issuer_handle)) goto finish;
+     issuer_handle = NULL; input = NULL; entry_lanes[0].writer = NULL; entry_lanes[1].writer = NULL;
+@@ -266,7 +317,7 @@
+     keeper.entry_exited = ft64(exited); keeper.entry_terminal = TRUE;
+     if (!same_file_end(image_pin.handle, &image_pin.identity)) goto finish;
+     if (!sink_finalize(&entry_lanes[0], TRUE) || !sink_finalize(&entry_lanes[1], TRUE)) goto finish;
+-    if (bad_section ? keeper.entry_exit != 3 :
++    if (bad_section ? keeper.entry_exit != 4 :
+         ((keeper.entry_exit & 0xff000000UL) != G2_ROLE_SOURCE_TAG ||
+          !(keeper.entry_exit & (1UL << G2_FORMAL_PROVIDER_COUNT)))) goto finish;
+     ok = TRUE;
+@@ -356,6 +407,7 @@
+            "\"peak_handles\":%zu,\"known_handles\":%zu,\"formal_issuer_qualified\":false,"
+            "\"entry_starts\":%u,\"entry_pid\":%lu,\"entry_created\":\"%llu\",\"entry_exited\":\"%llu\","
+            "\"entry_exit\":%lu,\"entry_terminal\":%s,\"entry_launch_copies_closed\":%s,"
++           "\"plan_peers_matched\":%s,\"plan_sender_closed\":%s,\"plan_writes\":%lu,\"plan_bytes\":%lu,"
+            "\"stdout_bytes\":%lld,\"stdout_sha\":\"%s\",\"stdout_eof\":%s,\"stderr_bytes\":%lld,\"stderr_sha\":\"%s\",\"stderr_eof\":%s,\"formal_starts\":0}\n",
+            component && ready && finals && released ? "PASS_COMPONENT" : "INCOMPLETE", C.issue,
+            component?"true":"false", keeper.self.sha, keeper.self_backing_verified?"true":"false",
+@@ -367,6 +419,7 @@
+            keeper.entry_create_issued ? 1U : 0U, keeper.entry_pid,
+            (unsigned long long)keeper.entry_created, (unsigned long long)keeper.entry_exited,
+            keeper.entry_exit, keeper.entry_terminal?"true":"false", keeper.entry_launch_copies_closed?"true":"false",
++           keeper.plan_peers_matched?"true":"false", keeper.plan_sender_closed?"true":"false",keeper.plan_writes,keeper.plan_bytes,
+            (long long)entry_lanes[0].final_id.bytes, entry_lanes[0].sha, entry_lanes[0].eof?"true":"false",
+            (long long)entry_lanes[1].final_id.bytes, entry_lanes[1].sha, entry_lanes[1].eof?"true":"false");
+     return component && ready && finals && released ? 0 : 2;

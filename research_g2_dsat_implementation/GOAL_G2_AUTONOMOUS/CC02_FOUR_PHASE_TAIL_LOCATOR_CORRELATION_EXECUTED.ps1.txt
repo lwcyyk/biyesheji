@@ -1,0 +1,73 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$receiver=[regex]::Match([IO.File]::ReadAllText((Join-Path $root 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V18.ps1'),$utf8),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$receiver){throw 'RECEIVER_SOURCE_BOUNDARY'}
+Add-Type -TypeDefinition $receiver -ErrorAction Stop
+$t=[CC02RunReceiverV18]
+$method=$t.GetMethod('CheckStoredLocator',[Reflection.BindingFlags]'Static,NonPublic')
+$meterType=$t.GetNestedType('Meter',[Reflection.BindingFlags]'NonPublic')
+if($null -eq $method -or $null -eq $meterType){throw 'RECEIVER_TEST_TARGET'}
+$maximum=99168
+$offset=98304
+$bytes=[byte[]]::new($maximum)
+[Random]::new(251).NextBytes($bytes)
+$digest=[Security.Cryptography.SHA256]::HashData($bytes)
+$wrong=[byte[]]$digest.Clone()
+$wrong[0]=$wrong[0] -bxor 1
+function Verify([string]$mode,[IO.FileStream]$file,[byte[]]$expected,[bool]$locator,[bool]$chain,[bool]$ended,[bool]$raw,[bool]$ctl,[int]$calls,[bool]$verified,[string]$expectedError){
+    $now=[Diagnostics.Stopwatch]::GetTimestamp()
+    $freq=[Diagnostics.Stopwatch]::Frequency
+    $meter=[Activator]::CreateInstance($meterType,[object[]]@([long]($now+10*$freq),[long]($now+20*$freq)))
+    $meter.Closing=$true
+    $state=[CC02RunReceiverV18+Outcome]::new()
+    $state.locatorObserved=$locator
+    $state.workerTerminal=$ended
+    $state.rawEof=$raw
+    $state.controlEof=$ctl
+    $frame=[byte[]]::new(984)
+    [BitConverter]::GetBytes([long]$offset).CopyTo($frame,112)
+    $expected.CopyTo($frame,120)
+    [BitConverter]::GetBytes([int]$maximum).CopyTo($frame,152)
+    $reason=''
+    try {$null=$method.Invoke($null,[object[]]@($meter,$file.SafeFileHandle,$state,$chain,$frame))}
+    catch {$reason=$_.Exception.GetBaseException().Message}
+    if($meter.Tail -ne $calls -or $meter.TailRead -ne ($maximum+1)*$calls -or $meter.Work -ne 0 -or
+       $state.journalChecked -ne $verified -or $state.result -ne 2 -or $reason -cne $expectedError){
+        throw "LOCATOR_CASE_MISMATCH $mode $reason"
+    }
+    [ordered]@{mode=$mode;calls=$meter.Tail;requestedBytes=$meter.TailRead;result=$state.result;journalChecked=$state.journalChecked;reason=$reason}
+}
+$fullPath=Join-Path ([IO.Path]::GetTempPath()) ('cc02-public-locator-'+[Guid]::NewGuid().ToString('N'))
+$shortPath=Join-Path ([IO.Path]::GetTempPath()) ('cc02-public-locator-'+[Guid]::NewGuid().ToString('N'))
+$full=$short=$null
+try {
+    $full=[IO.FileStream]::new($fullPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None,1,[IO.FileOptions]::DeleteOnClose)
+    $short=[IO.FileStream]::new($shortPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None,1,[IO.FileOptions]::DeleteOnClose)
+    $full.Position=$offset
+    $full.Write($bytes,0,$maximum)
+    $full.Flush($true)
+    $short.Position=$offset
+    $short.Write($bytes,0,$maximum-1)
+    $short.Flush($true)
+    $rows=@(
+        (Verify 'max-preserved' $full $digest $true $true $true $true $true 1 $true '')
+        (Verify 'bad-digest' $full $wrong $true $true $true $true $true 1 $false 'JOURNAL_RANGE_DIGEST')
+        (Verify 'short-read' $short $digest $true $true $true $true $true 1 $false 'JOURNAL_RANGE_DIGEST')
+        (Verify 'without-locator' $full $digest $false $true $true $true $true 0 $false '')
+        (Verify 'without-chain' $full $digest $true $false $true $true $true 0 $false '')
+        (Verify 'without-terminal' $full $digest $true $true $false $true $true 0 $false '')
+        (Verify 'without-raw-eof' $full $digest $true $true $true $false $true 0 $false '')
+        (Verify 'without-control-eof' $full $digest $true $true $true $true $false 0 $false '')
+    )
+} finally {
+    if($null -ne $short){$short.Dispose()}
+    if($null -ne $full){$full.Dispose()}
+}
+if([IO.File]::Exists($fullPath) -or [IO.File]::Exists($shortPath)){throw 'LOCATOR_OWNED_FILES_REMAIN'}
+$json=[ordered]@{rows=$rows;ownFilesRemoved=$true;testUsesProductionLocatorMethod=$true;preconditionsInjectedForUnitIsolation=$true;
+    fourPhaseStarts=0;credentialReads=0;protectedWrites=0}|ConvertTo-Json -Depth 6 -Compress
+$path=Join-Path $root 'CC02_FOUR_PHASE_TAIL_LOCATOR_CORRELATION_ACTUAL_V1.json'
+$f=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$f.Write($utf8.GetBytes($json+[char]10));$f.Flush($true)}finally{$f.Dispose()}
+$json

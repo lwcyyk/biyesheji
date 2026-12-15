@@ -1,0 +1,152 @@
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+
+internal sealed class CC02OuterLateAdmissionV1
+{
+    internal const int MaxPreDispatchBytes=8192,MaxScopeBytes=2923;
+    static readonly string[] ScopeKeys={"mode","evidenceId","runnerBytes","runnerSha","probeBytes","probeSha",
+        "probeFileId","probePublicationDaclSha256","desktopPid","desktopCreated","supervisorBuildMvid","budget"};
+    static readonly string[] Shared={"evidenceId","runnerSha","probeSha","probeFileId","probePublicationDaclSha256",
+        "desktopPid","desktopCreated","supervisorBuildMvid"};
+    static readonly string[] BudgetKeys={"workCalls","workRead","tailCalls","tailRead","peakProcesses","peakHandles",
+        "namedBufferBytes","workWrite","tailWrite","persistBytes","peakWorkingSet","peakPrivateCommit",
+        "combinedProofComplete","r3ConcurrencyDecisionSha256","runtimePinOtherNamedBytes"};
+    static readonly string[] EvidenceKeys={"R1","R2","R3","R4","R5","R6","R7","R8"};
+    static readonly string StubSha=new string('1',64);
+    readonly JsonObject scopeTemplate,evidenceTemplate;
+    readonly Guid supervisorBuild;
+    int used;
+
+    CC02OuterLateAdmissionV1(JsonObject scope,JsonObject evidence,Guid build){
+        scopeTemplate=scope;evidenceTemplate=evidence;supervisorBuild=build;
+    }
+
+    internal sealed class BoundMaterial
+    {
+        internal readonly byte[] Scope,Proof,ScopeSha,ProofSha;
+        internal readonly int Pid;
+        internal readonly long Created;
+        internal BoundMaterial(byte[] scope,byte[] proof,byte[] proofSha,int pid,long created){
+            Scope=scope;Proof=proof;ScopeSha=SHA256.HashData(scope);ProofSha=proofSha;Pid=pid;Created=created;
+        }
+    }
+
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidOperationException(issue);}
+    static string Ft(long value)=>value.ToString(CultureInfo.InvariantCulture);
+    static string Hex(ReadOnlySpan<byte> value)=>Convert.ToHexString(value).ToLowerInvariant();
+
+    static byte[] ParseHash(string value,string issue)
+    {
+        Need(value?.Length==64,issue);
+        bool nonzero=false;
+        foreach(char c in value){
+            Need(c>='0'&&c<='9'||c>='a'&&c<='f',issue);
+            nonzero|=c!='0';
+        }
+        Need(nonzero,issue);
+        return Convert.FromHexString(value);
+    }
+
+    static void ExactKeys(JsonElement node,string[] keys,string issue)
+    {
+        Need(node.ValueKind==JsonValueKind.Object,issue);
+        var remaining=new HashSet<string>(keys,StringComparer.Ordinal);
+        foreach(var attribute in node.EnumerateObject())Need(remaining.Remove(attribute.Name),issue);
+        Need(remaining.Count==0,issue);
+    }
+
+    internal static CC02OuterLateAdmissionV1 Read(byte[] raw,string independentSha,Guid expectedBuild)
+    {
+        Need(raw?.Length>0&&raw.Length<=MaxPreDispatchBytes,"OUTER_EARLY_SCOPE_WIDTH");
+        byte[] frozen=(byte[])raw.Clone();
+        Need(CryptographicOperations.FixedTimeEquals(SHA256.HashData(frozen),ParseHash(independentSha,"OUTER_EARLY_DIGEST_SOURCE")),
+            "OUTER_EARLY_DIGEST_MISMATCH");
+        using var input=JsonDocument.Parse(frozen,new JsonDocumentOptions{MaxDepth=8});
+        var root=input.RootElement;
+        ExactKeys(root,new[]{"schema","scope","evidence"},"OUTER_EARLY_ROOT_KEYS");
+        Need(root.GetProperty("schema").GetString()=="cc02-four-phase-predispatch-evidence-v1","OUTER_EARLY_SCHEMA");
+        var scope=root.GetProperty("scope");
+        ExactKeys(scope,ScopeKeys,"OUTER_EARLY_SCOPE_KEYS");
+        Need(scope.GetProperty("mode").GetString()=="run","OUTER_EARLY_MODE");
+        ExactKeys(scope.GetProperty("budget"),BudgetKeys,"OUTER_EARLY_BUDGET_KEYS");
+        Need(expectedBuild!=Guid.Empty&&scope.GetProperty("supervisorBuildMvid").GetString()==expectedBuild.ToString("D"),
+            "OUTER_EARLY_SUPERVISOR_BUILD");
+        CC02FourPhaseEntryV32.CheckScopeSources(scope);
+        var evidence=root.GetProperty("evidence");
+        ExactKeys(evidence,EvidenceKeys,"OUTER_EARLY_EVIDENCE_KEYS");
+        foreach(var category in evidence.EnumerateObject()){
+            ExactKeys(category.Value,new[]{"state","sha256"},"OUTER_EARLY_CATEGORY_KEYS");
+            Need(category.Value.GetProperty("state").GetString()=="VERIFIED","OUTER_EARLY_CATEGORY_"+category.Name);
+            ParseHash(category.Value.GetProperty("sha256").GetString(),"OUTER_EARLY_CATEGORY_DIGEST");
+        }
+        var seed=new CC02OuterLateAdmissionV1(JsonNode.Parse(scope.GetRawText()).AsObject(),
+            JsonNode.Parse(evidence.GetRawText()).AsObject(),expectedBuild);
+        // Width and existing budget gate are proven before creating any target.
+        var fullScope=seed.CopyScope(long.MaxValue,long.MaxValue);
+        fullScope["jointAdmissionSha256"]=StubSha;
+        byte[] scopeShape=Encode(fullScope);
+        Need(scopeShape.Length<=MaxScopeBytes,"OUTER_BOUND_SCOPE_WIDTH");
+        int proofBytes=Encode(seed.NewProof((JsonObject)fullScope["budget"],int.MaxValue,long.MaxValue)).Length;
+        Need(proofBytes<=CC02FourPhaseJointAdmissionV1.MaximumProofBytes,"OUTER_BOUND_PROOF_WIDTH");
+        int pinOther=scope.GetProperty("budget").GetProperty("runtimePinOtherNamedBytes").GetInt32();
+        Need(pinOther>=scopeShape.Length+proofBytes+CC02FourPhaseEntryV32.BootstrapBytes+
+            CC02FourPhaseEntryV32.BinderBytes+CC02OuterMasterTransferV4.FrameBytes&&pinOther<=CC02FourPhaseEntryV32.NamedBufferLimit(scope)-150681,
+            "OUTER_BOUND_PIN_WINDOW");
+        using var check=JsonDocument.Parse(scopeShape);
+        CC02FourPhaseEntryV32.CheckGuard(check.RootElement);
+        return seed;
+    }
+
+    JsonObject CopyScope(long begin,long freq)
+    {
+        var copy=(JsonObject)scopeTemplate.DeepClone();
+        var budget=(JsonObject)copy["budget"];
+        budget["suiteStartQpc"]=Ft(begin);
+        budget["suiteQpcFrequency"]=Ft(freq);
+        return copy;
+    }
+
+    JsonObject NewProof(JsonObject budget,int pid,long created)
+    {
+        var binding=new JsonObject();
+        foreach(string field in Shared)binding[field]=scopeTemplate[field].DeepClone();
+        binding["supervisorPid"]=pid;
+        binding["supervisorCreated"]=Ft(created);
+        return new JsonObject {
+            ["schema"]="cc02-four-phase-joint-admission-v1",["binding"]=binding,
+            ["evidence"]=evidenceTemplate.DeepClone(),["budget"]=budget.DeepClone()};
+    }
+
+    static byte[] Encode(JsonObject item)=>Encoding.UTF8.GetBytes(item.ToJsonString());
+
+    internal BoundMaterial Bind(CC02OuterMasterTransferV4.Target actual,CC02FourPhaseRunWindowV1 window)
+    {
+        Need(Interlocked.CompareExchange(ref used,1,0)==0,"OUTER_LATE_BINDING_REUSED");
+        Need(actual!=null&&actual.Pid!=Environment.ProcessId&&actual.Pid>0&&actual.Created>0&&
+            !actual.OriginalProcess.IsClosed&&!actual.OriginalProcess.IsInvalid,"OUTER_LATE_ORIGINAL_BIRTH");
+        long now=Stopwatch.GetTimestamp();
+        Need(window.Start>0&&window.Frequency==Stopwatch.Frequency&&now>=window.Start&&now<window.Work,
+            "OUTER_LATE_WINDOW");
+        var scope=CopyScope(window.Start,window.Frequency);
+        var budget=(JsonObject)scope["budget"];
+        byte[] proof=Encode(NewProof(budget,actual.Pid,actual.Created));
+        byte[] proofSha=SHA256.HashData(proof);
+        scope["jointAdmissionSha256"]=Hex(proofSha);
+        byte[] raw=Encode(scope);
+        Need(raw.Length<=MaxScopeBytes&&proof.Length<=CC02FourPhaseJointAdmissionV1.MaximumProofBytes,
+            "OUTER_LATE_BINDING_WIDTH");
+        using var check=JsonDocument.Parse(raw);
+        var verified=CC02FourPhaseJointAdmissionV1.Require(check.RootElement,proof,Hex(proofSha),supervisorBuild);
+        Need(verified.SupervisorPid==actual.Pid&&verified.SupervisorCreated==actual.Created,
+            "OUTER_LATE_BINDING_RECHECK");
+        return new BoundMaterial(raw,proof,proofSha,actual.Pid,actual.Created);
+    }
+}

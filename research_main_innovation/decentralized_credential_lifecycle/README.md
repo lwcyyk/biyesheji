@@ -1,3 +1,149 @@
+# 2026-11-17｜DCL-R6-FO-M1M5-Decision
+
+本轮静态主裁决 **CAPACITY_REQUIRES_NEW_CONTRACT**，承接前序C/FO_OUTPUT_BOUND_UNRESOLVED_EXACT。完整N_FO/B/F上界仍null；当前212MiB与256文件政策保持。
+
+建议A受控尝试＋V1既有monitor/REF及外层原件核验，有效选择待用户决定。旧progress≤3094bytes/102次；CAT222条件目录222槽，metadata建议profile2221594bytes，raw capture建议466944bytes。数字属于待批profile，实际全上界与资源资格继续待证。
+
+完整声明工作scalar journal下界82063769bytes，若归raw64MiB有条件子池矛盾；冻结输入实际聚合超额见证仍null。停止期限保持STOP_LATENCY_UNRESOLVED，PID1/kernel＋可信parent/collector/meter＋单worker合格提供者0。
+
+P2-7/9/12文本READY_FOR_USER_APPROVAL。唯一最小下一动作是逐条审议这三原则；数值、代码、资格执行与FO-P3分别决定。申请B仅12组/最多21个synthetic子场景/1365请求，PREPARED_NOT_SUBMITTABLE。
+
+FO-P1=USER_APPROVED_SCOPE_ONLY；FO-P2=BLOCKED_NOT_EFFECTIVE；FO-P3=PREPARED_NOT_SUBMITTABLE；FORMAL_ONLY_RESOURCE_GATE=NOT_OBTAINED；FORMAL_ONLY_STATUS=UNRUN_PERMISSION；PASS_FORMAL_ONLY=[]；RESOURCE_GATE_PASS=NOT_OBTAINED；F1/F4=UNRUN_RESOURCE_GATE；PASS_BOUNDED=[]；B1_BLOCKED_BY_CLOSE_RESERVE；B_reserve/B_B1-close=null；MR_CROSS_INSTANCE_ADMISSION=PROPOSED_NOT_EFFECTIVE；STRICT_SEPARATION_INSTANCES=0；IMPLEMENTATION_GATE=CLOSED。
+
+项目最新证据索引：[EVIDENCE_INDEX.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-M1M5-Decision/EVIDENCE_INDEX.md)；项目总索引：[EVIDENCE_INDEX.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/EVIDENCE_INDEX.md)；研究包：[M1M5_EVIDENCE.zip](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-M1M5-Decision/M1M5_EVIDENCE.zip)；[DELIVERY_CHECK.json](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-M1M5-Decision/evidence/DELIVERY_CHECK.json)。
+
+以下保留历次记录原始字节。
+
+---
+
+# 2026-11-17｜DCL-R6-FO-P2-Closure
+
+本轮完成定向静态闭合审查，容量主裁决 **C：FO_OUTPUT_BOUND_UNRESOLVED_EXACT**。完整访问、输出字节与文件上界继续为null；冻结输入族聚合超额反例尚待证据。212MiB与256文件政策保持原值。
+
+五组精确剩余义务：M1复核模式及新增访问/证书；M2身份、路径、异常字节与源文件集合；M3全体原始流及framing；M4所有writer、receipt与暂存峰值；M5父级/collector自身资源、在途额度和停止退出时延。
+
+合同方案选择现有PID1/kernel＋可信parent兼collector/meter＋单worker，合格提供者0。P2-7、P2-9、P2-12可原则审议；12条直接生效批准均待条件满足。92原JSON保持原位置和原字节，241025 bytes；模型、参考、变异、重放、WSL与新基础设施代码均0。
+
+FO-P1=USER_APPROVED_SCOPE_ONLY；FO-P2=BLOCKED_NOT_EFFECTIVE；FO-P3=PREPARED_NOT_SUBMITTABLE；FORMAL_ONLY_RESOURCE_GATE=NOT_OBTAINED；FORMAL_ONLY_STATUS=UNRUN_PERMISSION；PASS_FORMAL_ONLY=[]；RESOURCE_GATE_PASS=NOT_OBTAINED；F1/F4=UNRUN_RESOURCE_GATE；PASS_BOUNDED=[]；B1_BLOCKED_BY_CLOSE_RESERVE；B_reserve/B_B1-close=null；MR_CROSS_INSTANCE_ADMISSION=PROPOSED_NOT_EFFECTIVE；STRICT_SEPARATION_INSTANCES=0；IMPLEMENTATION_GATE=CLOSED。
+
+项目最新证据索引：[EVIDENCE_INDEX.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-P2-Closure/EVIDENCE_INDEX.md)，含12份必需报告、20问答、监督/停止合同和审批草案。静态研究封装：[FOP2_EVIDENCE.zip](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-P2-Closure/FOP2_EVIDENCE.zip)；交付核验：[evidence/DELIVERY_CHECK.json](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-P2-Closure/evidence/DELIVERY_CHECK.json)。
+
+以下保留历次记录原始字节。
+
+---
+
+## DCL-R6-FO-InputBound 实际输入与容量证明（2026-11-17）
+
+**FO_INPUT_92_COMPLETE_STATIC；FORMAL_ONLY执行门继续BLOCKED。** 15份F1和77份F4实际JSON已物化，合241025字节，缺失/重复0；每个文件真实SHA、严格类型、冻结source/descriptor和输入scope已核验。使用现有jq和标准JSON解析，静态字面量/通用路径编辑，没有模型或夹具调用、新参数生成器/执行器/adapter/meter/collector/journal/supervisor代码。
+
+冻结driver原cut工作静态上界：F1≤288072，F4≤552761，合840833；加原资格100000为940833条件包络。完整F1穷尽和新增独立复核未知，N_FORMAL_ONLY_max=null。完整声明工作下界223607，J_min82063769，B_min82305250低于212MiB；旧cut工作journal条件上界401077818高于政策。当前聚合UNSAT未证明，完整output/file max也未闭合；不把上界代入367N当实际下界。
+
+196已含92输入和104结果；方案A再计journal/counter/intent为199稳定路径，其余source/runtime/oracle/streams/metadata/temp/archive完整最坏数仍未知。监督资格0，首失败/collector责任及八文件PROPOSED_ABSENT差异已明确；adapter收敛为验证已物化输入。
+
+FO-P1=USER_APPROVED_SCOPE_ONLY，FO-P2=BLOCKED_NOT_EFFECTIVE，FO-P3=PREPARED_NOT_SUBMITTABLE。FORMAL_ONLY_RESOURCE_GATE=NOT_OBTAINED，FORMAL_ONLY_STATUS=UNRUN_PERMISSION，PASS_FORMAL_ONLY=[]。RESOURCE_GATE_PASS=NOT_OBTAINED，F1/F4=UNRUN_RESOURCE_GATE，B1_BLOCKED_BY_CLOSE_RESERVE，B_reserve/B_B1-close=null，MR_CROSS_INSTANCE_ADMISSION=PROPOSED_NOT_EFFECTIVE。原256/257守卫保持；COVERED_BY_G，STRICT_SEPARATION_INSTANCES=0，IMPLEMENTATION_GATE=CLOSED。模型/参考/变异/WSL/平台执行0，新T0/预算0。
+
+最新入口为92输入manifest、逐配方访问/journal界和下一阶段决定。
+
+[FINAL_DECISION.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/FINAL_DECISION.md) · [FO_INPUT_92_MANIFEST.json](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/FO_INPUT_92_MANIFEST.json) · [FO_FINITE_VISIT_BOUND.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/FO_FINITE_VISIT_BOUND.md) · [FO_SCALAR_JOURNAL_COMPATIBILITY.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/FO_SCALAR_JOURNAL_COMPATIBILITY.md) · [EVIDENCE_INDEX.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FO-InputBound/EVIDENCE_INDEX.md)
+
+下文完整保留此前导航原字节。
+
+---
+
+## DCL-R6-FormalOnly-Admission 独立有限模型政策与准入（2026-11-16）
+
+**FO-P1=USER_APPROVED_SCOPE_ONLY；正式执行FORMAL_ONLY_ADMISSION_BLOCKED。** 本轮按用户明确文本记录FORMAL_ONLY_BOUNDED_CHECK政策批准，approved/effective=true仅为政策，runtime_enabled=false。FO-P2资源未生效，FO-P3=PREPARED_NOT_SUBMITTABLE，模型执行许可未取得。
+
+已锁9份源码、15F1与77F4逐测试配方；92份运行输入JSON未找到，真实输入SHA保持null。COST1正模型z+fee修正保持，stagewise max仅为mutant。F1属性按实际编码子断言限定，F4参考仅h0/1/2；不扩成原生或无限状态证明。
+
+FO-1/6=PASS_STATIC，FO-2/3/5=BLOCKED，FO-4/7=CONDITIONAL_PASS。完整FO监督器资格0，强制父/collector/流/停止字段及输出profile未闭合。旧标量journal下界367N；满百万次已完成标量前缀需至少367000000字节，超过待批212MiB包络，不能直接套用旧账；未声称模型实际达到该前缀。
+
+八个PROPOSED_ABSENT基础设施文件、12项资源负向规格、独立oracle与首失败stage barrier差异已形成许可准备；代码实现0。FORMAL_ONLY_RESOURCE_GATE=NOT_OBTAINED，FORMAL_ONLY_STATUS=UNRUN_PERMISSION，PASS_FORMAL_ONLY=[]。RESOURCE_GATE_PASS=NOT_OBTAINED，F1/F4=UNRUN_RESOURCE_GATE，PASS_BOUNDED=[]。
+
+B1工程冻结：TCB_REQUIRES_ADDITIONAL_PROVIDER，B1_BLOCKED_BY_CLOSE_RESERVE，B_reserve/B_B1-close=null，MR_CROSS_INSTANCE_ADMISSION=PROPOSED_NOT_EFFECTIVE。原256/257守卫及D1/D2保持。STRICT_SEPARATION_INSTANCES=0，IMPLEMENTATION_GATE=CLOSED；模型/夹具调用、WSL/平台查询、新批次/T0/账均0。
+
+最新入口为本轮最终裁决、政策批准、资源/证据缺口与兼容差异。
+
+[FINAL_DECISION.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FormalOnly-Admission/FINAL_DECISION.md) · [FORMAL_ONLY_POLICY_APPROVAL.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FormalOnly-Admission/FORMAL_ONLY_POLICY_APPROVAL.md) · [FORMAL_ONLY_EVIDENCE_CONTRACT.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FormalOnly-Admission/FORMAL_ONLY_EVIDENCE_CONTRACT.md) · [FORMAL_ONLY_COMPATIBILITY_AUDIT.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FormalOnly-Admission/FORMAL_ONLY_COMPATIBILITY_AUDIT.md) · [EVIDENCE_INDEX.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-FormalOnly-Admission/EVIDENCE_INDEX.md)
+
+下文完整保留此前导航原字节。
+
+---
+
+## DCL-R6-TCBQ-READ-1 一次原生只读核验（2026-11-16）
+
+**主路线B：TCB_REQUIRES_ADDITIONAL_PROVIDER；B1_BLOCKED_BY_CLOSE_RESERVE。** 已完成一次Ubuntu-24.04启动和单boot内21条客体只读命令，boot_id=a12376c0-ed20-4bb0-ab51-54dfb244c59c。启动前离线配置/身份核验通过；10运行时原件和42客体源码摘要匹配，未发现DCL业务自动运行。
+
+根FS为/dev/sdd ext4，RootIPC/BC/out同device2096。root保留块计数折合54975578112字节，旧账本已有块分配；VHDX动态虚拟1TiB，启动前宿主AllocationSize82377179136字节。通用Root供给、inode/metadata/temp与D:增长空间的B1排他仍缺，物理/见证provider均PROVIDER_NOT_QUALIFIED。STOP单位本次not-found，默认零ExecMain字段不作为Receiver退出证据。B_reserve/B_B1-close及独立Receiver留存provider均null。
+
+**独立形式化合同FORMAL_ONLY_CONTRACT_READY_FOR_APPROVAL，仅为政策/资格方案可审议。** 资源、FD、文件/字节、输出失败和隔离scope已有显式待批条款；adapter/输入实例hash、完整树限额和监督/收尾资格仍待取得。FORMAL_ONLY_RESOURCE_GATE=NOT_OBTAINED，FORMAL_ONLY_STATUS=UNRUN_PERMISSION，PASS_FORMAL_ONLY=[]。
+
+RESOURCE_GATE_PASS=NOT_OBTAINED，F1/F4=UNRUN_RESOURCE_GATE，MR_CROSS_INSTANCE_ADMISSION=PROPOSED_NOT_EFFECTIVE，PASS_BOUNDED=[]，STRICT_SEPARATION_INSTANCES=0，IMPLEMENTATION_GATE=CLOSED。源码/软件包/loader/系统配置/DCL服务动作/存储分配测试修改0，DCL业务/故障注入/F1/F4执行0，新T0/预算0。查询后宿主观察Stopped；本轮主动WSL关闭或重启0，单次启动授权已消耗。
+
+本项目最新入口为READ1最终裁决、原生FS证据和独立形式化资源合同；所有新合同生效标志仍为false。
+
+[READ1_FINAL_DECISION.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-TCBQ-READ-1/READ1_FINAL_DECISION.md) · [READ1_GUEST_FILESYSTEM_RESULTS.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-TCBQ-READ-1/READ1_GUEST_FILESYSTEM_RESULTS.md) · [FORMAL_ONLY_RESOURCE_CONTRACT.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-TCBQ-READ-1/FORMAL_ONLY_RESOURCE_CONTRACT.md) · [FORMAL_ONLY_ADMISSION_REQUEST.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-TCBQ-READ-1/FORMAL_ONLY_ADMISSION_REQUEST.md) · [EVIDENCE_INDEX.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-TCBQ-READ-1/EVIDENCE_INDEX.md)
+
+下文完整保留此前导航原字节。
+
+---
+
+## DCL-R6-TCB-Qualification 受信能力核验与独立验证提案（2026-11-16）
+
+**TCB_PROVIDER_NOT_IDENTIFIED；B1_BLOCKED_BY_CLOSE_RESERVE。** 本轮取得新的宿主平台证据，provider资格证据为NO_NEW_PROVIDER_EVIDENCE；合格物理provider0，B_reserve/B_B1-close及Receiver独立退出留存provider均null。
+
+8条完整只读采集命令与注册/卷API、另1次引导查询表明：Ubuntu-24.04为Stopped，VHDX与host_control共D: NTFS、disk0 partition2。宿主分配单位4096只适用于NTFS，配额接口可用而状态查询权限不足。当前Linux目标FS/inode/quota及单位事实未取得，Linux boot_id=null；发行版启动和Linux exec均0。
+
+本轮完成9必需报告、16答复、18条TCB待批合同、6项退出事实与3候选×6输入条件。原生故障验证保持条件准备、尚未提交可执行申请；下一更小申请TCBQ-READ-1需受控启动后的明确只读权限。
+
+FORMAL_ONLY_BOUNDED_CHECK可独立审议新的适配/资源资格与执行授权，当前FORMAL_ONLY_RESOURCE_GATE=NOT_OBTAINED，FORMAL_ONLY_STATUS=UNRUN_PERMISSION，PASS_FORMAL_ONLY=[]。原run_batch与完整原生门保持原字节；独立结果不能填入原PASS。
+
+RESOURCE_GATE_PASS=NOT_OBTAINED，F1/F4=UNRUN_RESOURCE_GATE，MR_CROSS_INSTANCE_ADMISSION=PROPOSED_NOT_EFFECTIVE，PASS_BOUNDED=[]，COVERED_BY_G，STRICT_SEPARATION_INSTANCES=0，IMPLEMENTATION_GATE=CLOSED。源码/机制/服务/配置/守卫修改0，DCL业务/原生故障/F1/F4执行0，新T0/预算账0。
+
+最新入口为本轮平台证据、TCB合同及独立形式化提案；全部新草案批准/生效字段为false。
+
+[FINAL_DECISION.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-TCB-Qualification/FINAL_DECISION.md) · [NEW_NATIVE_EVIDENCE.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-TCB-Qualification/NEW_NATIVE_EVIDENCE.md) · [B1_TCB_CONTRACT_APPROVAL.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-TCB-Qualification/B1_TCB_CONTRACT_APPROVAL.md) · [FORMAL_ONLY_VERIFICATION_PROPOSAL.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-TCB-Qualification/FORMAL_ONLY_VERIFICATION_PROPOSAL.md) · [EVIDENCE_INDEX.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-TCB-Qualification/EVIDENCE_INDEX.md)
+
+下文完整保留先前导航原字节。
+
+---
+
+## DCL-R6-B1-StorageWitness-Decision 存储与退出见证裁决（2026-11-16）
+
+**唯一路线B：B1_REQUIRES_NEW_TCB_CONTRACT；当前B1_BLOCKED_BY_CLOSE_RESERVE。** 本轮完成12份报告、20项答复、18事实/载体映射、7候选provider、8类退出对象、6类observer、7场景故障矩阵、3项分离声明审查与25条有限合同。当前合格物理provider为0，B_reserve/B_B1-close及Receiver独立退出留存provider均为null。
+
+ENOSPC反例保持静态source-bound轨迹：最后main/cursor持久后，STOP_REQUEST先在root_private创建新的.publish临时inode，零可用inode输入可使该open失败。本轮原生故障执行0。已有父waitpid、pidfd、systemd单位及host客户端观察能力分别成立；新增受保护留存责任尚待合同。
+
+E域仍为59生产尝试/23稳定路径/47暂存创建条件粗界，健康Receiver9路径稳定编码≤7419+2ΣV。物理data/inode/目录/journal/COW/临时底线、排他、wire/见证/索引及新增TCB资源未闭合。物理保留与独立退出留存两项TCB责任可按标准工程合同审议，实际服务、权限和backend均未部署。
+
+COVERED_BY_G，STRICT_SEPARATION_INSTANCES=0，IMPLEMENTATION_GATE=CLOSED。四类许可仍独立待批，MR_CROSS_INSTANCE_ADMISSION=PROPOSED_NOT_EFFECTIVE，RESOURCE_GATE_PASS=NOT_OBTAINED，F1/F4=UNRUN_RESOURCE_GATE，PASS_BOUNDED=[]。原256/257守卫保持；运行源/机制/补丁/服务/权限改动0，WSL/动态/故障/F1/F4执行0，新批次/T0/预算账0。
+
+本项目最新研究入口为本轮最终裁决、provider路线和有限合同；所有新草案生效标志仍为false。
+
+[FINAL_DECISION.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-B1-StorageWitness-Decision/FINAL_DECISION.md) · [B1_PROVIDER_DECISION.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-B1-StorageWitness-Decision/B1_PROVIDER_DECISION.md) · [B1_MINIMAL_CONTRACT_APPROVAL.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-B1-StorageWitness-Decision/B1_MINIMAL_CONTRACT_APPROVAL.md) · [EVIDENCE_INDEX.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-B1-StorageWitness-Decision/EVIDENCE_INDEX.md)
+
+下文完整保留先前导航原字节。
+
+---
+
+## DCL-R6-B1-CloseReserve-Contract 最小关闭合同（2026-11-16）
+
+**B1_CLOSE_RESERVE_COUNTEREXAMPLE；B1_BLOCKED_BY_CLOSE_RESERVE。** 本轮完成14份报告、20项验收答复、18节点调用图、18项必要证据、20字段合同及12项CR测试规格。反例为当前无物理保留组合的静态源码轨迹：最后main/cursor持久后，新增关闭staging可能ENOSPC。本轮原生故障执行0；实际回收仍可尝试，必要持久信息与native/admin结果按证据保留UNKNOWN。
+
+推荐候选为固定既有异常，先释放H，再进入guard808/817两层abort。限定E域为A6/S8/W1/Q3/H0，核心59次生产尝试、23稳定路径、47失败staging路径粗界；Receiver健康串行例为14次数据发布/9路径。正常handoff为6次发布/4载体，全冻结作用域继续使用212次尝试/54路径的原条件。
+
+B_B1-close=null；物理data/inode/metadata/temp保留及排他保障、定量wire输入与Receiver自身退出的独立保留来源仍待闭合。预付266752 bytes已包含512行journal的122112 bytes，按实际对象一次计量。CAPACITY_CONTRACT_NOT_READY，MR_CROSS_INSTANCE_ADMISSION=PROPOSED_NOT_EFFECTIVE。
+
+运行源/预算核心/256与257/native/admin/D1和D2改动0，可运行补丁0，新实例/T0/预算0，WSL/动态/真实故障/F1和F4执行0。RESOURCE_GATE_PASS=NOT_OBTAINED，STRICT_SEPARATION_INSTANCES=0，PASS_BOUNDED=[]，IMPLEMENTATION_GATE=CLOSED。
+
+本项目最新研究入口为本轮FINAL_DECISION和EVIDENCE_INDEX；合同保持待批且所有生效标志为false。
+
+[FINAL_DECISION.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-B1-CloseReserve-Contract/FINAL_DECISION.md) · [B1_MINIMAL_CLOSE_RESERVE_CONTRACT.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-B1-CloseReserve-Contract/B1_MINIMAL_CLOSE_RESERVE_CONTRACT.md) · [B1_IMPLEMENTATION_ADMISSION_REQUEST.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-B1-CloseReserve-Contract/B1_IMPLEMENTATION_ADMISSION_REQUEST.md) · [EVIDENCE_INDEX.md](D:/毕业设计/research_main_innovation/decentralized_credential_lifecycle/DCL-R6-B1-CloseReserve-Contract/EVIDENCE_INDEX.md)
+
+下文完整保留此前导航原字节。
+
+---
+
 ## DCL-R6-B1-ApprovalGate 审批材料与实施准入（2026-11-16）
 
 **B1_BLOCKED_BY_CLOSE_RESERVE。** 本轮完成12份合同/语义差异/审批报告，BG-1/4/5/6为PASS_STATIC，BG-3为CONDITIONAL_PASS，BG-2为BLOCKED。256、263、345148及持久顺序/前置拒绝的逻辑要求可独立审议，B1耗尽后的必要停止信息保留、空间/隔离及失败责任仍需充分关闭子合同。

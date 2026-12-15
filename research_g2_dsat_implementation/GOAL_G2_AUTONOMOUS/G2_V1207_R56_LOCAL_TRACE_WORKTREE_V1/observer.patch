@@ -1,0 +1,119 @@
+--- V941/targeted_validator.py
++++ V1207/targeted_validator.py
+@@ -981,7 +981,6 @@
+ 
+     def trace(self, frame, event, arg):
+         try:
+-            self.budget.take("trace")
+             code = frame.f_code
+             if code is not self.main_code and code not in self.operation_codes:
+                 return None
+@@ -1061,22 +1060,102 @@
+         self.module.record_bounded_failure = self.formatter
+         self.module.emit_owned_evidence = self.emit
+ 
++    def _monitor_invocation(self):
++        mon = sys.monitoring
++        slot = mon.PROFILER_ID
++        check(mon.get_tool(slot) is None, "TRACE_TOOL_OCCUPIED")
++        targets = (self.main_code, *self.operation_codes)
++        check(len(targets) == 3 and len({id(c) for c in targets}) == 3, "TRACE_TARGET_SET")
++        ev = mon.events
++        local = ev.PY_START | ev.LINE | ev.PY_RETURN
++        global_mask = ev.RAISE | ev.PY_UNWIND
++        events = ((ev.PY_START, "call"), (ev.LINE, "line"), (ev.PY_RETURN, "return"),
++                  (ev.RAISE, "exception"), (ev.PY_UNWIND, "unwind"))
++        registered = []
++        enabled = []
++        self.monitor_counts = {kind: 0 for mask, kind in events}
++        self.monitor_restored = False
++        self.main_exception_sites = []
++
++        def receiver(kind):
++            def deliver(code, location, *details):
++                try:
++                    # Charge every runtime delivery before any code-object selection.
++                    self.budget.take("trace")
++                    self.monitor_counts[kind] += 1
++                    if code is not targets[0] and code is not targets[1] and code is not targets[2]:
++                        return
++                    frame = sys._getframe(1)
++                    check(frame.f_code is code, "TRACE_EXACT_FRAME")
++                    if kind == "line":
++                        check(frame.f_lineno == location, "TRACE_LINE_MISMATCH")
++                    if kind == "exception":
++                        check(len(details) == 1 and isinstance(details[0], BaseException),
++                              "TRACE_EXCEPTION_SHAPE")
++                        error = details[0]
++                        if code is self.main_code and frame.f_lineno == self.lines["call"] and error is self.case_error:
++                            check(not self.main_exception_sites, "TRACE_REPEATED_MAIN_EXCEPTION")
++                            self.main_exception_sites.append(frame.f_lineno)
++                        self.trace(frame, kind, (type(error), error, error.__traceback__))
++                    elif kind == "unwind":
++                        # An exceptional unwind cannot attest that a pending write returned.
++                        prior = self.last_lines.get(id(frame))
++                        check(not prior or prior["failed"], "TRACE_OPERATION_EXCEPTION_MISSING")
++                        self.trace(frame, "return", None)
++                    else:
++                        self.trace(frame, kind, details[0] if details else None)
++                except BaseException:
++                    self.observer_failure = "TRACE_OR_ORACLE_FAILURE"
++                    raise
++            return deliver
++
++        mon.use_tool_id(slot, "G2-R56-Worker")
++        masks_owned = False
++        try:
++            check(mon.get_events(slot) == 0 and all(mon.get_local_events(slot, c) == 0 for c in targets),
++                  "TRACE_STALE_EVENT_MASK")
++            masks_owned = True
++            for mask, kind in events:
++                fn = receiver(kind)
++                previous = mon.register_callback(slot, mask, fn)
++                registered.append((mask, previous, fn))
++                check(previous is None, "TRACE_STALE_CALLBACK")
++            for code in targets:
++                mon.set_local_events(slot, code, local)
++                enabled.append(code)
++            mon.set_events(slot, global_mask)
++            try:
++                self.main_return = self.module.main()
++            except BaseException as error:
++                self.main_error = error
++        finally:
++            try:
++                if masks_owned:
++                    mon.set_events(slot, 0)
++                for code in enabled:
++                    mon.set_local_events(slot, code, 0)
++                restored = True
++                for mask, prior, fn in reversed(registered):
++                    restored = (mon.register_callback(slot, mask, prior) is fn) and restored
++                check(restored and mon.get_events(slot) == 0 and
++                      all(mon.get_local_events(slot, c) == 0 for c in enabled), "TRACE_RESTORE_FAILED")
++            finally:
++                mon.free_tool_id(slot)
++            self.monitor_restored = mon.get_tool(slot) is None
++        check(self.monitor_restored, "TRACE_TOOL_NOT_RELEASED")
++
+     def invoke(self):
+         self.assemble()
+         old_trace, old_argv = sys.gettrace(), sys.argv
+         check(old_trace is None, "PREEXISTING_TRACE_REJECTED")
+         try:
+             sys.argv = [DRIVER, "--execution-lock", str(Path(R52) / "R52_LOCAL_FIXTURE_SPEC.json")]
+-            sys.settrace(self.trace)
+-            try:
+-                self.main_return = self.module.main()
+-            except BaseException as error:
+-                self.main_error = error
++            self._monitor_invocation()
+         finally:
+-            sys.settrace(old_trace)
+             sys.argv = old_argv
+             check(sys.gettrace() is old_trace and sys.argv is old_argv, "RESTORE_UNCONFIRMED")
+         check(self.observer_failure is None and self.capture_count == 1, "INDEPENDENT_OBSERVER_INCOMPLETE")
++        check(len(self.main_exception_sites) == int(self.number != 14), "TRACE_CALLBACK_IDENTITY_COUNT")
+ 
+     def restore(self):
+         if self.module is not None and hasattr(self, "originals"):

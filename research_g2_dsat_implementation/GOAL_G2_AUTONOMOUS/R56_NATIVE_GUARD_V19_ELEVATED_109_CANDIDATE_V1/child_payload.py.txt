@@ -1,0 +1,207 @@
+"""Compare V9 fixture process images against inherited read-only sections."""
+import _sha2
+import ast
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import types
+
+_optional_import_events = []
+_optional_names = frozenset(("shutil", "bz2", "lzma", "_bz2", "_lzma", "_compression"))
+_optional_initial = sorted(name for name in sys.modules if name.split(".", 1)[0] in _optional_names)
+def _observe_optional_import(event, args):
+    if event == "import" and args and isinstance(args[0], str) and args[0].split(".", 1)[0] in _optional_names:
+        _optional_import_events.append(args[0])
+sys.addaudithook(_observe_optional_import)
+
+assert len(sys.argv) == 20 and sys.argv[1] in ("ROOT", "H", "L", "W")
+role = sys.argv[1]
+
+def verify_nonformal_receipt(raw, expected_role, expected_pid, expected_created):
+    if type(raw) is not bytes or not 0 < len(raw) <= 4096:
+        raise ValueError("RECEIPT_LENGTH")
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("RECEIPT_DUPLICATE_KEY")
+            result[key] = value
+        return result
+    item = json.loads(raw, object_pairs_hook=unique_pairs)
+    if type(item) is not dict or set(item) != {"schema", "role", "pid", "created", "plan_sha256", "records"}:
+        raise ValueError("RECEIPT_SHAPE")
+    if item["schema"] != "r56-nonformal-guard-receipt/1" or item["role"] != expected_role or type(item["pid"]) is not int or item["pid"] != expected_pid:
+        raise ValueError("RECEIPT_ROLE_OR_PID")
+    if type(item["created"]) is not str or len(item["created"]) > 20 or not item["created"].isdigit() or not 0 < int(item["created"]) < (1 << 64) or item["created"] != expected_created:
+        raise ValueError("RECEIPT_BIRTH")
+    if item["plan_sha256"] != "4920dc59820ffc3a0830872404dc6b2f11d1321bb0014a1f38e8b9aad3bb80ed" or type(item["records"]) is not list or len(item["records"]) != 16:
+        raise ValueError("RECEIPT_PLAN")
+    body = json.dumps(item["records"], ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    if _sha2.sha256(body).hexdigest() != "6229e93c5b0da613b1d5072c4de30cc20ec4681f4b793531ca403023a923afd9":
+        raise ValueError("RECEIPT_RECORDS")
+    return item
+
+wire = sys.stdin.buffer.read(4097)
+root = Path(r"D:\G2-CC02-FormalHostCode-V1\G2_R56_DIRECT_SOURCE_V19")
+loader_path = root / "direct_loader.py"
+
+def observed_read(path, length, digest):
+    with path.open("rb", buffering=0) as stream:
+        before = os.fstat(stream.fileno())
+        data = stream.read(length + 1)
+        after = os.fstat(stream.fileno())
+    assert (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) == (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+    assert len(data) == length and _sha2.sha256(data).hexdigest() == digest
+    return data
+
+loader_raw = observed_read(loader_path, 6341, "f797e895a723d857ee439088b6e1f6ed5297edb022598e3f502425ec26b8d1ce")
+loader = types.ModuleType("_r56_v9_published_loader")
+loader.__file__ = str(loader_path)
+sys.modules[loader.__name__] = loader
+exec(compile(loader_raw, str(loader_path), "exec", dont_inherit=True), loader.__dict__)
+assert loader._QUALIFIED_LOADER_READY is False and Path(loader._ROOT) == root
+try:
+    loader.main(["--r56-role", role])
+    raise AssertionError("default closed loader accepted")
+except RuntimeError as error:
+    assert str(error) == "QUALIFIED_LOADER_UNAVAILABLE"
+target, charge = loader.prepare(role)
+target.runtime()
+abi = target._DIRECT_COMPONENTS["backend"]
+assert Path(abi.__file__).parent == root
+
+def call(op, *args):
+    frame = abi.Frame()
+    abi.invoke(frame, op, args)
+    saved = frame.snapshot()
+    frame.ack()
+    return saved
+
+current = call(11)["raw_return"]
+observed_pid = call(12, current)["raw_return"]
+assert observed_pid == os.getpid()
+birth_buffer, exit_buffer, kernel_buffer, user_buffer = (bytearray(8) for _ in range(4))
+birth_result = call(13, current, birth_buffer, exit_buffer, kernel_buffer, user_buffer)
+assert birth_result["raw_return"] == 1 and int.from_bytes(exit_buffer, "little") == 0
+observed_birth = str(int.from_bytes(birth_buffer, "little"))
+receipt = verify_nonformal_receipt(wire, role, observed_pid, observed_birth)
+print(json.dumps({"phase": "NONFORMAL_RECEIPT", "role": role, "pid": receipt["pid"],
+                  "created": receipt["created"], "bytes": len(wire), "plan_sha256": receipt["plan_sha256"],
+                  "records_sha256": "6229e93c5b0da613b1d5072c4de30cc20ec4681f4b793531ca403023a923afd9", "raw_hex": wire.hex(),
+                  "raw_sha256": _sha2.sha256(wire).hexdigest(), "formal_authority": False,
+                  "birth_verified_before_workload": True}), flush=True)
+driver_hits, driver_requested = 0, 0
+if role == "W":
+    driver_path = Path(r"D:\G2-CC02-FormalHostCode-V1\G2_R56_PROJECT_INPUTS_V1\tests\test_dsat_runner_poison_classification.py")
+    driver_raw = observed_read(driver_path, 59734, "d578403369d3e65e8b0dec0748975f14cac9815cb4a80c856097fba269fbb238")
+    driver_requested = 59735
+    guard = target._DIRECT_COMPONENTS["driver_guard"].DriverImportGuard(driver_raw)
+    driver = types.ModuleType("_r56_v9_driver_import_only")
+    driver.__file__ = str(driver_path)
+    driver.__dict__["__builtins__"] = guard.make_builtins()
+    sys.modules[driver.__name__] = driver
+    exec(compile(driver_raw, str(driver_path), "exec", dont_inherit=True), driver.__dict__)
+    tree = ast.parse(driver_raw)
+    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    imports = [node for node in main.body if isinstance(node, (ast.Import, ast.ImportFrom))]
+    exec(compile(ast.Module(body=imports, type_ignores=[]), "<driver-main-imports-only>", "exec"),
+         {"__builtins__": guard.make_builtins()})
+    driver_hits = guard.hits
+    assert driver_hits == 1
+assert "ctypes" not in sys.modules
+
+modules, needed = bytearray(4096), bytearray(4)
+enumerated = call(30, current, modules, len(modules), needed, 3)
+assert enumerated["raw_return"] == 1
+count = int.from_bytes(needed, "little")
+assert count % 8 == 0 and count <= len(modules)
+images, bases = [], {}
+for offset in range(0, count, 8):
+    handle = int.from_bytes(modules[offset:offset + 8], "little")
+    raw_path = bytearray(2048)
+    saved = call(31, current, handle, raw_path, 1024)
+    width = saved["raw_return"]
+    assert 0 < width < 1024
+    path = bytes(raw_path[:width * 2]).decode("utf-16-le")
+    assert path.casefold() not in bases
+    bases[path.casefold()] = handle
+    images.append({"path": path, "bytes": os.stat(path).st_size, "state": "METADATA_ONLY"})
+print(json.dumps({"phase": "IMAGE_CENSUS", "images": images}, ensure_ascii=True), flush=True)
+manifest = json.loads('{"sections":[{"path":"D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\python.exe","identity":"ea66413a66410931abf51b00000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\SYSTEM32\\\\ntdll.dll","identity":"5eecea8decea5eb1e5592200000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\System32\\\\KERNEL32.DLL","identity":"5eecea8decea5eb1cb532200000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\System32\\\\KERNELBASE.dll","identity":"5eecea8decea5eb1dd532200000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\System32\\\\ucrtbase.dll","identity":"5eecea8decea5eb1bb8f1b0000008f000000000000000000","handle":0},{"path":"D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\VCRUNTIME140.dll","identity":"ea66413a66410931aff51b00000001000000000000000000","handle":0},{"path":"D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\python312.dll","identity":"ea66413a66410931aef51b00000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\System32\\\\WS2_32.dll","identity":"5eecea8decea5eb17c6b2200000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\System32\\\\RPCRT4.dll","identity":"5eecea8decea5eb1c75e2200000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\System32\\\\ADVAPI32.dll","identity":"5eecea8decea5eb11a422200000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\System32\\\\msvcrt.dll","identity":"5eecea8decea5eb1b36d1b00000045000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\System32\\\\sechost.dll","identity":"5eecea8decea5eb1bb5f2200000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\SYSTEM32\\\\VERSION.dll","identity":"5eecea8decea5eb1a3da0000000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\SYSTEM32\\\\bcrypt.dll","identity":"5eecea8decea5eb138442200000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\System32\\\\bcryptprimitives.dll","identity":"5eecea8decea5eb13c442200000001000000000000000000","handle":0},{"path":"D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\python3.DLL","identity":"ea66413a66410931acf51b00000001000000000000000000","handle":0},{"path":"D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\g2_platform_abi.cp312-win_amd64.pyd","identity":"ea66413a6641093153f91b00000001000000000000000000","handle":0},{"path":"C:\\\\Windows\\\\SYSTEM32\\\\apphelp.dll","identity":"5eecea8decea5eb16e422200000001000000000000000000","handle":0}],"source_paths":["D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\python.exe","C:\\\\Windows\\\\SYSTEM32\\\\ntdll.dll","C:\\\\Windows\\\\System32\\\\KERNEL32.DLL","C:\\\\Windows\\\\System32\\\\KERNELBASE.dll","C:\\\\Windows\\\\System32\\\\ucrtbase.dll","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\VCRUNTIME140.dll","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\python312.dll","C:\\\\Windows\\\\System32\\\\WS2_32.dll","C:\\\\Windows\\\\System32\\\\RPCRT4.dll","C:\\\\Windows\\\\System32\\\\ADVAPI32.dll","C:\\\\Windows\\\\System32\\\\msvcrt.dll","C:\\\\Windows\\\\System32\\\\sechost.dll","C:\\\\Windows\\\\SYSTEM32\\\\VERSION.dll","C:\\\\Windows\\\\SYSTEM32\\\\bcrypt.dll","C:\\\\Windows\\\\System32\\\\bcryptprimitives.dll","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\python3.DLL","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\g2_platform_abi.cp312-win_amd64.pyd","C:\\\\Windows\\\\SYSTEM32\\\\apphelp.dll","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\DLLs\\\\_bz2.pyd","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\DLLs\\\\_lzma.pyd","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\_weakrefset.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\argparse.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\ast.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\base64.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\collections\\\\__init__.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\collections\\\\abc.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\contextlib.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\copy.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\copyreg.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\datetime.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\encodings\\\\__init__.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\encodings\\\\aliases.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\encodings\\\\utf_16_le.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\encodings\\\\utf_8.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\enum.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\fnmatch.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\functools.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\gettext.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\hashlib.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\importlib\\\\__init__.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\importlib\\\\_abc.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\ipaddress.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\json\\\\__init__.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\json\\\\decoder.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\json\\\\encoder.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\json\\\\scanner.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\keyword.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\linecache.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\locale.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\operator.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\pathlib.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\re\\\\__init__.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\re\\\\_casefix.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\re\\\\_compiler.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\re\\\\_constants.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\re\\\\_parser.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\reprlib.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\signal.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\struct.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\subprocess.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\textwrap.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\threading.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\token.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\tokenize.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\traceback.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\types.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\urllib\\\\__init__.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\urllib\\\\parse.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\warnings.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\weakref.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\python312._pth","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\r56_direct_memory.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\r56_descriptor.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\file_facade.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\process_facade.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\r56_native_direct.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\h_bootstrap_direct.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\root_bootstrap_direct.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\directory_recovery.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\file_bridge_v2.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\direct_sdk.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\driver_import_guard.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\root_provider.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\trusted_h.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\targeted_validator.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_DIRECT_SOURCE_V19\\\\direct_loader.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PROJECT_INPUTS_V1\\\\scripts\\\\run_dsat_current_build_regressions.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PROJECT_INPUTS_V1\\\\scripts\\\\run_dsat_poison28_supervisor.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PROJECT_INPUTS_V1\\\\tests\\\\test_dsat_runner_poison_classification.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\_compression.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\bz2.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\lzma.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\shutil.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_W_FIXTURE_INPUTS_V1\\\\R52_LOCAL_FIXTURE_SPEC.json","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_W_FIXTURE_INPUTS_V1\\\\R42_28_TEST_MANIFEST.json","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\_collections_abc.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\abc.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\codecs.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\genericpath.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\importlib\\\\_bootstrap.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\importlib\\\\_bootstrap_external.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\importlib\\\\machinery.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\importlib\\\\util.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\io.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\ntpath.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\os.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\posixpath.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\stat.py","D:\\\\G2-CC02-FormalHostCode-V1\\\\G2_R56_PY312_V2\\\\Lib\\\\zipimport.py"]}')
+for item, value in zip(manifest["sections"], sys.argv[2:]):
+    item["handle"] = int(value)
+sections = manifest["sections"]
+source_paths = {str(Path(value)).casefold() for value in manifest["source_paths"]}
+assert len(sections) == 18 and len({row["path"].casefold() for row in sections}) == 18
+assert {row["path"].casefold() for row in sections} == set(bases)
+mapped_rows, negative = [], None
+for index, row in enumerate(sections):
+    section = row["handle"]
+    assert type(section) is int and 0 < section < (1 << 64) - 1
+    flags, basic = bytearray(4), bytearray(56)
+    assert call(38, section, flags)["raw_return"] == 1 and int.from_bytes(flags, "little") & 1
+    query = call(45, section, basic)
+    access = int.from_bytes(basic[4:8], "little")
+    assert query["raw_return"] == 0 and query["raw_transferred"] == 56 and access == 4
+    assert call(4, section, 1, 0)["raw_return"] == 1
+    mapped = call(49, section)
+    assert mapped["effect"] == 4 and mapped["raw_return"]
+    view = mapped["raw_return"]
+    try:
+        same = call(51, bases[row["path"].casefold()], view)
+        if index == 1:
+            negative = call(51, bases[sections[0]["path"].casefold()], view)["raw_return"]
+        assert same["raw_return"] == 0
+    finally:
+        assert call(50, view)["raw_return"] == 1
+    assert call(19, section)["raw_return"] == 1
+    observation = {"path": row["path"], "identity": row["identity"], "same_ntstatus": same["raw_return"],
+                   "section_access": access, "inheritance_cleared": True, "view_unmapped": True, "section_closed": True}
+    mapped_rows.append(observation)
+    print(json.dumps({"phase": "MAPPING_ROW", "row": observation}, ensure_ascii=True), flush=True)
+assert negative == 0xC00000D4
+origins, frozen, relative, missing, existing_caches, frozen_unheld = [], [], [], [], [], []
+for name, module in tuple(sys.modules.items()):
+    if module is None:
+        continue
+    origin = getattr(module, "__file__", None)
+    spec = getattr(module, "__spec__", None)
+    kind = getattr(spec, "origin", None)
+    if not isinstance(origin, str) or not origin:
+        continue
+    if kind in ("built-in", "frozen"):
+        frozen.append({"module": name, "declared_file": origin, "origin_kind": kind})
+        if Path(origin).is_absolute() and str(Path(origin)).casefold() not in source_paths:
+            frozen_unheld.append({"module": name, "path": origin})
+        continue
+    if not Path(origin).is_absolute():
+        relative.append({"module": name, "path": origin})
+        continue
+    path = str(Path(origin))
+    origins.append({"module": name, "path": path})
+    if path.casefold() not in source_paths:
+        missing.append({"module": name, "path": path})
+    cache = getattr(module, "__cached__", None)
+    if isinstance(cache, str) and Path(cache).is_absolute() and os.path.exists(cache):
+        existing_caches.append({"module": name, "path": cache, "held": str(Path(cache)).casefold() in source_paths})
+coverage = {"origins": origins, "frozen_or_builtin": frozen, "relative_origins": relative,
+            "unheld_origins": missing, "frozen_unheld_origins": frozen_unheld, "existing_caches": existing_caches,
+            "source_path_count": len(source_paths), "optional_initial": _optional_initial,
+            "optional_import_events": _optional_import_events}
+print(json.dumps({"phase": "ORIGIN_COVERAGE", "coverage": coverage}, ensure_ascii=True), flush=True)
+assert not missing and not frozen_unheld and not relative and all(row["held"] for row in existing_caches)
+result = {"schema": "r56-v9-four-role-mapping-child/1", "state": "PASS_SCOPED_COMPONENT",
+          "probe": {"role": role, "loader_default_closed": True, "driver_guard_hits": driver_hits,
+                    "driver_main_called": False, "formal_admission_called": False},
+          "loader_charge": charge, "explicit_source_calls": charge["io"] + 5 + (5 if driver_requested else 0),
+          "explicit_source_read_requested": charge["read_bytes"] + 6342 + driver_requested,
+          "image_observation": {"count": len(images), "native_calls": 2 + len(images),
+                                "explicit_buffer_requests": 4100 + len(images) * 2048, "images": images},
+          "mapping": {"rows": mapped_rows, "negative_ntstatus": negative, "stdin_bytes": len(wire),
+                      "explicit_native_calls": len(mapped_rows) * 7 + 1},
+          "module_source_coverage": coverage, "nonformal_receipt": {"pid": receipt["pid"], "created": receipt["created"], "bytes": len(wire), "records_sha256": "6229e93c5b0da613b1d5072c4de30cc20ec4681f4b793531ca403023a923afd9", "formal_authority": False, "birth_verified_before_workload": True, "identity_calls": 2, "identity_buffer_bytes": 32}, "ctypes_loaded": False, "formal_native_starts": 0,
+          "scope_limit": "lean import-only child; no W workload or formal admission"}
+print(json.dumps({"phase": "FINAL", "result": result}, ensure_ascii=True), flush=True)

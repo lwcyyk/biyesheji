@@ -1,0 +1,253 @@
+"""One fixed two-process directory handoff component, independent of formal runs.
+
+Uses exact extracted methods from the frozen R56 source. Ordinary-owned fixture;
+no assertion of an elevated ROOT role or complete G4. Historical sources intact.
+"""
+from pathlib import Path
+import ast
+import ctypes
+import datetime
+import hashlib
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import types
+
+BASE = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+FOLDER = BASE / "R56_DIRECTORY_HANDOFF_COMPONENT_V1"
+PROVIDER = BASE / "R56_ROOT_QUALIFICATION_V1_SOURCE/root_provider.py"
+PROVIDER_SHA = "48b6819bfa64a2e792310f36025a3919c98387d84b5440c2eb24568a70da2ae8"
+SDK = Path(r"D:\G2-CC02-FormalHostCode-V1\cc02_windows_host_1a8397bec67994ad.py")
+SDK_SHA = "1a8397bec67994ad92746c8de3f56b64e7fd80e1538203f107ba3c1e041a973d"
+PYTHON = r"C:\Users\a1887\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe"
+
+
+def need(value, code):
+    if not value:
+        raise RuntimeError(code)
+
+
+def raw_json(value):
+    return (json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n").encode()
+
+
+def sdk():
+    raw = SDK.read_bytes()
+    need(hashlib.sha256(raw).hexdigest() == SDK_SHA, "SDK_SHA")
+    module = types.ModuleType("_r56_handoff_sdk")
+    module.__file__ = str(SDK)
+    sys.modules[module.__name__] = module
+    exec(compile(raw, str(SDK), "exec"), module.__dict__)
+    return module, module.Win32(module.new_budget())
+
+
+def send(value):
+    raw = raw_json(value)
+    need(len(raw) <= 8192, "REPORT_WIDTH")
+    need(sys.stdout.buffer.write(raw) == len(raw), "REPORT_WRITE")
+    sys.stdout.buffer.flush()
+
+
+def child():
+    module, api = sdk()
+    need(hashlib.sha256(Path(__file__).read_bytes()).hexdigest() == sys.argv[2], "COMPONENT_SOURCE")
+    api.budget.charge("OpenProcess_component_self")
+    source = module.OwnedHandle(api, api.OpenProcess(0x1000, False, os.getpid()), "component_self")
+    actual = api.fingerprint(source, expected_pid=os.getpid())
+    token = api.token(source)
+    source.close()
+    send({"event": "HELLO", "identity": actual, "token": token})
+    received = sys.stdin.buffer.readline(8193)
+    need(0 < len(received) <= 8192, "HANDOFF_PACKET")
+    packet = json.loads(received)
+    need(packet["ROOT_identity"]["pid"] == os.getpid() and
+         packet["ROOT_identity"]["creation_ticks"] == actual["created"], "RECIPIENT_BIRTH")
+    owned = module.OwnedHandle(api, packet["handle"], "original_received_directory")
+    try:
+        facts = api.identity(owned, Path(packet["path"]), directory=True)
+        need(facts["identity"] == packet["identity"], "ORIGINAL_DIRECTORY")
+        query = ctypes.WinDLL(r"C:\Windows\System32\ntdll.dll").NtQueryObject
+        query.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p,
+                          ctypes.c_uint32, ctypes.c_void_p]
+        query.restype = ctypes.c_int32
+        body, count = ctypes.create_string_buffer(56), ctypes.c_uint32()
+        api.budget.charge("NtQueryObject_received_directory", read=56)
+        status = query(owned.value, 0, body, 56, ctypes.byref(count))
+        access = int.from_bytes(body.raw[4:8], "little")
+        need(status == 0 and count.value == 56 and access == 0x120081, "RECEIVED_ACCESS")
+        send({"event": "BOUND", "identity": facts, "access": access,
+              "ordinary_component_only": True})
+        release = sys.stdin.buffer.readline(8193)
+        need(release and json.loads(release) == {"release": packet["handle"]}, "RELEASE_MESSAGE")
+    finally:
+        owned.close(tail=True)
+    need(api.budget.live_handles == 0, "RECEIVER_HANDLES")
+    send({"event": "RELEASED", "live_handles": 0, "usage": api.budget.snapshot(),
+          "requests": api.budget.request_account()})
+    return 0
+
+
+class Capture:
+    def __init__(self, stream, lines=False):
+        self.stream, self.lines = stream, lines
+        self.raw, self.pending = bytearray(), bytearray()
+        self.read_calls = self.request_bytes = 0
+        self.eof, self.error = False, None
+        self.queue = queue.Queue(maxsize=8)
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def run(self):
+        try:
+            while True:
+                self.read_calls += 1
+                self.request_bytes += 1024
+                part = self.stream.read(1024)
+                if part == b"":
+                    self.eof = True
+                    return
+                need(len(self.raw) + len(part) <= 32768, "RAW_STREAM_CAP")
+                self.raw.extend(part)
+                if self.lines:
+                    self.pending.extend(part)
+                    while b"\n" in self.pending:
+                        end = self.pending.index(10) + 1
+                        row = bytes(self.pending[:end]); del self.pending[:end]
+                        self.queue.put_nowait(json.loads(row))
+        except BaseException as error:
+            self.error = type(error).__name__ + ":" + str(error)
+
+    def event(self, until, name):
+        row = self.queue.get(timeout=max(.001, until - time.monotonic()))
+        need(row.get("event") == name, "UNEXPECTED_EVENT")
+        return row
+
+    def result(self):
+        return {"bytes": len(self.raw), "read_calls": self.read_calls,
+                "requested_bytes": self.request_bytes, "eof": self.eof, "error": self.error}
+
+
+def main():
+    need(sys.executable == PYTHON and sys.flags.isolated and sys.flags.no_site, "FIXED_INTERPRETER")
+    FOLDER.mkdir(exist_ok=False)
+    module, api = sdk()
+    raw = PROVIDER.read_bytes()
+    need(hashlib.sha256(raw).hexdigest() == PROVIDER_SHA, "PROVIDER_SHA")
+    cls = next(n for n in ast.parse(raw).body if isinstance(n, ast.ClassDef) and n.name == "Protection")
+    nodes = [next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name)
+             for name in ("atomic_directory", "export_pin")]
+    namespace = {"ctypes": ctypes, "need": need, "Path": Path}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "<exact extracted handoff methods>", "exec"), namespace)
+    parent = api.open(FOLDER, 0x120081, directory=True, share=3)
+    class Adapter:
+        def __init__(self):
+            self.api, self.sdk, self.ledger = api, module, api.budget
+            self.pins, self.pending_creations, self.exports = [], [], []
+        def pin_directory(self, path):
+            need(path == FOLDER, "FIXED_PARENT")
+            return parent, api.identity(parent, path, directory=True)
+    adapter = Adapter()
+    source_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    command = [PYTHON, "-I", "-S", "-B", "-u", "-X", "utf8", str(Path(__file__)), "--child", source_sha]
+    process = None
+    out = err = None
+    original = None
+    events, issues = [], []
+    until = time.monotonic() + 20
+    terminal = memory = None
+    try:
+        process = subprocess.Popen(command, cwd=str(BASE), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, bufsize=0, creationflags=0x8,
+            env={"SystemRoot": r"C:\Windows", "WINDIR": r"C:\Windows"})
+        original = types.SimpleNamespace(value=int(process._handle))
+        born = api.fingerprint(original, expected_pid=process.pid)
+        token = api.token(original)
+        out, err = Capture(process.stdout, True), Capture(process.stderr)
+        out.thread.start(); err.thread.start()
+        hello = out.event(until, "HELLO")
+        need(hello["identity"] == born and hello["token"] == token, "BIDIRECTIONAL_ACTUAL_BIRTH")
+        adapter.recipient = {"pid": process.pid, "creation_ticks": born["created"], "image": born["image"]}
+        path = FOLDER / "owned_directory"
+        sid = module.OWNER_SID
+        sd = f"O:{sid}G:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;RC;;;OW)"
+        handle = namespace["atomic_directory"](adapter, path, sd)
+        facts = api.identity(handle, path, directory=True)
+        namespace["export_pin"](adapter, handle, path, facts)
+        packet = raw_json(adapter.exports[0])
+        need(process.stdin.write(packet) == len(packet), "HANDOFF_WRITE")
+        bound = out.event(until, "BOUND")
+        need(bound["identity"] == facts and bound["access"] == 0x120081, "SAME_OBJECT_AT_RECEIVER")
+        events.append({"event": "ACTUAL_RECEIVER_BOUND", "child": born, "token": token, "result": bound})
+        handle.close(tail=True)
+        try:
+            unwanted = api.open(path, 0x30080, directory=True, share=7)
+        except OSError as error:
+            need(error.winerror == 32, "DELETE_OPEN_ERROR")
+            events.append({"event": "REMOTE_PIN_ALONE_DENIES_DELETE", "winerror": error.winerror})
+        else:
+            unwanted.close(tail=True)
+            raise RuntimeError("REMOTE_SHARE_RESTRICTION_LOST")
+        release = raw_json({"release": adapter.exports[0]["handle"]})
+        need(process.stdin.write(release) == len(release), "RELEASE_WRITE")
+        released = out.event(until, "RELEASED")
+        need(released["live_handles"] == 0, "RECEIVER_RELEASE")
+        events.append(released)
+        process.stdin.close()
+        code = process.wait(timeout=max(.001, until - time.monotonic()))
+        need(code == 0, "RECEIVER_EXIT")
+        terminal = api.terminal_fingerprint(original, born)
+        memory = api.peak(original)
+    except BaseException as error:
+        issues.append({"type": type(error).__name__, "message": str(error), "state": "UNKNOWN"})
+        if process is not None and process.stdin and not process.stdin.closed:
+            process.stdin.close()
+    finally:
+        if process is not None and process.poll() is None:
+            try:
+                process.wait(timeout=max(.001, until - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                issues.append({"type": "HARD_TIMEOUT", "deadline_seconds": 20})
+                process.kill()
+                process.wait(timeout=5)
+        for capture in (out, err):
+            if capture:
+                capture.thread.join(timeout=2)
+                if not capture.eof or capture.error:
+                    issues.append({"type": "RAW_STREAM_UNKNOWN", "result": capture.result()})
+        for handle in reversed(adapter.pins):
+            if not handle.closed:
+                handle.close(tail=True)
+        parent.close(tail=True)
+    if process is not None:
+        for stream in (process.stdout, process.stderr):
+            stream.close()
+        process._handle.Close()
+    for name, capture in (("stdout.raw", out), ("stderr.raw", err)):
+        with (FOLDER / name).open("xb") as file:
+            file.write(bytes(capture.raw) if capture else b"")
+    report = {"schema": "r56-directory-original-cross-process-handoff-component/1",
+        "at": datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
+        "state": "PASS" if not issues and api.budget.live_handles == 0 else "UNKNOWN",
+        "provider_sha256": PROVIDER_SHA, "component_sha256": source_sha, "command": command,
+        "events": events, "issues": issues, "original_terminal": terminal, "peak": memory,
+        "actual_exit": process.returncode if process else None,
+        "stdout": out.result() if out else None, "stderr": err.result() if err else None,
+        "sender_final_live_handles": api.budget.live_handles,
+        "sender_usage": api.budget.snapshot(), "sender_requests": api.budget.request_account(),
+        "new_component_processes": 1, "formal_ROOT_H_L_W_runs": 0, "formal_Native_runs": 0,
+        "elevated_role_qualified": False, "full_G4_qualified": False,
+        "source_reopening_in_fixture": "research fixture only; no formal immutable-load claim",
+        "authority_mode": "ordinary same-account fixed fixture; logical-role isolation unclaimed",
+        "credential_reads": 0, "automatic_retries": 0}
+    with (FOLDER / "ACTUAL_V1.json").open("xb") as file:
+        file.write(json.dumps(report, ensure_ascii=False, indent=2).encode() + b"\n")
+    print(json.dumps({"record": str(FOLDER / "ACTUAL_V1.json"), "state": report["state"],
+        "issues": issues, "exit": report["actual_exit"], "stdout": report["stdout"], "stderr": report["stderr"]}))
+    return 0 if report["state"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(child() if sys.argv[1:2] == ["--child"] else main())

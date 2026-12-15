@@ -1,0 +1,127 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$read={param($name) [IO.File]::ReadAllText((Join-Path $root $name))}
+$entry=& $read 'CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V17.cs'
+$provider=& $read 'CC02_FOUR_PHASE_PROTECTED_MASTER_PROVIDER_V1.cs.txt'
+$envelope=& $read 'CC02_FOUR_PHASE_ARMED_SOURCE_ENVELOPE_V2.cs.txt'
+$receiver=[regex]::Match((& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V12.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+$set=@(
+    @($entry,'internal static class CC02FourPhaseEntryV17'),
+    @($provider,'internal static class CC02ProtectedMasterProviderV1'),
+    @($envelope,'internal static class CC02ArmedSourceEnvelopeV2'),
+    @($receiver,'public static class CC02RunReceiverV12')
+)
+$imports=@();$definitions=@()
+foreach($part in $set){
+    $at=$part[0].IndexOf($part[1],[StringComparison]::Ordinal)
+    if($at -le 0){throw 'SOURCE_ASSEMBLY_BOUNDARY'}
+    $imports+=($part[0].Substring(0,$at) -split '\r?\n'|Where-Object {$_ -match '^using '})
+    $definitions+=$part[0].Substring($at)
+}
+$fixture=@'
+public static class CC02RootedMasterEvidence
+{
+    [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true,CharSet=CharSet.Unicode)]
+    static extern bool CreateDirectoryW(string path,IntPtr descriptor);
+    [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true,CharSet=CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr sa,uint disposition,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true,CharSet=CharSet.Unicode)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle file,StringBuilder path,uint width,uint flags);
+    [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,[Out]byte[] data,int width);
+    [DllImport("advapi32.dll",SetLastError=true,ExactSpelling=true)]
+    static extern bool GetKernelObjectSecurity(SafeFileHandle file,uint flags,[Out]byte[] bytes,uint length,out uint written);
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidOperationException(issue);}
+    static void Win(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static SafeFileHandle OpenParent(string name,uint access){
+        var file=CreateFileW(name,access,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+        if(file.IsInvalid){int error=Marshal.GetLastWin32Error();file.Dispose();throw new Win32Exception(error);}
+        return file;
+    }
+    static byte[] Id(SafeFileHandle h){var id=new byte[24];Win(GetFileInformationByHandleEx(h,18,id,id.Length));return id;}
+    static string FinalName(SafeFileHandle h){var name=new StringBuilder(512);uint n=GetFinalPathNameByHandleW(h,name,512,0);
+        Need(n>0&&n<512,"FIXTURE_FILE_NAME");return name.ToString();}
+    public static string Run(){
+        long future=Stopwatch.GetTimestamp()+30*Stopwatch.Frequency;
+        var actual=new CC02ProtectedMasterProviderV1.Meter(future);
+        string actualParent;
+        try {
+            // The preexisting project object is inspected with only metadata read rights.
+            using var known=OpenParent(CC02ProtectedMasterProviderV1.Verifier,0x00020080);
+            CC02ProtectedMasterProviderV1.CheckProtected(actual,known);
+            actualParent="PASS";
+        } catch(Win32Exception e){actualParent="WIN32_"+e.NativeErrorCode;}
+          catch(InvalidOperationException e){actualParent=e.Message;}
+
+        string dir=Path.GetFullPath(Path.Combine(Path.GetTempPath(),"cc02-rooted-public-"+Guid.NewGuid().ToString("N")));
+        string leaf=Path.Combine(dir,"after.json");
+        Win(CreateDirectoryW(dir,IntPtr.Zero));
+        byte[] ownedId=null;object result;
+        try {
+            using var parent=OpenParent(dir,0x00120082);
+            string wrongRoot=null;
+            var denied=new CC02ProtectedMasterProviderV1.Meter(future);
+            try {using var unsafeUnexpected=CC02ProtectedMasterProviderV1.CreateProtected(denied,parent,out _);}
+            catch(InvalidOperationException e){wrongRoot=e.Message;}
+            Need(wrongRoot=="MASTER_PARENT_PATH_TYPE"&&denied.Calls==1&&!File.Exists(leaf),"WRONG_ROOT_BEFORE_CREATION");
+
+            using var who=WindowsIdentity.GetCurrent();
+            string sid=who.User.Value;
+            var requested=new RawSecurityDescriptor("D:P(A;;FA;;;SY)(A;;FA;;;"+sid+")");
+            var descriptor=new byte[requested.BinaryLength];requested.GetBinaryForm(descriptor,0);
+            var expired=new CC02ProtectedMasterProviderV1.Meter(Stopwatch.GetTimestamp()-1);
+            bool cutoff=false;
+            try{using var never=CC02ProtectedMasterProviderV1.CreateRelative(expired,parent.DangerousGetHandle(),descriptor,out _);}
+            catch(InvalidOperationException e){cutoff=e.Message=="MASTER_PROVIDER_DEADLINE";}
+            Need(cutoff&&expired.Calls==0&&!File.Exists(leaf),"ROOTED_CREATE_AFTER_DEADLINE");
+
+            var create=new CC02ProtectedMasterProviderV1.Meter(future);
+            using var master=CC02ProtectedMasterProviderV1.CreateRelative(create,parent.DangerousGetHandle(),descriptor,out var uncertain);
+            ownedId=Id(master.SafeFileHandle);
+            var actualSd=new byte[512];Win(GetKernelObjectSecurity(master.SafeFileHandle,7,actualSd,(uint)actualSd.Length,out uint written));
+            var readDacl=new RawSecurityDescriptor(actualSd,0);
+            Need(written>=20&&readDacl.DiscretionaryAcl.Count==2&&
+                (readDacl.ControlFlags&ControlFlags.DiscretionaryAclProtected)!=0,"ATOMIC_FIXTURE_DACL");
+            Need(create.Calls==1&&uncertain==null&&master.Length==0&&String.Equals(FinalName(master.SafeFileHandle),@"\\?\"+leaf,StringComparison.OrdinalIgnoreCase),
+                "ORIGINAL_ROOTED_CREATE");
+            var repeat=new CC02ProtectedMasterProviderV1.Meter(future);
+            string collision=null;
+            try{using var bad=CC02ProtectedMasterProviderV1.CreateRelative(repeat,parent.DangerousGetHandle(),descriptor,out _);}
+            catch(InvalidOperationException e){collision=e.Message;}
+            Need(collision=="MASTER_CREATE_NT_c0000035"&&repeat.Calls==1&&master.Length==0,"ROOTED_CREATE_COLLISION");
+
+            byte[] marker={11,22,33,44};RandomAccess.Write(master.SafeFileHandle,marker,0);RandomAccess.FlushToDisk(master.SafeFileHandle);
+            using(var reader=new FileStream(leaf,FileMode.Open,FileAccess.Read,FileShare.ReadWrite,1)){
+                var replica=new byte[marker.Length];
+                Need(Id(reader.SafeFileHandle).AsSpan().SequenceEqual(ownedId)&&RandomAccess.Read(reader.SafeFileHandle,replica,0)==replica.Length&&
+                    replica.AsSpan().SequenceEqual(marker),"FIXTURE_ROOTED_ORIGINAL_READBACK");
+            }
+
+            int status=CC02FourPhaseEntryV17.RunPrepared(null,null,null,null,null,null,null,out string reason,out var costs,out var unknownMaster,
+                out _,out _,out _);
+            Need(status==2&&reason=="PREPARED_SCOPE:EXECUTION_SCOPE_SHA"&&unknownMaster==null&&
+                costs.Calls==0&&costs.ReadRequests==0&&costs.WriteRequests==0,"V17_SCOPE_BEFORE_CREATE");
+            result=new {actualProjectVerifierReadOnly=actualParent,actualVerifierCalls=actual.Calls,actualVerifierReadRequests=actual.ReadRequests,
+                wrongRoot,wrongRootCalls=denied.Calls,deadlineCalls=expired.Calls,createCalls=create.Calls,collision,collisionCalls=repeat.Calls,
+                originalKernelFileIdReadback=true,protectedFixtureDaclAtBirth=true,entryGateCalls=costs.Calls,
+                fourPhaseStarts=0,credentialReads=0,protectedWrites=0};
+        } finally {
+            if(ownedId!=null){
+                using(var owned=new FileStream(leaf,FileMode.Open,FileAccess.Read,FileShare.Read,1))
+                    Need(Id(owned.SafeFileHandle).AsSpan().SequenceEqual(ownedId),"PUBLIC_CLEANUP_FILE_ID");
+                File.Delete(leaf);
+            }
+            Directory.Delete(dir,false);
+        }
+        Need(!Directory.Exists(dir),"PUBLIC_DIRECTORY_CLEANUP");
+        return JsonSerializer.Serialize(result);
+    }
+}
+'@
+$code=(($imports|Sort-Object -Unique) -join "`n")+"`n"+($definitions -join "`n")+"`n"+$fixture
+Add-Type -CompilerOptions '/unsafe' -TypeDefinition $code
+$result=[CC02RootedMasterEvidence]::Run()
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_PROTECTED_MASTER_PROVIDER_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$out.Write([Text.UTF8Encoding]::new($false).GetBytes($result+"`n"));$out.Flush($true)}finally{$out.Dispose()}
+$result

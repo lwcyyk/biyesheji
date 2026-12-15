@@ -1,0 +1,181 @@
+"""Private observer: one original Entry adoption, explicit refusal before Commit.
+
+CAPSULE is prepended by the qualified management host; no CLI selects a run.
+"""
+import sys
+import _sha2
+
+_code_open_events=[]
+_unknown_code_paths=[]
+_code_suffixes=('.py','.pyc','.pyd','.dll','.exe')
+_allowed_code={row['path'].replace('/','\\').casefold() for row in CAPSULE['runtime_sources']}
+_allowed_code.update(row['path'].replace('/','\\').casefold() for row in CAPSULE['source_records'])
+_dynamic_compile=[]
+def _source_event(event,args):
+    if event=='open' and args and isinstance(args[0],str):
+        path=args[0].replace('/','\\')
+        if path.casefold().endswith(_code_suffixes):
+            if path.casefold() not in _allowed_code:
+                _unknown_code_paths.append(path)
+                raise RuntimeError('UNLEASED_CODE_OPEN')
+            if len(_code_open_events)>=512:raise RuntimeError('SOURCE_OPEN_EVENT_CAP')
+            _code_open_events.append(path)
+    elif event=='compile' and len(args)>1 and isinstance(args[1],str) and args[1].startswith('<'):
+        if len(_dynamic_compile)>=128:raise RuntimeError('DYNAMIC_COMPILE_EVENT_CAP')
+        value=args[0]
+        if isinstance(value,str):value=value.encode('utf-8')
+        _dynamic_compile.append({'filename':args[1],'sha256':_sha2.sha256(value).hexdigest() if isinstance(value,bytes) else None})
+sys.addaudithook(_source_event)
+
+from contextlib import ExitStack
+import ctypes
+from ctypes import wintypes
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import threading
+import types
+
+DIRECTORY=Path(CAPSULE['directory'])
+PRIVATE_SDDL=CAPSULE['private_sddl']
+def require(value,label):
+    if not value:raise ValueError(label)
+def exact_module(name,record):
+    with Path(record['path']).open('rb',buffering=0) as source:raw=source.read(record['bytes']+1)
+    require(len(raw)==record['bytes'] and sha256(raw).hexdigest()==record['sha256'],'DRIVER_MODULE_BYTES')
+    module=types.ModuleType(name);module.__file__=record['path'];sys.modules[name]=module
+    exec(compile(raw,record['path'],'exec'),module.__dict__)
+    return module
+records={row['role']:row for row in CAPSULE['source_records']}
+sdk=exact_module('_v577_exact_sdk',records['SDK'])
+limits=sdk.default_limits()
+limits['R2'].update(work_calls=4096,tail_calls=4096,work_read_bytes=8*1024*1024,tail_read_bytes=4*1024*1024)
+limits['R3'].update(handles=64,named_bytes=32*1024*1024)
+limits['R4'].update(files=24,directories=0)
+limits['R6']['write_bytes']=4*1024*1024;limits['R7']['retained_bytes']=4*1024*1024
+api=sdk.Win32(sdk.new_budget(limits))
+management_ack=sdk.OwnedHandle(api,int(CAPSULE['ack_read_handle']),'inherited_management_adoption_ack')
+observer=exact_module('_v577_exact_observer',records['Observer'])
+
+def record(api,path,value):
+    raw=(json.dumps(value,ensure_ascii=True,indent=2)+'\n').encode('ascii')
+    require(len(raw)<=32768,'DRIVER_RECORD_CAP')
+    with api.open(path,0xc0020080,share=1,create=True,sddl=PRIVATE_SDDL) as target:
+        initial=api.identity(target,path)
+        require(initial['bytes']==0,'DRIVER_CREATE_NEW_EMPTY')
+        for at in range(0,len(raw),8192):api.write(target,raw[at:at+8192])
+        api.flush(target)
+    return {'path':str(path),'identity':initial['identity'],'bytes':len(raw),'sha256':sha256(raw).hexdigest()}
+
+class KnownTerminalFailure(Exception):pass
+class CandidateObserver(observer.LiveIssuerObservation):
+    def retain_unknown(self,reason):
+        # A failed admission may already have returned a known terminal before
+        # birth. Observe the owned originals and streams before classifying it.
+        if self.process is not None and self.api.wait(self.process,0,tail=True):
+            complete=all(capture.done.wait(2) and capture.eof and not capture.issue for capture in self.captures)
+            entry_safe=self.entry is None or self.api.wait(self.entry,0,tail=True)
+            if complete and entry_safe:
+                raw=bytes(self.captures[0].raw)
+                try:receipt=json.loads(raw.splitlines()[-1])
+                except Exception:receipt={}
+                if receipt.get('closed') is True and receipt.get('entry_creates')==0 and receipt.get('entry_resumes')==0:
+                    raise KnownTerminalFailure(reason)
+        return super().retain_unknown(reason)
+
+def retain(reason):
+    try:record(api,DIRECTORY/'observer.unknown.json',{'state':'UNKNOWN_RETAINED_NO_RETRY','reason':reason,
+        'formal_native_starts':0,'automatic_retries':0})
+    except Exception:pass
+    threading.Event().wait()
+
+def close_known(session):
+    management_ack.close(tail=True)
+    if session.entry is not None:session.entry.close(tail=True)
+    if session.thread is not None:session.thread.close(tail=True)
+    if session.process is not None:session.process.close(tail=True)
+    if session.observer_grant is not None:session.observer_grant.close(tail=True)
+    for pipe in reversed(session.pipes):pipe.close(tail=True)
+    session.held.close()
+
+def main():
+    session=None;result={'schema':'g2-v577-private-birth-refusal/1','state':'UNKNOWN_NO_RETRY',
+        'formal_native_starts':0,'automatic_retries':0,'commit_messages':0,'start_messages':0,
+        'formal_G4_qualified':False,'scope':'same-build candidate Entry birth/refusal; sources leased before observer creation'}
+    try:
+        result['host']=sdk.verified_admin(api,job_free=True)
+        self_ref=types.SimpleNamespace(value=api.GetCurrentProcess())
+        descriptor=api.descriptor(self_ref)
+        require(descriptor['owner']=='S-1-5-32-544' and descriptor['protected'],'DRIVER_PRIVATE_HOST')
+        session=CandidateObserver(sdk,api,record,DIRECTORY,CAPSULE['source_records'],CAPSULE['contract_ref'])
+        birth=session.start_birth()
+        result['entry_birth']=birth;result['issuer_birth']=session.issuer_birth
+        result['source_native_birth']=session.native_birth
+        # The management host derives its own CPP/Entry queries from the
+        # original observer process before acknowledging this ownership offer.
+        print(json.dumps({'event':'OWNED_TREE_OFFER','issuer_pid':session.issuer_birth['pid'],
+            'issuer_created':str(session.issuer_birth['created']),'issuer_original':str(session.process.value),
+            'entry_pid':birth['pid'],'entry_created':str(birth['created']),
+            'entry_query':str(session.entry.value)},ensure_ascii=True),flush=True)
+        require(api.read(management_ack,1)==b'A','MANAGEMENT_ORIGINAL_ADOPTION_ACK')
+        management_ack.close(tail=True)
+        record(api,DIRECTORY/'refusal.intent.json',{'state':'NO_COMMIT_CANDIDATE_REFUSAL','entry':birth,
+            'entry_resume_allowed':False,'formal_native_starts':0,'automatic_retries':0})
+        session.send({'op':'NO_COMMIT_CANDIDATE_REFUSAL'})
+        session.pipes[1].close(tail=True)
+        if not api.wait(session.process,45000,tail=True):return retain('ISSUER_TERMINAL_TIMEOUT')
+        session.terminal=True
+        result['issuer_terminal']=api.terminal_fingerprint(session.process,session.issuer_birth)
+        result['issuer_exit']=api.exit_code(session.process)
+        require(all(capture.done.wait(5) and capture.eof and not capture.issue for capture in session.captures),
+                'DRIVER_ISSUER_DUAL_EOF')
+        native=json.loads(bytes(session.captures[0].raw).splitlines()[-1])
+        result['native']=native
+        require(native['state']=='REFUSED_OR_UNQUALIFIED' and native['entry_creates']==1 and
+                native['entry_resumes']==0 and native['entry_terminal'] and native['entry_exit']==92 and
+                native['closed'] and native['trace_exported'] and not native['committed'] and
+                not native['post_commit_start_approved'] and result['issuer_exit']==2,'DRIVER_EXPECTED_FIRST_REFUSAL')
+        result['entry_terminal']=api.terminal_fingerprint(session.entry,session.entry_birth)
+        result['entry_exit']=api.exit_code(session.entry)
+        require(result['entry_exit']==92,'DRIVER_ENTRY_ORIGINAL_EXIT')
+        for name,capture in zip(('stdout','stderr'),session.captures,strict=True):
+            result['issuer_'+name]={**session.archive_raw(DIRECTORY/('observer.issuer.'+name+'.raw'),bytes(capture.raw)),
+                                   'EOF':True}
+        trace_path=DIRECTORY/'issuer.trace.prefix.bin'
+        with api.open(trace_path,0x80020080,share=1) as trace:
+            actual=api.identity(trace,trace_path);digest=sha256();left=actual['bytes']
+            require(actual['identity']==native['trace_file_id'] and left==native['trace_prefix_rows']*56,'DRIVER_TRACE_ID')
+            while left:
+                width=min(left,65536);body=api.read(trace,width);require(len(body)==width,'DRIVER_TRACE_SHORT');digest.update(body);left-=width
+            require(not api.read(trace,1) and digest.hexdigest()==native['trace_sha256'],'DRIVER_TRACE_HASH')
+            api.source_end_identity(trace,actual)
+            result['trace']={**actual,'sha256':digest.hexdigest()}
+        session.recheck_sources()
+        close_known(session)
+        require(not api.budget.retained and api.budget.live_handles==0,'DRIVER_KNOWN_CLOSE')
+        result['state']='PASS_CANDIDATE_PRIVATE_ENTRY_BIRTH_REFUSAL'
+        result['Entry_stream_scope']='never-resumed Entry; native issuer does not independently certify Entry EOF in this refusal path'
+    except KnownTerminalFailure as error:
+        result['state']='FAIL_ADMISSION_BEFORE_ENTRY'
+        result['issue']={'type':type(error).__name__,'message':str(error)[:160]}
+        for name,capture in zip(('stdout','stderr'),session.captures,strict=True):
+            result['issuer_'+name]={**session.archive_raw(DIRECTORY/('observer.issuer.'+name+'.raw'),bytes(capture.raw)),'EOF':True}
+        close_known(session)
+    except Exception as error:
+        result['issue']={'type':type(error).__name__,'message':str(error)[:192]}
+        return retain('OBSERVER_FIRST_FAILURE:'+type(error).__name__)
+    result['source_open_events']=_code_open_events
+    result['unknown_code_paths']=_unknown_code_paths
+    result['dynamic_compile_observations']=_dynamic_compile
+    result['source_consumption_scope']='open selection observed after bootstrap; dynamic generated-code and initial interpreter proof remain separate'
+    result['meter_snapshot_before_final_record']=api.budget.snapshot()
+    result['final_record_suffix']={'record_file':1,'scope':'SDK writes and close charged after snapshot; independent manager must confirm actual exit/EOF'}
+    record(api,DIRECTORY/'observer.result.json',result)
+    print(json.dumps({'state':result['state'],'path':str(DIRECTORY/'observer.result.json')},ensure_ascii=True),flush=True)
+    return 0 if result['state'].startswith('PASS_') else 2
+
+if __name__=='__main__':
+    try:raise SystemExit(main())
+    finally:
+        if api.budget.retained or api.budget.live_handles:retain('OBSERVER_FINAL_CLOSE_UNKNOWN')

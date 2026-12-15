@@ -1,0 +1,182 @@
+using System;
+using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
+
+// Public data fixture. Decoded members are never invoked.
+public static class CC02PublicMemberCarrier
+{
+    public const int TableBytes = 432;
+    const int EntryBytes = 84;
+    const int EntryCount = 5;
+    const int MaxRead = 4096;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind, [Out] byte[] data, uint size);
+
+    public static string FileIdentity(SafeFileHandle file)
+    {
+        var id = new byte[24];
+        if (!GetFileInformationByHandleEx(file, 18, id, 24))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return Convert.ToHexString(id).ToLowerInvariant();
+    }
+
+    public sealed class Evidence
+    {
+        public int member { get; internal set; }
+        public int plainBytes { get; internal set; }
+        public int tableReadCalls { get; internal set; }
+        public int memberReadCalls { get; internal set; }
+        public int requestedBytes { get; internal set; }
+        public int maximumRead { get; internal set; }
+        public long offset { get; internal set; }
+        public int compressedBytes { get; internal set; }
+        public string plainSha { get; internal set; }
+        public string compressedSha { get; internal set; }
+        public bool fileIdHeld { get; internal set; }
+    }
+
+    static void Require(bool truth, string cause)
+    {
+        if (!truth) throw new InvalidDataException(cause);
+    }
+
+    sealed class MemberInput : Stream
+    {
+        readonly SafeFileHandle file;
+        readonly Evidence evidence;
+        readonly long offset;
+        readonly int length;
+        readonly IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        int received;
+
+        public MemberInput(SafeFileHandle file, long offset, int length, Evidence evidence)
+        {
+            this.file = file;
+            this.offset = offset;
+            this.length = length;
+            this.evidence = evidence;
+        }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => length;
+        public override long Position { get => received; set => throw new NotSupportedException(); }
+        public override long Seek(long value, SeekOrigin from) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] bytes, int at, int count) => throw new NotSupportedException();
+        public override void Flush() { }
+        public override int Read(byte[] bytes, int at, int count) => Read(bytes.AsSpan(at, count));
+
+        public override int Read(Span<byte> bytes)
+        {
+            int count = Math.Min(Math.Min(bytes.Length, MaxRead), length - received);
+            if (count == 0) return 0;
+            Require(evidence.memberReadCalls < 8, "MEMBER_READ_CALL_LIMIT");
+            evidence.memberReadCalls++;
+            evidence.requestedBytes += count;
+            evidence.maximumRead = Math.Max(evidence.maximumRead, count);
+            var offered = bytes.Slice(0, count);
+            Require(RandomAccess.Read(file, offered, offset + received) == count, "MEMBER_SHORT_READ");
+            hash.AppendData(offered);
+            received += count;
+            return count;
+        }
+
+        public byte[] FinishHash()
+        {
+            Require(received == length, "COMPRESSED_RANGE_INCOMPLETE");
+            return hash.GetHashAndReset();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) hash.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    public static Evidence ReadMember(FileStream source, int selected, long size, string fileIdentity, string expectedTableSha)
+    {
+        Require(selected >= 1 && selected <= EntryCount, "MEMBER_ID");
+        Require(size >= 512 + TableBytes && size <= 131072 && source.Length == size, "CARRIER_WIDTH");
+        var original = source.SafeFileHandle;
+        Require(FileIdentity(original) == fileIdentity, "CARRIER_IDENTITY");
+
+        var table = new byte[TableBytes];
+        long tableStart = size - TableBytes;
+        var evidence = new Evidence { member = selected, tableReadCalls = 1, requestedBytes = TableBytes, maximumRead = TableBytes };
+        Require(RandomAccess.Read(original, table, tableStart) == table.Length, "TABLE_SHORT_READ");
+        Require(Convert.ToHexString(SHA256.HashData(table)).ToLowerInvariant() == expectedTableSha, "TABLE_SHA");
+        Require(table.AsSpan(0, 8).SequenceEqual("CC02MEM1"u8) && BinaryPrimitives.ReadInt32LittleEndian(table.AsSpan(8)) == EntryCount,
+            "TABLE_LAYOUT");
+
+        long previousEnd = -1;
+        int selectedAt = 12 + (selected - 1) * EntryBytes;
+        for (int i = 0; i < EntryCount; i++)
+        {
+            var row = table.AsSpan(12 + i * EntryBytes, EntryBytes);
+            int id = BinaryPrimitives.ReadInt32LittleEndian(row);
+            long offset = BinaryPrimitives.ReadInt64LittleEndian(row.Slice(4));
+            int compressed = BinaryPrimitives.ReadInt32LittleEndian(row.Slice(12));
+            int plain = BinaryPrimitives.ReadInt32LittleEndian(row.Slice(16));
+            Require(id == i + 1 && compressed > 0 && compressed <= 32768 && plain > 0 && plain <= 65536, "MEMBER_WIDTH");
+            Require(offset >= 512 && offset <= tableStart - compressed && (i == 0 || offset == previousEnd), "MEMBER_EXTENTS");
+            previousEnd = offset + compressed;
+            if (id == selected)
+            {
+                evidence.offset = offset;
+                evidence.compressedBytes = compressed;
+                evidence.plainBytes = plain;
+            }
+        }
+        Require(previousEnd == tableStart, "TABLE_BOUNDARY");
+        using var input = new MemberInput(original, evidence.offset, evidence.compressedBytes, evidence);
+        using var decoder = new DeflateStream(input, CompressionMode.Decompress, true);
+        var decoded = new byte[evidence.plainBytes];
+        int done = 0;
+        while (done < decoded.Length)
+        {
+            int got = decoder.Read(decoded.AsSpan(done));
+            Require(got > 0, "DECODE_SHORT");
+            done += got;
+        }
+        Require(decoder.ReadByte() == -1, "DECODE_LONG");
+        var compressedDigest = input.FinishHash();
+        Require(CryptographicOperations.FixedTimeEquals(compressedDigest, table.AsSpan(selectedAt + 52, 32)), "COMPRESSED_DIGEST");
+        var plainDigest = SHA256.HashData(decoded);
+        Require(CryptographicOperations.FixedTimeEquals(plainDigest, table.AsSpan(selectedAt + 20, 32)), "PLAIN_DIGEST");
+        Require(ReferenceEquals(original, source.SafeFileHandle) && FileIdentity(original) == fileIdentity, "HELD_OBJECT_CHANGED");
+        evidence.fileIdHeld = true;
+        evidence.plainSha = Convert.ToHexString(plainDigest).ToLowerInvariant();
+        evidence.compressedSha = Convert.ToHexString(compressedDigest).ToLowerInvariant();
+        return evidence;
+    }
+
+    public static int Main(string[] args)
+    {
+        try
+        {
+            Require(args.Length == 4, "PUBLIC_ARGUMENTS");
+            int member = int.Parse(args[0], CultureInfo.InvariantCulture);
+            long size = long.Parse(args[1], CultureInfo.InvariantCulture);
+            string local = typeof(CC02PublicMemberCarrier).Assembly.Location;
+            using var source = new FileStream(local, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+            var evidence = ReadMember(source, member, size, args[2], args[3]);
+            Console.WriteLine(JsonSerializer.Serialize(new { envelope = "public-selected-member", runtime = Environment.Version.ToString(), local, evidence }));
+            return 0;
+        }
+        catch (Exception issue) when (issue is InvalidDataException || issue is IOException || issue is Win32Exception || issue is FormatException)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { envelope = "public-rejected", issue = issue.Message }));
+            return 2;
+        }
+    }
+}

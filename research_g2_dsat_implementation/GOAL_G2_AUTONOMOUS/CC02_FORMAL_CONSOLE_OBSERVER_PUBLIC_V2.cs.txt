@@ -1,0 +1,171 @@
+using System;
+using System.IO;
+using System.Text;
+using System.Diagnostics;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Security.Cryptography;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+public static class CC02FormalConsoleObserverV2Public
+{
+    const string Python=@"C:\Program Files\Python314\python.exe";
+    const string Owner="S-1-5-21-3999791725-3004789629-844009965-1001";
+    const string ProcessSD="O:BAG:BAD:P(A;;0x001fffff;;;SY)(A;;0x001fffff;;;BA)(A;;RC;;;OW)";
+    const string FileSD="O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)";
+    const int LaneLimit=4096,HeaderSize=512;
+    static readonly UTF8Encoding Utf8=new UTF8Encoding(false,true);
+    static int used;
+    static object retained;
+    public static Result LastResult {get;private set;}
+    public sealed class Result
+    {
+        public string State="UNKNOWN",Issue,Receipt; public int ChildPid,Exit;
+        public long ChildCreated,ChildExited,PeakWorking,PeakCommit;
+        public bool OriginalTerminal,StdoutEof,StderrEof,OriginalsReleased,ReceiptReadback,ReceiptCloseReturned;
+        public bool Retained;
+        public int WorkCalls,TailCalls; public long WorkRead,TailRead,WorkWrite,TailWrite;
+    }
+    sealed class Meter
+    {
+        public int W,T,LaneCalls; public long WR,TR,WW,TW;
+        readonly object gate=new object();
+        public void Take(bool tail,int read,int write)
+        {
+            lock(gate){
+                Need(read>=0&&write>=0,"CONSOLE_CHARGE_SIGN");
+                Need((tail?T+1<=64:W+1<=96)&&WR+(tail?0:read)<=524288&&TR+(tail?read:0)<=18432&&WW+TW+write<=16384,"CONSOLE_BUDGET");
+                if(tail){T++;TR+=read;TW+=write;}else{W++;WR+=read;WW+=write;}
+            }
+        }
+        public void LaneTake(int read)
+        {
+            lock(gate){Need(LaneCalls<24,"CONSOLE_LANE_CALL_RESERVE");Take(true,read,0);LaneCalls++;}
+        }
+    }
+    [StructLayout(LayoutKind.Sequential)] struct SA{public int Size;public IntPtr SD;public int Inherit;}
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct SI
+    {public int Size;public string Reserved,Desktop,Title;public int X,Y,CX,CY,XChars,YChars,Fill,Flags;public short Show,ReservedSize;public IntPtr ReservedBytes,In,Out,Err;}
+    [StructLayout(LayoutKind.Sequential)] struct SIX{public SI Base;public IntPtr Attributes;}
+    [StructLayout(LayoutKind.Sequential)] struct PI{public IntPtr Process,Thread;public int Pid,Tid;}
+    [StructLayout(LayoutKind.Sequential)] struct Memory
+    {public int Size,Faults;public UIntPtr PeakWorking,Working,PeakPaged,Paged,PeakNonPaged,NonPaged,Commit,PeakCommit,Private;}
+    [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern IntPtr CreateFileW(string p,uint a,uint share,ref SA sa,uint disp,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool CreatePipe(out IntPtr r,out IntPtr w,ref SA sa,int size);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetHandleInformation(IntPtr h,int mask,int flags);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr p,int n,int flags,ref UIntPtr size);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool UpdateProcThreadAttribute(IntPtr p,uint f,UIntPtr a,IntPtr v,UIntPtr size,IntPtr old,IntPtr ret);
+    [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr p);
+    [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool CreateProcessW(string app,StringBuilder cmd,ref SA ps,ref SA ts,bool inherit,uint flags,IntPtr env,string cwd,ref SIX si,out PI pi);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern uint ResumeThread(IntPtr h);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr h,uint ms);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool TerminateProcess(IntPtr h,uint code);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(IntPtr h,out long b,out long e,out long k,out long u);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr h,out int code);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool IsProcessInJob(IntPtr h,IntPtr job,out bool member);
+    [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr h,uint flags,StringBuilder s,ref int n);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool K32GetProcessMemoryInfo(IntPtr h,ref Memory m,int size);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool ReadFile(IntPtr h,byte[] b,int n,out int got,IntPtr ov);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool PeekNamedPipe(IntPtr h,IntPtr b,int n,IntPtr got,out int available,IntPtr left);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool WriteFile(IntPtr h,byte[] b,int n,out int wrote,IntPtr ov);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool FlushFileBuffers(IntPtr h);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetFilePointerEx(IntPtr h,long distance,out long position,uint method);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandleEx(IntPtr h,int kind,byte[] b,int n);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+    [DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string s,int rev,out IntPtr sd,IntPtr length);
+    [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr p,uint access,out IntPtr t);
+    [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetTokenInformation(IntPtr t,int kind,out int v,int size,out int usedSize);
+    [DllImport("userenv.dll",SetLastError=true)] static extern bool CreateEnvironmentBlock(out IntPtr env,IntPtr token,bool inherit);
+    [DllImport("userenv.dll",SetLastError=true)] static extern bool DestroyEnvironmentBlock(IntPtr env);
+    [DllImport("advapi32.dll",EntryPoint="GetTokenInformation",SetLastError=true)] static extern bool GetTokenInformationBuffer(IntPtr t,int kind,IntPtr data,int size,out int usedSize);
+    [DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool ConvertSidToStringSidW(IntPtr sid,out IntPtr text);
+    static void Need(bool value,string reason){if(!value)throw new Exception(reason);}
+    static void Win(bool value,string where){if(!value)throw new Win32Exception(Marshal.GetLastWin32Error(),where);}
+    static string Hash(byte[] b){using(var h=SHA256.Create())return BitConverter.ToString(h.ComputeHash(b)).Replace("-","").ToLowerInvariant();}
+    static string Q(string s){Need(s.IndexOfAny(new char[]{'"','\r','\n','\0'})<0,"COMMAND_PATH");return "\""+s+"\"";}
+    static uint Remaining(ulong deadline){ulong now=Clock();return now>=deadline?0:(uint)Math.Min(150000UL,(deadline-now)/1000000UL);}
+    static string User(IntPtr token,Meter m){IntPtr buffer=Marshal.AllocHGlobal(512),text=IntPtr.Zero;try{int n;m.Take(false,512,0);Win(GetTokenInformationBuffer(token,1,buffer,512,out n),"token user");m.Take(false,0,0);Win(ConvertSidToStringSidW(Marshal.ReadIntPtr(buffer),out text),"token user SID");return Marshal.PtrToStringUni(text);}finally{if(text!=IntPtr.Zero){m.Take(false,0,0);LocalFree(text);}Marshal.FreeHGlobal(buffer);}}
+    static ulong Clock(){long f=Stopwatch.Frequency,t=Stopwatch.GetTimestamp();return checked((ulong)(t/f)*1000000000UL+(ulong)(t%f)*1000000000UL/(ulong)f);}
+    static void Drop(ref IntPtr h,Meter m,bool tail){if(h==IntPtr.Zero)return;m.Take(tail,0,0);Win(CloseHandle(h),"close original");h=IntPtr.Zero;}
+    static FileStream Pin(string path,string expected,Meter m)
+    {
+        m.Take(false,0,0);var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,1);
+        try{long length=file.Length;Need(length>0&&length<=262144,"SOURCE_LENGTH");byte[] block=new byte[65536];long done=0;
+            using(var sha=SHA256.Create()){
+                while(done<length){int n=(int)Math.Min(block.Length,length-done);m.Take(false,n,0);int got=file.Read(block,0,n);Need(got==n,"SOURCE_READ");sha.TransformBlock(block,0,got,block,0);done+=got;}
+                sha.TransformFinalBlock(new byte[0],0,0);m.Take(false,1,0);Need(file.ReadByte()==-1&&file.Length==length&&BitConverter.ToString(sha.Hash).Replace("-","").ToLowerInvariant()==expected,"SOURCE_SHA");
+            }return file;
+        }catch{m.Take(true,0,0);file.Dispose();throw;}
+    }
+    sealed class Lane
+    {
+        public byte[] Bytes;public bool Eof;public int Calls,Requested;public Exception Error;public Task Task;
+        public Lane(IntPtr h,Meter m){Task=System.Threading.Tasks.Task.Run(()=>{try{using(var stream=new MemoryStream()){int available=0;while(Requested<LaneLimit+1){int n=Math.Min(Math.Min(available>0?available:1,512),LaneLimit+1-Requested);Requested+=n;Calls++;byte[] b=new byte[n];int got;m.LaneTake(n);bool ok=ReadFile(h,b,n,out got,IntPtr.Zero);int e=Marshal.GetLastWin32Error();if(!ok&&e==109){Eof=true;break;}Win(ok,"read original lane");if(got==0){Eof=true;break;}Need(got<=n&&stream.Length+got<=LaneLimit,"LANE_CAP");stream.Write(b,0,got);Thread.Sleep(10);m.LaneTake(4);ok=PeekNamedPipe(h,IntPtr.Zero,0,IntPtr.Zero,out available,IntPtr.Zero);e=Marshal.GetLastWin32Error();if(!ok&&e==109){Eof=true;break;}Win(ok,"peek original lane");}Bytes=stream.ToArray();Need(Eof,"LANE_EOF_UNKNOWN");}}catch(Exception e){Error=e;}});}
+    }
+    static IntPtr Environment(IntPtr token,Meter m)
+    {
+        IntPtr env;m.Take(false,65534,0);Win(CreateEnvironmentBlock(out env,token,false),"standard environment");
+        try{var names=new HashSet<string>(new string[]{"ALLUSERSPROFILE","APPDATA","HOMEDRIVE","HOMEPATH","LOCALAPPDATA","ProgramData","SystemDrive","SystemRoot","TEMP","TMP","USERPROFILE","WINDIR"},StringComparer.OrdinalIgnoreCase);var values=new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase);int units=0;
+            while(units<32767){string row=Marshal.PtrToStringUni(IntPtr.Add(env,units*2));units+=row.Length+1;Need(units<=32767,"ENV_BOUND");if(row.Length==0)break;int cut=row.IndexOf('=');if(cut>0&&names.Contains(row.Substring(0,cut))){string name=row.Substring(0,cut),value=row.Substring(cut+1);Need(value.Length>0&&!values.ContainsKey(name),"ENV_VALUE");values.Add(name,value);}}
+            Need(values.Count==12,"ENV_NAMES");var text=new StringBuilder();foreach(var item in values)text.Append(item.Key).Append('=').Append(item.Value).Append('\0');text.Append('\0');Need(text.Length<=32767,"ENV_SIZE");return Marshal.StringToHGlobalUni(text.ToString());
+        }finally{m.Take(false,0,0);Win(DestroyEnvironmentBlock(env),"environment release");}
+    }
+    public static Result Run(int expectedPid,long expectedBorn,string host,string hostSha,string manifest,string manifestSha,string pythonSha,string receipt,int bootstrapBytes)
+    {
+        Need(Interlocked.CompareExchange(ref used,1,0)==0,"CONSOLE_ENTRY_ONCE");var r=new Result();LastResult=r;var m=new Meter();
+        Need(bootstrapBytes>0&&bootstrapBytes<=65536,"BOOTSTRAP_SOURCE_BOUND");for(int i=0;i<8;i++)m.Take(false,i==0?bootstrapBytes:0,0);
+        IntPtr self=IntPtr.Zero,token=IntPtr.Zero,childToken=IntPtr.Zero,psd=IntPtr.Zero,fsd=IntPtr.Zero,attrs=IntPtr.Zero,handles=IntPtr.Zero,env=IntPtr.Zero;
+        IntPtr inputR=IntPtr.Zero,inputW=IntPtr.Zero,outR=IntPtr.Zero,outW=IntPtr.Zero,errR=IntPtr.Zero,errW=IntPtr.Zero,ph=IntPtr.Zero,th=IntPtr.Zero,rh=IntPtr.Zero;
+        ulong work=0,tail=0;var pins=new List<FileStream>();Lane stdout=null,stderr=null;bool initialized=false,terminal=false;byte[] fileId=new byte[24];long born=0,end=0,k,u;PI pi=new PI();
+        try{
+            Need(Process.GetCurrentProcess().Id==expectedPid&&IntPtr.Size==8,"ORIGINAL_CONSOLE_REQUIRED");
+            m.Take(false,0,0);self=GetCurrentProcess();m.Take(false,32,0);Win(GetProcessTimes(self,out born,out end,out k,out u),"console birth");Need(born==expectedBorn&&end==0,"CONSOLE_BIRTH");
+            bool job;m.Take(false,4,0);Win(IsProcessInJob(self,IntPtr.Zero,out job),"console Job");Need(true,"PUBLIC_JOB_RECORDED_ONLY");
+            m.Take(false,0,0);Win(OpenProcessToken(self,8,out token),"console token");int elevated,n;m.Take(false,4,0);Win(GetTokenInformation(token,20,out elevated,4,out n),"console elevation");Need(User(token,m)==Owner&&elevated==1,"CONSOLE_ACCOUNT");
+            Need(Path.GetFullPath(host).StartsWith(@"D:\G2-CC02-PublicHostCode-V17\",StringComparison.OrdinalIgnoreCase)&&Path.GetFileName(host)=="cc02_windows_host_"+hostSha.Substring(0,16)+".py","HOST_LOCATION");
+            Need(Path.GetFullPath(manifest).StartsWith(@"D:\G2-CC02-PublicHostCode-V17\",StringComparison.OrdinalIgnoreCase)&&Path.GetFullPath(receipt).StartsWith(@"D:\G2-CC02-PublicRecovery-V17\audit\",StringComparison.OrdinalIgnoreCase),"REQUEST_LOCATIONS");
+            pins.Add(Pin(host,hostSha,m));pins.Add(Pin(manifest,manifestSha,m));pins.Add(Pin(Python,pythonSha,m));
+            m.Take(false,0,0);Win(ConvertStringSecurityDescriptorToSecurityDescriptorW(ProcessSD,1,out psd,IntPtr.Zero),"process SD");m.Take(false,0,0);Win(ConvertStringSecurityDescriptorToSecurityDescriptorW(FileSD,1,out fsd,IntPtr.Zero),"file SD");
+            SA fileSa=new SA{Size=Marshal.SizeOf(typeof(SA)),SD=fsd,Inherit=0};m.Take(false,0,0);rh=CreateFileW(receipt,0xc0020080,1,ref fileSa,1,0x00200080,IntPtr.Zero);Need(rh!=new IntPtr(-1),"RECEIPT_CREATE_NEW");r.Receipt=receipt;
+            m.Take(false,24,0);Win(GetFileInformationByHandleEx(rh,18,fileId,24),"receipt identity");byte[] arm=new byte[HeaderSize];Encoding.ASCII.GetBytes("CC02-CONSOLE-ARM").CopyTo(arm,0);Write(rh,arm,m,false);m.Take(false,0,0);Win(FlushFileBuffers(rh),"arm flush");
+            SA pipeSa=new SA{Size=Marshal.SizeOf(typeof(SA)),SD=fsd,Inherit=1};m.Take(false,0,0);Win(CreatePipe(out inputR,out inputW,ref pipeSa,4096),"stdin");m.Take(false,0,0);Win(CreatePipe(out outR,out outW,ref pipeSa,4096),"stdout");m.Take(false,0,0);Win(CreatePipe(out errR,out errW,ref pipeSa,4096),"stderr");
+            foreach(IntPtr h in new IntPtr[]{inputW,outR,errR}){m.Take(false,0,0);Win(SetHandleInformation(h,1,0),"inherit parent end");}
+            UIntPtr size=UIntPtr.Zero;m.Take(false,IntPtr.Size,0);Need(!InitializeProcThreadAttributeList(IntPtr.Zero,1,0,ref size)&&Marshal.GetLastWin32Error()==122&&size.ToUInt64()<=65536,"ATTR_SIZE");attrs=Marshal.AllocHGlobal((int)size.ToUInt64());m.Take(false,0,0);Win(InitializeProcThreadAttributeList(attrs,1,0,ref size),"attributes");initialized=true;
+            handles=Marshal.AllocHGlobal(3*IntPtr.Size);Marshal.WriteIntPtr(handles,0,inputR);Marshal.WriteIntPtr(handles,IntPtr.Size,outW);Marshal.WriteIntPtr(handles,2*IntPtr.Size,errW);m.Take(false,0,0);Win(UpdateProcThreadAttribute(attrs,0,new UIntPtr(0x20002),handles,new UIntPtr((uint)(3*IntPtr.Size)),IntPtr.Zero,IntPtr.Zero),"exact inheritance");env=Environment(token,m);
+            work=Clock()+120000000000UL;tail=work+30000000000UL;string command=Q(Python)+" -I -S -B -u -X utf8 "+Q(host)+" --observe-session "+Q(manifest)+" --manifest-sha256 "+manifestSha+" --manager-pid "+expectedPid+" --manager-created "+expectedBorn+" --work-until "+work+" --tail-until "+tail;
+            SA processSa=new SA{Size=Marshal.SizeOf(typeof(SA)),SD=psd,Inherit=0};SIX si=new SIX();si.Base.Size=Marshal.SizeOf(typeof(SIX));si.Base.Flags=0x100;si.Base.In=inputR;si.Base.Out=outW;si.Base.Err=errW;si.Attributes=attrs;
+            m.Take(false,0,0);Win(CreateProcessW(Python,new StringBuilder(command),ref processSa,ref processSa,true,0x08080404,env,Path.GetDirectoryName(Python),ref si,out pi),"create exact observer");ph=pi.Process;th=pi.Thread;r.ChildPid=pi.Pid;
+            m.Take(false,32,0);Win(GetProcessTimes(ph,out r.ChildCreated,out end,out k,out u),"observer birth");var image=new StringBuilder(512);n=512;m.Take(false,1024,0);Win(QueryFullProcessImageNameW(ph,0,image,ref n),"observer image");Need(image.ToString()==Python,"OBSERVER_IMAGE");m.Take(false,4,0);Win(IsProcessInJob(ph,IntPtr.Zero,out job),"observer Job");Need(true,"PUBLIC_CHILD_JOB_RECORDED_ONLY");
+            m.Take(false,0,0);Win(OpenProcessToken(ph,8,out childToken),"observer primary token");int primary,app;m.Take(false,4,0);Win(GetTokenInformation(childToken,8,out primary,4,out n),"observer token type");m.Take(false,4,0);Win(GetTokenInformation(childToken,20,out elevated,4,out n),"observer token elevation");m.Take(false,4,0);Win(GetTokenInformation(childToken,29,out app,4,out n),"observer token container");Need(User(childToken,m)==Owner&&primary==1&&elevated==1&&app==0,"OBSERVER_ACTUAL_PRIMARY");Drop(ref childToken,m,false);
+            Drop(ref inputR,m,false);Drop(ref outW,m,false);Drop(ref errW,m,false);Drop(ref inputW,m,false);
+            m.Take(false,0,0);DeleteProcThreadAttributeList(attrs);initialized=false;Marshal.FreeHGlobal(attrs);attrs=IntPtr.Zero;Marshal.FreeHGlobal(handles);handles=IntPtr.Zero;Marshal.FreeHGlobal(env);env=IntPtr.Zero;m.Take(false,0,0);LocalFree(psd);psd=IntPtr.Zero;m.Take(false,0,0);LocalFree(fsd);fsd=IntPtr.Zero;Drop(ref token,m,false);
+            stdout=new Lane(outR,m);stderr=new Lane(errR,m);m.Take(false,0,0);Need(ResumeThread(th)==1,"OBSERVER_SUSPEND_COUNT");Drop(ref th,m,false);
+            m.Take(true,0,0);uint left=Remaining(tail);uint waited=WaitForSingleObject(ph,left>5000?left-5000:0);if(waited!=0){m.Take(true,0,0);Win(TerminateProcess(ph,254),"stop own observer");m.Take(true,0,0);Need(WaitForSingleObject(ph,Math.Min(5000U,Remaining(tail)))==0,"OBSERVER_TERMINATION_UNKNOWN");throw new Exception("OBSERVER_TIMEOUT");}terminal=true;
+            Need(Task.WaitAll(new Task[]{stdout.Task,stderr.Task},(int)Remaining(tail))&&stdout.Error==null&&stderr.Error==null&&stdout.Eof&&stderr.Eof,"OBSERVER_STREAMS_UNKNOWN");
+            m.Take(true,32,0);Win(GetProcessTimes(ph,out born,out r.ChildExited,out k,out u),"observer terminal birth");Need(born==r.ChildCreated&&r.ChildExited>=born,"SAME_ORIGINAL_OBSERVER");m.Take(true,4,0);Win(GetExitCodeProcess(ph,out r.Exit),"observer exit");Memory memory=new Memory();memory.Size=Marshal.SizeOf(typeof(Memory));m.Take(true,memory.Size,0);Win(K32GetProcessMemoryInfo(ph,ref memory,memory.Size),"observer lifetime peaks");r.PeakWorking=(long)memory.PeakWorking.ToUInt64();r.PeakCommit=(long)memory.PeakCommit.ToUInt64();r.OriginalTerminal=true;r.StdoutEof=stdout.Eof;r.StderrEof=stderr.Eof;
+            Drop(ref outR,m,true);Drop(ref errR,m,true);Drop(ref ph,m,true);foreach(var pin in pins){m.Take(true,0,0);pin.Dispose();}pins.Clear();r.OriginalsReleased=true;
+            byte[] output=stdout.Bytes??new byte[0],error=stderr.Bytes??new byte[0];int remaining=7+(output.Length>0?1:0)+(error.Length>0?1:0);int full=HeaderSize+output.Length+error.Length+32;
+            byte[] header=new byte[HeaderSize];using(var b=new BinaryWriter(new MemoryStream(header))){b.Write(Encoding.ASCII.GetBytes("CC02-CONSOLE-V1\0"));b.Write(1);b.Write(r.Exit==0?1:2);b.Write(r.ChildPid);b.Write(0);b.Write(r.ChildCreated);b.Write(r.ChildExited);b.Write(r.Exit);b.Write(31);b.Write(r.PeakWorking);b.Write(r.PeakCommit);b.Write(output.Length);b.Write(error.Length);b.Write(m.W);b.Write(m.T+remaining);b.Write(m.WR);b.Write(m.TR+full);b.Write(m.WW);b.Write(m.TW+full);b.Write(stdout.Calls);b.Write(stderr.Calls);b.Write(stdout.Requested);b.Write(stderr.Requested);b.Write(fileId);b.Write(Hex(hostSha));b.Write(Hex(manifestSha));b.Write(full);b.Write(1);b.Write(expectedPid);b.Write(0);b.Write(expectedBorn);}
+            byte[] content=new byte[HeaderSize+output.Length+error.Length];Buffer.BlockCopy(header,0,content,0,header.Length);Buffer.BlockCopy(output,0,content,header.Length,output.Length);Buffer.BlockCopy(error,0,content,header.Length+output.Length,error.Length);byte[] commit;using(var hash=SHA256.Create())commit=hash.ComputeHash(content);
+            long position;m.Take(true,0,0);Win(SetFilePointerEx(rh,0,out position,0),"seal position");Write(rh,header,m,true);if(output.Length>0)Write(rh,output,m,true);if(error.Length>0)Write(rh,error,m,true);Write(rh,commit,m,true);m.Take(true,0,0);Win(FlushFileBuffers(rh),"seal flush");m.Take(true,0,0);Win(SetFilePointerEx(rh,0,out position,0),"readback position");byte[] readback=new byte[full];int got;m.Take(true,full,0);Win(ReadFile(rh,readback,full,out got,IntPtr.Zero),"sealed readback");Need(got==full&&Hash(readback)==Hash(Join(content,commit)),"RECEIPT_READBACK");r.ReceiptReadback=true;Drop(ref rh,m,true);r.ReceiptCloseReturned=true;r.State=r.Exit==0?"TERMINAL_ZERO_COMPLETE_STREAMS":"TERMINAL_NONZERO_COMPLETE_STREAMS";
+        }catch(Exception e){r.Issue=e.GetType().Name+":"+e.Message;
+            if(ph!=IntPtr.Zero&&!terminal){m.Take(true,0,0);if(TerminateProcess(ph,254)){m.Take(true,0,0);terminal=WaitForSingleObject(ph,Math.Min(5000U,Remaining(tail)))==0;}}
+        }finally{
+            if(initialized){m.Take(false,0,0);DeleteProcThreadAttributeList(attrs);}if(attrs!=IntPtr.Zero)Marshal.FreeHGlobal(attrs);if(handles!=IntPtr.Zero)Marshal.FreeHGlobal(handles);if(env!=IntPtr.Zero)Marshal.FreeHGlobal(env);if(psd!=IntPtr.Zero){m.Take(false,0,0);LocalFree(psd);}if(fsd!=IntPtr.Zero){m.Take(false,0,0);LocalFree(fsd);}Drop(ref token,m,false);Drop(ref childToken,m,false);
+            if(ph!=IntPtr.Zero&&!terminal){r.Retained=true;retained=new object[]{ph,th,inputR,inputW,outR,outW,errR,errW,rh,stdout,stderr,pins.ToArray()};}
+            else{
+                foreach(var pin in pins){m.Take(true,0,0);pin.Dispose();}Drop(ref inputR,m,true);Drop(ref inputW,m,true);Drop(ref outW,m,true);Drop(ref errW,m,true);
+                if(stdout!=null)stdout.Task.Wait((int)Remaining(tail));if(stderr!=null)stderr.Task.Wait((int)Remaining(tail));Drop(ref outR,m,true);Drop(ref errR,m,true);Drop(ref th,m,true);Drop(ref ph,m,true);Drop(ref rh,m,true);
+            }
+            r.WorkCalls=m.W;r.TailCalls=m.T;r.WorkRead=m.WR;r.TailRead=m.TR;r.WorkWrite=m.WW;r.TailWrite=m.TW;
+        }return r;
+    }
+    static void Write(IntPtr h,byte[] b,Meter m,bool tail){int n;m.Take(tail,0,b.Length);Win(WriteFile(h,b,b.Length,out n,IntPtr.Zero),"owned write");Need(n==b.Length,"OWNED_SHORT_WRITE");}
+    static byte[] Hex(string s){Need(s.Length==64,"SHA_FORMAT");byte[] b=new byte[32];for(int i=0;i<b.Length;i++)b[i]=Convert.ToByte(s.Substring(i*2,2),16);return b;}
+    static byte[] Join(byte[] a,byte[] b){byte[] x=new byte[a.Length+b.Length];Buffer.BlockCopy(a,0,x,0,a.Length);Buffer.BlockCopy(b,0,x,a.Length,b.Length);return x;}
+}

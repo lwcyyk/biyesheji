@@ -1,0 +1,129 @@
+"""Frozen CPython3.12 code/import and real read-only error evidence; full P4 never run."""
+from pathlib import Path
+from _sha2 import sha256
+import json,sys,marshal,types,ast,os,errno,io as raw_io,_imp
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+ROOT=R/'G2_P4_ERROR_IMPORT_AUDIT_V2'
+assert sys.version_info[:3]==(3,12,14)
+plan=json.loads((R/'G2_P4_ERROR_IMPORT_PLAN_V2.json').read_bytes())
+events=[]
+def audit(name,args):
+ if name=='open':
+  path=args[0]
+  if isinstance(path,(str,bytes)):events.append(dict(path=os.fsdecode(path),mode=repr(args[1])if len(args)>1 else None))
+sys.addaudithook(audit)
+codes={};packages=set();edges=[];filenames=set();dynamic=[]
+def instructions(code):
+ ext=0
+ for i in range(0,len(code.co_code),2):
+  op=code.co_code[i];arg=code.co_code[i+1];value=ext|arg
+  if op==144:ext=value<<8;continue
+  ext=0
+  if op!=0:yield i,op,value
+probe=compile('import alpha\nfrom beta import gamma\n','<opcode-check>','exec')
+assert [(probe.co_names[a])for _,op,a in instructions(probe)if op==108]==['alpha','beta']
+def walk(module,code):
+ assert isinstance(code,types.CodeType)
+ filenames.add(code.co_filename)
+ inst=list(instructions(code))
+ for i,(offset,op,arg)in enumerate(inst):
+  if op==108:
+   assert i>=2 and inst[i-2][1]==100 and inst[i-1][1]==100
+   level=code.co_consts[inst[i-2][2]];fromlist=code.co_consts[inst[i-1][2]];name=code.co_names[arg]
+   assert isinstance(level,int)and (fromlist is None or isinstance(fromlist,tuple))
+   package=module if module in packages else module.rpartition('.')[0]
+   if level:
+    parts=package.split('.')if package else[]
+    base='.'.join(parts[:len(parts)-level+1])if level<=len(parts)+1 else''
+    resolved='.'.join(x for x in (base,name)if x)
+   else:resolved=name
+   targets=[resolved]if resolved else[]
+   if fromlist:
+    for value in fromlist:
+     child=resolved+'.'+value if resolved else value
+     if child in codes:targets.append(child)
+   edges.append(dict(module=module,function=code.co_qualname,firstline=code.co_firstlineno,offset=offset,
+    name=name,level=level,fromlist=list(fromlist)if fromlist else None,targets=targets,filename=code.co_filename))
+ for name in ('__import__','import_module','get_source','get_code','load_module'):
+  if name in code.co_names:dynamic.append(dict(module=module,function=code.co_qualname,name=name,filename=code.co_filename))
+ for value in code.co_consts:
+  if isinstance(value,types.CodeType):walk(module,value)
+for item in plan['members']:
+ body=Path(item['data']['path']).read_bytes()
+ assert len(body)==item['data']['bytes']and sha256(body).hexdigest()==item['data']['sha256']
+ code=compile(body,plan['archive']['path']+'\\'+item['member'].replace('/','\\'),'exec',dont_inherit=True);assert isinstance(code,types.CodeType);codes[item['module']]=code
+ if item['package']:packages.add(item['module'])
+source=Path(plan['source']['path']).read_bytes()
+assert len(source)==89805 and sha256(source).hexdigest()=='1fe50eff7c8f3c1885576f26c49cd8075982b208a4f4469d84d37cf4261e6795'
+codes['__driver__']=compile(source,plan['source']['path'],'exec') # compile only
+frozen=[]
+for name,module in tuple(sys.modules.items()):
+ spec=getattr(module,'__spec__',None)
+ if getattr(spec,'origin',None)=='frozen':
+  lookup=spec.name
+  try:code=_imp.get_frozen_object(lookup)
+  except ImportError:continue
+  codes[name]=code;frozen.append(dict(module=name,lookup=lookup))
+for module,code in codes.items():walk(module,code)
+def closure(drop_help_width_none=False):
+ adj={}
+ for edge in edges:
+  if drop_help_width_none and edge['module']=='argparse'and edge['function']=='HelpFormatter.__init__'and edge['name']=='shutil':continue
+  adj.setdefault(edge['module'],set()).update(edge['targets'])
+ visited={'__driver__'};front=['__driver__'];parent={}
+ while front:
+  here=front.pop(0)
+  for target in sorted(adj.get(here,())):
+   if target and target not in visited:visited.add(target);parent[target]=here;front.append(target)
+ def route(name):
+  if name not in visited:return None
+  result=[name]
+  while result[-1]in parent:result.append(parent[result[-1]])
+  return result[::-1]
+ return dict(reachable=sorted(visited),routes={name:route(name)for name in ('shutil','bz2','_bz2','lzma','_lzma')})
+graph_all=closure();graph_width=closure(True)
+# Real current CRT messages, with all declared errno codes and boundary samples.
+numbers=sorted(set(range(-1,256))|set(errno.errorcode)|{-2147483648,2147483647,65535})
+messages=[dict(code=n,text=os.strerror(n),utf8_bytes=len(os.strerror(n).encode('utf-8')),json_bytes=len(json.dumps(os.strerror(n),ensure_ascii=True).encode()))for n in numbers]
+# Execute only original io/canonical/diagnostic definitions against read-only
+# FileIO. The original module and its admission/controller/Native bodies stay idle.
+tree=ast.parse(source)
+selected=[next(n for n in tree.body if getattr(n,'name',None)==name)for name in ('Refusal','need','canonical','io','diagnostic')]
+ns=dict(json=json,INPUT=dict(calls=0,bytes=0,meter=None),MAX_EXPLICIT_IO_CALLS=10000)
+exec(compile(ast.Module(body=selected,type_ignores=[]),plan['source']['path'],'exec'),ns)
+import traceback,linecache,tokenize
+ns['traceback']=traceback
+errors=[];formatter_events_start=len(events)
+for label,path in [('MISSING_READ',ROOT/'FIXED_ABSENT_READ_ONLY.dat'),('DIRECTORY_READ',ROOT)]:
+ try:ns['io']('read.open',raw_io.FileIO,str(path),'rb')
+ except OSError as error:
+  before=len(events);record=ns['diagnostic'](error)
+  errors.append(dict(label=label,diagnostic=record,diagnostic_json_bytes=len(ns['canonical'](record)),formatting_open_events=events[before:]))
+ else:raise AssertionError('EXPECTED_READ_ONLY_ERROR_'+label)
+runtime_frames={}
+for name in ('traceback','linecache','tokenize'):
+ module=sys.modules[name]
+ runtime_frames[name]=dict(file=getattr(module,'__file__',None),loader=type(module.__loader__).__name__,
+  function_filenames=sorted({value.__code__.co_filename for value in vars(module).values()if isinstance(value,types.FunctionType)}))
+static_files=[]
+for name in sorted(filenames):
+ if name.startswith('<')and name.endswith('>'):continue
+ path=Path(name)
+ static_files.append(dict(path=name,absolute=path.is_absolute(),exists=path.exists()))
+result=dict(schema='g2-P4-failure-import-code-and-readonly-errors/1',state='ACTUAL_STATIC_INVENTORY_AND_READONLY_ERROR_OBSERVATIONS',
+ python=sys.version,modules=len(codes),archive_modules=len(plan['members']),frozen_modules=frozen,builtins=list(sys.builtin_module_names),
+ import_edges=edges,dynamic_sites=dynamic,graph_without_dominance=graph_all,
+ graph_with_only_HelpFormatter_width_none_edge_removed=graph_width,compiled_filenames=static_files,
+ runtime_formatter_frames=runtime_frames,loaded_optional_extensions={x:x in sys.modules for x in ('_bz2','_lzma')},
+ CRT_samples=messages,max_CRT_sample=max(messages,key=lambda x:x['json_bytes']),readonly_errors=errors,
+ original_io_wrapper_calls=ns['INPUT']['calls'],audit_open_events=events,formatting_open_events=events[formatter_events_start:],
+ complete_traceback_source_read_bound_proved=False,source_ref_pruning_activated=False,
+ full_failure_import_closure_qualified=False,full_P4_driver_imports_or_executions=0,
+ original_admit_controller_Native_invocations=0,Root_S_P_H_L_W_starts=0,formal_Native_starts=0,Jobs_created=0,
+ original28_54_regression_runs=0,protected_mutations=0,
+ observation_limits=['Static import edges overapproximate nested function paths; arbitrary dynamic imports still require source/value conditions',
+ 'Sampled CRT strings and two actual readonly IO errors do not establish all reachable error-object bounds',
+ 'Existing co_filename paths are metadata observations; runtime zipimport relocation and fallback source reads are separate'])
+raw=json.dumps(result,ensure_ascii=True,indent=2).encode()+b'\n';assert len(raw)<=4*1024*1024
+with (R/'G2_P4_ERROR_IMPORT_ACTUAL_V2.json').open('xb')as f:assert f.write(raw)==len(raw)
+print(json.dumps(dict(state=result['state'],modules=len(codes),edges=len(edges),unpruned_optional_routes=graph_all['routes'],width_pruned_optional_routes=graph_width['routes'],max_CRT_sample=result['max_CRT_sample'],readonly_errors=len(errors),bytes=len(raw))))

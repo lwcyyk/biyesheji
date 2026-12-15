@@ -1,0 +1,9 @@
+# Existing generic authority accounting repair
+
+范围仅为既有标准每API计费及返回后所有权保留。研究候选机制0，研究分离预测0，未提出新研究机制。旧版本原字节保持，正式执行资格false。
+
+具名缺陷输入：MakeY成功设置和恢复权限各调用一次SetLastError；V2的两次调用均位于Begin账外。另一具名状态为已持有独立LocalAlloc描述符、最后普通句柄已释放、尾部额度耗尽；早期LocalFree未经过Begin，且V2会无条件清空指针。SealRecord释放失败后KnownHandles=0也可能给出OriginalsReleased=true。度量为实际本类PInvoke、所记调用数、剩余指针和释放确认的一致性。最强通用基线是调用前收费、已知成功返回后清空指针、未知时保管。此修复对该通用基线的预测性能差距0。
+
+允许改动：新增两个短辅助函数，把两个SetLastError纳入Begin；Run及SealRecord共用计费的LocalFree；OriginalsReleased同时要求Descriptor为零。工作351/收尾256、768记录、80句柄、37租约、前缀131072/后缀16384、一次性准入、原始句柄及截止均保持。补计的工作2项会减少可用轮询位置2项，额度总值保持。早期释放补计1项；成功封存释放原本已计费，复用后次数保持。
+
+源码目标为g2_native_formal_authority_v3.cs及只变更实际摘要、版本名和长度绑定的invoke_g2_native_formal_authority_v3.ps1。新DLL只构建在研究目录。静态检查、纯拒绝边界及工具自有LocalAlloc/TLS辅助组件均属独立工程验收，不启动Root/Job，不发布保护副本，不消费正式额度。

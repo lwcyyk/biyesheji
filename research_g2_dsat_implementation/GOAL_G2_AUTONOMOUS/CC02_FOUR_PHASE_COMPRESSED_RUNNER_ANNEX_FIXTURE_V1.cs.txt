@@ -1,0 +1,220 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02CompressedRunnerWitness {
+    const BindingFlags Static=BindingFlags.Static|BindingFlags.NonPublic;
+    const BindingFlags Instance=BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public;
+    const int ScopeLength=8192,SourceStart=16384,AnnexStart=89832,AnnexWidth=8472;
+    delegate bool CheckRaw(ReadOnlySpan<byte> bytes);
+
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool DuplicateHandle(IntPtr self,SafeFileHandle source,SafeProcessHandle target,out IntPtr alias,
+        uint rights,bool inherit,uint options);
+
+    static void Need(bool value,string issue){if(!value)throw new InvalidOperationException(issue);}
+    static byte[] Sha(byte[] bytes)=>SHA256.HashData(bytes);
+    static string Hex(byte[] bytes)=>Convert.ToHexString(bytes).ToLowerInvariant();
+    static byte[] ReadAt(SafeFileHandle file,int offset,int count){
+        var bytes=new byte[count];
+        Need(RandomAccess.Read(file,bytes,offset)==count,"PUBLIC_ACTUAL_WIDTH");
+        return bytes;
+    }
+    static byte[] Pattern(int length,int factor){
+        var bytes=new byte[length];
+        for(int i=0;i<length;i++)bytes[i]=(byte)(7+factor*i);
+        return bytes;
+    }
+
+    static object WriteAnnex(Assembly assembly,FileStream master,int end){
+        var type=assembly.GetType("CC02OuterExtendedRawV1",true);
+        Need((bool)type.GetMethod("HasPhysicalReservation",Static).Invoke(null,new object[]{end}),"PUBLIC_PHYSICAL_ANNEX");
+        Need(ReadAt(master.SafeFileHandle,AnnexStart,AnnexWidth).AsSpan().IndexOfAnyExcept((byte)0)<0,
+            "ANNEX_NOT_INITIAL_ZERO");
+        byte[] before=ReadAt(master.SafeFileHandle,SourceStart,end-SourceStart);
+        var record=new byte[AnnexWidth];
+        "CC02ORC6"u8.CopyTo(record);
+        BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(8),6);
+        BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(16),256);
+        "CC02RAW1"u8.CopyTo(record.AsSpan(256));
+        BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(264),4096);
+        BinaryPrimitives.WriteInt32LittleEndian(record.AsSpan(268),4096);
+        Pattern(4096,79).CopyTo(record,280);
+        Pattern(4096,101).CopyTo(record,4376);
+        using(var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256)){
+            hash.AppendData(record.AsSpan(0,224));
+            hash.AppendData(record.AsSpan(256));
+            hash.GetHashAndReset().CopyTo(record,224);
+        }
+        RandomAccess.Write(master.SafeFileHandle,record,AnnexStart);
+        RandomAccess.FlushToDisk(master.SafeFileHandle);
+        var again=ReadAt(master.SafeFileHandle,AnnexStart,AnnexWidth);
+        var guard=(CheckRaw)type.GetMethod("Valid",Static).CreateDelegate(typeof(CheckRaw));
+        Need(again.AsSpan().SequenceEqual(record)&&guard(again),"ANNEX_READBACK");
+        Need(ReadAt(master.SafeFileHandle,SourceStart,end-SourceStart).AsSpan().SequenceEqual(before),
+            "ANNEX_CHANGED_SOURCE");
+        again[281]^=1;
+        Need(!guard(again),"ANNEX_MUTATION_ACCEPTED");
+        return new{written=AnnexWidth,originalSourceExact=true,mutatedAnnexRejected=true};
+    }
+
+    static byte[] Compress(byte[] body){
+        using var ms=new MemoryStream();
+        using(var z=new DeflateStream(ms,CompressionLevel.Optimal,true))z.Write(body);
+        return ms.ToArray();
+    }
+    static object DecoderControls(Assembly binderAssembly,byte[] decoded){
+        var type=binderAssembly.GetType("CC02ShortSourceBinderV4",true);
+        var method=type.GetMethod("DecodeRunner",Static);
+        var many=new byte[decoded.Length+1];
+        decoded.CopyTo(many,0);
+        var cases=new[]{
+            (decoded.AsSpan(0,decoded.Length-1).ToArray(),"SOURCE_RUNNER_DECODED_SHORT"),
+            (many,"SOURCE_RUNNER_DECODED_LONG")
+        };
+        var rows=new List<string>();
+        foreach(var x in cases) {
+            string failure=null;
+            try{method.Invoke(null,new object[]{Compress(x.Item1),Sha(x.Item1)});}
+            catch(TargetInvocationException e){failure=e.InnerException.Message;}
+            Need(failure==x.Item2,"RAW_DECODE_BOUND");
+            rows.Add(failure);
+        }
+        return rows;
+    }
+
+    static object One(Assembly authority,string image,string boot,byte[] binder,byte[] scope,
+        byte[] packed,byte[] runner,byte[] native,string caseId,string expected){
+        bool positive=expected==null;
+        string nonce=Guid.NewGuid().ToString("N");
+        string file=Path.Combine(Path.GetTempPath(),"cc02-packed-source-fixture-"+nonce);
+        object result;
+        using(var master=new FileStream(file,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,
+            FileOptions.DeleteOnClose|FileOptions.WriteThrough))
+        using(var ctl=new NamedPipeServerStream("cc02-slot-"+nonce+"-ctl",PipeDirection.InOut,1,
+            PipeTransmissionMode.Message,PipeOptions.Asynchronous,32768,32768))
+        using(var raw=new NamedPipeServerStream("cc02-slot-"+nonce+"-raw",PipeDirection.In,1,
+            PipeTransmissionMode.Byte,PipeOptions.Asynchronous,4096,4096)){
+            var source=authority.GetType("CC02ArmedSourceEnvelopeV4",true);
+            long deadline=Stopwatch.GetTimestamp()+15*Stopwatch.Frequency;
+            var meter=Activator.CreateInstance(source.GetNestedType("Meter",Instance),Instance,null,new object[]{deadline},null);
+            var held=source.GetMethod("Arm",Static).Invoke(null,new object[]{meter,master,
+                new[]{scope,packed,native},new[]{Sha(scope),Sha(packed),Sha(native)},Sha(scope),Environment.ProcessId,1L});
+            var ht=held.GetType();
+            int end=(int)ht.GetField("SourceEnd",Instance).GetValue(held);
+            byte[] id=(byte[])ht.GetMethod("CopyFileId",Instance).Invoke(held,null);
+            byte[] cat=(byte[])ht.GetMethod("CopyCatalog",Instance).Invoke(held,null);
+            object annex=positive?WriteAnnex(authority,master,end):null;
+            string script=boot.Replace("@@WORK_DEADLINE@@",deadline.ToString())
+                .Replace("@@SUPERVISOR_PID@@",Environment.ProcessId.ToString())
+                .Replace("@@WORKER_IMAGE@@",image.Replace("'","''"))
+                .Replace("@@EVIDENCE_ID@@",nonce).Replace("@@FILE_ID@@",Hex(id))
+                .Replace("@@CATALOG_SHA@@",caseId=="catalog"?new string('0',64):Hex(cat))
+                .Replace("@@SCOPE_SHA@@",Hex(Sha(scope))).Replace("@@RUNNER_SHA@@",caseId=="decoded-commit"?new string('0',64):Hex(Sha(runner)))
+                .Replace("@@NATIVE_SHA@@",Hex(Sha(native)));
+            Need(!script.Contains("@@"),"UNRESOLVED_BOOTSTRAP");
+            const string proof="""
+            $t=$null;$e=$null
+            $original=[Text.UTF8Encoding]::new($false,$true).GetString($picked.Runner)
+            $a=[Management.Automation.Language.Parser]::ParseInput($original,[ref]$t,[ref]$e)
+            if($e.Count -or $a.ParamBlock.Parameters.Name.VariablePath.UserPath -cnotcontains 'NativeSource'){throw 'LOCAL_RUNNER_AST'}
+            [Console]::WriteLine(([ordered]@{runnerSha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($picked.Runner)).ToLowerInvariant();
+                nativeSha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($picked.Native)).ToLowerInvariant();
+                scopeSha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($picked.Scope)).ToLowerInvariant();
+                calls=$picked.SourceCalls;read=$picked.SourceReadRequests;scriptBytes=$picked.Runner.Length;
+                packet=$length+8;runtime=[Environment]::Version.ToString()}|ConvertTo-Json -Compress))
+            """;
+            string childBody="try {\n"+script+"\n"+proof+"\nexit 0\n} catch { [Console]::Error.WriteLine($_.Exception.GetBaseException().Message); exit 23 }";
+            var start=new ProcessStartInfo(image){UseShellExecute=false,CreateNoWindow=true,
+                RedirectStandardOutput=true,RedirectStandardError=true};
+            foreach(var arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",
+                Convert.ToBase64String(Encoding.Unicode.GetBytes(childBody))})start.ArgumentList.Add(arg);
+            using var connect=new CancellationTokenSource(6500);
+            Task rawConnection=raw.WaitForConnectionAsync(connect.Token);
+            Task ctlConnection=ctl.WaitForConnectionAsync(connect.Token);
+            using var child=Process.Start(start);
+            Need(child!=null,"NO_DIAGNOSTIC_CHILD");
+            SafeProcessHandle original=child.SafeHandle;
+            long birth=child.StartTime.ToFileTimeUtc();
+            var stdout=child.StandardOutput.ReadToEndAsync();
+            var stderr=child.StandardError.ReadToEndAsync();
+            try{
+                Task.WhenAll(rawConnection,ctlConnection).WaitAsync(TimeSpan.FromSeconds(6)).GetAwaiter().GetResult();
+                uint access=caseId=="capability"?0x00100083u:0x00100081u;
+                if(!DuplicateHandle(new IntPtr(-1),master.SafeFileHandle,original,out var alias,access,false,0))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                byte[] packet=new byte[binder.Length+8];
+                binder.CopyTo(packet,0);
+                BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(binder.Length),alias.ToInt64());
+                ctl.WriteAsync(packet,connect.Token).AsTask().GetAwaiter().GetResult();
+                Need(child.WaitForExit(8000)&&!original.IsInvalid,"ORIGINAL_CHILD_STILL_LIVE");
+                Task.WhenAll(stdout,stderr).WaitAsync(TimeSpan.FromSeconds(4)).GetAwaiter().GetResult();
+                JsonElement? childRecord=null;
+                if(positive){
+                    Need(child.ExitCode==0&&stderr.Result.Length==0,"CHILD_POSITIVE:"+stderr.Result);
+                    using var parsed=JsonDocument.Parse(stdout.Result);
+                    var root=parsed.RootElement;
+                    Need(root.GetProperty("runnerSha").GetString()==Hex(Sha(runner))&&
+                        root.GetProperty("scopeSha").GetString()==Hex(Sha(scope))&&root.GetProperty("nativeSha").GetString()==Hex(Sha(native))&&
+                        root.GetProperty("calls").GetInt32()==8&&root.GetProperty("read").GetInt32()==66540&&
+                        root.GetProperty("packet").GetInt32()==10760&&root.GetProperty("scriptBytes").GetInt32()==24412,
+                        "ACTUAL_BOUND_MEMBER_READBACK:"+stdout.Result);
+                    childRecord=root.Clone();
+                }else{
+                    Need(child.ExitCode==23&&stdout.Result.Length==0&&stderr.Result.Trim()==expected,
+                        "CHILD_NEGATIVE:"+caseId+":"+stderr.Result);
+                }
+                result=new{caseId,end,expected,exit=child.ExitCode,childPid=child.Id,
+                    originalTerminal=true,dualEof=true,birth=birth.ToString(),annex,childRecord};
+            }finally{
+                // This is a retained original fixture process. Closing the
+                // source pipes lets an incomplete local bootstrap return.
+                raw.Dispose();ctl.Dispose();
+                if(!child.HasExited)Need(child.WaitForExit(6000),"PUBLIC_PROCESS_TERMINAL_UNKNOWN");
+            }
+        }
+        Need(!File.Exists(file),"OWNED_MASTER_REMAINS");
+        return result;
+    }
+
+    public static string Run(string root,string image){
+        byte[] Load(string leaf)=>File.ReadAllBytes(Path.Combine(root,leaf));
+        var outer=Assembly.LoadFrom(Path.Combine(root,"CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V15.dll"));
+        byte[] binder=Load("CC02_FOUR_PHASE_SHORT_SOURCE_BINDER_V4.dll"),
+            packed=Load("CC02_FOUR_PHASE_RUNNER_V31_DEFLATE_V1.bin"),
+            runner=Load("CC02_SYNTHETIC_SLOT_RUNNER_V31.ps1"),native=Load("CC02_RUNNER_V26_NATIVE.dll"),
+            boot=Load("CC02_FOUR_PHASE_SHORT_SOURCE_BOOTSTRAP_V6.ps1.txt");
+        var pack=Load("CC02_FOUR_PHASE_STARTUP_PACK_V4.bin").AsSpan();
+        int at=0;
+        foreach(var part in new[]{packed,native,boot,binder}){
+            Need(pack.Slice(at,part.Length).SequenceEqual(part),"STARTUP_MEMBER_BYTE_DELTA");
+            at+=part.Length;
+        }
+        Need(at==pack.Length,"STARTUP_PACK_EXACT_EOF");
+        var scope=Pattern(ScopeLength,37);
+        var wrong=(byte[])packed.Clone();wrong[^1]^=1;
+        string template=new UTF8Encoding(false,true).GetString(boot);
+        var rows=new[]{One(outer,image,template,binder,scope,packed,runner,native,"accepted",null),
+            One(outer,image,template,binder,scope,runner,runner,native,"unpacked","SOURCE_BOUND_MEMBER_WIDTH"),
+            One(outer,image,template,binder,scope,wrong,runner,native,"packed-digest","SOURCE_PACKED_RUNNER_DIGEST"),
+            One(outer,image,template,binder,scope,packed,runner,native,"decoded-commit","SOURCE_COMMAND_MEMBER_DIGEST"),
+            One(outer,image,template,binder,scope,packed,runner,native,"catalog","SOURCE_CATALOG_DIGEST"),
+            One(outer,image,template,binder,scope,packed,runner,native,"capability","SOURCE_HANDLE_RIGHTS")};
+        return JsonSerializer.Serialize(new{schema="cc02-compressed-runner-real-boot-and-annex-v1",packBytes=at,rows,
+            boundedDecodeRejects=DecoderControls(Assembly.Load(binder),runner),
+            formalStarts=0,protectedWrites=0,credentialReads=0});
+    }
+}

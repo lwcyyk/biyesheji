@@ -1,0 +1,104 @@
+"""Audit existing source paths and arithmetic, without executing any role."""
+from pathlib import Path
+from hashlib import sha256
+import ast,json,re
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+P=Path(r'D:\毕业设计\auth-lifecycle')
+def need(v,n):
+    if not v: raise RuntimeError(n)
+def fresh(p,b):
+    with p.open('xb') as f: need(f.write(b)==len(b),'SHORT_WRITE')
+def ref(p):
+    b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+def load(n): return json.loads((R/n).read_bytes())
+sref=ref(P/'native/g2_native_supervisor_v18.c');rref=ref(P/'native/g2_native_outer_entry_v14.c')
+need(sref['sha256']=='9d727aa1fc7d022c58d6fb4f81fbc7de52c5364ff8ad5b58cffa75631927fe30','S18_CHANGED')
+need(rref['sha256']=='ccf604c647455ce0a062a3dbb9e800be7bf403043e2bf9efddf9857f32cc050f','ROOT14_CHANGED')
+s=Path(sref['path']).read_text(encoding='utf-8');root=Path(rref['path']).read_text(encoding='utf-8')
+bt=ast.parse((R/'G2_CURRENT_REPORT_ENVELOPE_BUILD_V3.py.txt').read_bytes());node=next(x for x in bt.body if isinstance(x,ast.FunctionDef)and x.name=='fn')
+ns={'re':re};exec(compile(ast.Module(body=[node],type_ignores=[]),'<existing balanced C extractor>','exec'),ns);fn=ns['fn']
+checks=[]
+def check(n,v): checks.append(dict(name=n,state='PASS'if v else'FAIL'));need(v,n)
+sink=fn(s,'sink_finalize');run=fn(s,'run_subject');cleanup=fn(s,'cleanup_subject')
+check('TAIL_BEFORE_RAW_AND_ARTIFACT_READS',run.index('C.tail=TRUE')<run.index('sink_finalize')<run.index('!collect_artifacts()'))
+check('SUCCESS_STDERR_GUARD_AFTER_BOTH_RAW_FINALIZATIONS',run.index('sink_finalize(&C.sinks[1],TRUE)')<run.index('SUCCESS_STDERR_COLLECTION_DOMAIN')<run.index('!collect_artifacts()'))
+check('NONZERO_P_EXIT_STOPS_BEFORE_ARTIFACTS',run.index('C.child.exit!=0')<run.index('!collect_artifacts()'))
+check('RAW_GUARD_CLEARED_BEFORE_ONLY_HASH',sink.count('hash_handle(')==1 and sink.index('s->guard=NULL')<sink.index('hash_handle(')and 'if(!s->guard)return TRUE' in sink)
+check('CLEANUP_REFINALIZES_ONLY_REMAINING_GUARDS','C.sinks[i].guard&&!C.sinks[i].finalized' in cleanup)
+check('EXACT_SHORT_READ_STOPS', 'return got==n?TRUE:fail("SHORT_READ",0)' in fn(s,'read_exact'))
+check('NO_PUBLICATION_OR_ARTIFACT_RETRY',fn(s,'publish').count('hash_handle(')==1 and fn(s,'collect_artifacts').count('for(')==2)
+caps=load('G2_NATIVE_INPUT_DRAFT_V9/manifest.json')['artifact_caps'];artifacts=sum(caps.values())
+check('CURRENT_ARTIFACT_SUM',artifacts==1129920)
+report=load('G2_S17_FIXED_PROFILE_REPORT_ACTUAL_V2.json')['ceil1024'];need(report==221184,'REPORT_BOUND')
+# Exact JSON literals from the C source; substitutions are fixed 64 ASCII hex.
+def c_format(pattern,body):
+    value=re.search(pattern,body).group(1)
+    return json.loads('"'+value+'"')
+consume_fmt=c_format(r'sprintf_s\(raw,sizeof\(raw\),"((?:\\.|[^"\\])*)"',fn(s,'consume_attempt'))
+consume=(consume_fmt % ('f'*64,'f'*64)).encode()
+approval_fmt=c_format(r'appendf\("((?:\\.|[^"\\])*)",SCENARIO,C.policy_sha',fn(s,'policy_instance'))
+approval=(approval_fmt % ('R58-NQ-ONE-BARRIER-ANCESTOR-TERMINATE','f'*64)).encode()
+claim_literal=c_format(r'const char\*body="((?:\\.|[^"\\])*)"',root)
+claim=len(claim_literal.encode())
+template_current=(R/'G2_NATIVE_INPUT_DRAFT_V9/policy_template.json').stat().st_size
+# .17g positive finite double needs at most 24 chars, DWORD pid at most 10.
+policy_delta=(24-1)+(10-1)
+policy_current=template_current+policy_delta
+template_profile=6000;policy_profile=template_profile+policy_delta
+pin_current=load('G2_S17_FIXED31_SOURCE_PROFILE_ACTUAL_V2.json')['total_fixed_pin_bytes']
+pin_P12=pin_current+(98088-97732);pin_profile=22940000
+work_upper=pin_profile+31+policy_profile+len(approval)+len(consume)+3
+write_upper=546115+report+policy_profile+len(approval)+len(consume)
+success_tail=8192+artifacts+report+(2+8+1)
+failure_tail=546115+report+(2+1)
+tail_upper=max(success_tail,failure_tail)
+check('S_WORK_WITHIN23M',work_upper<=23000000)
+check('S_TAIL_WITHIN1400000',tail_upper<=1400000)
+check('S_WRITE_WITHIN775000',write_upper<=775000)
+# ROOT source uses the shared read helpers only through these exact call sites.
+sites=[x.strip() for x in root.splitlines() if 'reference(' in x or 'doc(' in x or 'hash_handle(' in x or 'ReadFile(' in x]
+check('ROOT_EXACT_TWO_REFERENCE_BODY_SITES',len(sites)==2 and 'reference(' in sites[0]and 'doc(' in sites[1])
+check('ROOT_ONE_CONSUMPTION_PUBLICATION',root.count('publish(claim,')==1)
+check('ROOT_SINGLE_RECEIPT_BRANCH','if(C.root_ready&&join(receipt,C.root,L"ROOT_RECEIPT.json"))persisted=publish' in root and 'else if(safe_path(argv[2])'in root)
+root_work=224768+5000+6000+claim+4
+root_tail=8192+216064+3
+root_work_candidate=240000;root_tail_candidate=225280
+check('ROOT_WORK_WITHIN240000',root_work<=root_work_candidate)
+check('ROOT_TAIL_WITHIN225280',root_tail<=root_tail_candidate)
+root_total=root_work_candidate+root_tail_candidate
+old=load('G2_P11_READ_ALLOCATION_DRAFT_ACTUAL_V5.json')
+old_total=old['total_read_reservation'];after_root=old_total-600000+root_total
+p_gap=load('G2_P12_FRAMED_SHORT_READ_COST_ACTUAL_V3.json')
+out=dict(schema='g2-S18-and-Root14-branch-source-cost/1',state='CONDITIONAL_CURRENT_SOURCE_PROFILE_PASS; FINAL_BINDING_AND_GLOBAL_GATES_PENDING',checks=checks,
+ S18=sref,Root14=rref,pricing='ReadFile input request bytes; EOF requests included; metadata buffer sizes in separate R2/R3 dimensions',
+ exact_generated_bodies=dict(approval_bytes=len(approval),consume_bytes=len(consume),Root_consumed_bytes=claim,approval_text=approval.decode(),consume_text=consume.decode()),
+ S=dict(report_encoding_upper=220274,report_reservation=report,current_draft_template=template_current,current_template_instance_upper=policy_current,
+  profile_template_max=template_profile,instance_scalar_delta=policy_delta,profile_policy_upper=policy_profile,current_pin_bytes=pin_current,P12_replacement_pin_bytes=pin_P12,profile_pin_bytes_max=pin_profile,
+  work_source_requests_upper=work_upper,work_cap=23000000,work_margin=23000000-work_upper,
+  tail_branches=[dict(branch='P_EXIT0_AND_STDERR_LE8192; COLLECT_ARTIFACTS',raw=8192,artifacts=artifacts,report=report,eof_requests=11,upper=success_tail),
+                 dict(branch='P_FAILURE_OR_STDERR_DOMAIN_REFUSAL; NO_ARTIFACTS',raw=546115,artifacts=0,report=report,eof_requests=3,upper=failure_tail)],
+  tail_source_requests_upper=tail_upper,tail_cap=1400000,tail_margin=1400000-tail_upper,
+  charged_raw_plus_own_write_upper=write_upper,write_cap=775000,write_margin=775000-write_upper,
+  retry_argument='Each raw guard clears before its only body hash; failure after this point preserves prefix. Artifact collection has one sequential pass. Own report publication has one conditional destination. Failed writes are not retried.',
+  input_profile_qualified=False,full_API_call_bound_qualified=False,actual_execution=False),
+ Root=dict(body_read_sites=sites,self_binary_bytes=224768,manifest_max=5000,proof_max=6000,
+  work_source_requests_upper=root_work,work_candidate=root_work_candidate,work_margin=root_work_candidate-root_work,
+  tail_source_requests_upper=root_tail,tail_candidate=root_tail_candidate,tail_margin=root_tail_candidate-root_tail,
+  read_candidate=root_total,old_candidate=600000,saving=600000-root_total,
+  body_continuity='Shared S17 hash_handle exact-length chunks and one-byte EOF; Root own image hash retained, S complete body hash delegated to S before P and tied to protected publication identity.',
+  candidate_applied=False,actual_execution=False),
+ provisional_read_ledger=dict(old_total=old_total,only_Root_candidate_reduced_total=after_root,cap=33554432,margin=33554432-after_root,
+  P12_conditional_pipe_requirement=2429137,old_P_own=2050000,P12_pipe_only_delta=379137,
+  after_this_delta_total=after_root+379137,proof_gap_before_P_file_bootstrap_and_other_owners=max(0,after_root+379137-33554432),actual_formal_excess='UNKNOWN',all_owner_read_bounds_proved=False),
+ caveats=['All templates remain approved=false and all eight rows PENDING; current draft bytes cannot authorize a formal run.',
+  'Final S18/P12 and Root successor reference hashes/paths must be bound, with a new exact inventory fitting the declared profile; publisher File IDs remain null.',
+  'S report profile also requires fixed31 pins,20 necessary PE images,ordinal<=6 and path widths; current full bodies support the current catalogue, final runtime continuity remains separate.',
+  'S tail first-failure paths do not add the no-artifact raw maximum to the collection maximum; report and final EOF are included in each branch.',
+  'Raw cap reservations are conservative write allowances, not a proof that all maxima can occur in one actual execution.',
+  'Root candidate does not include Entry/collector source reads; those remain a distinct charged owner.',
+  'Global R6, implicit original streams, R3/R5/R8, complete G4, current host and full original-chain qualification remain pending.'],
+ formal_Native_starts=0,R56_14_20_runs=0,original28_54_runs=0,formal_quota_consumed=0,
+ original_eight_defaults=[None]*8,evidence_cap=2097152,source_cap=33554432,
+ full_G4=False,full_B_H=False,full_R1_R8=False,G2_GOAL_COMPLETED=False,new_research_candidate_mechanisms=0)
+fresh(R/'G2_S18_AND_ROOT14_BRANCH_COST_ACTUAL_V1.json',json.dumps(out,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(dict(state=out['state'],checks=len(checks),S=dict(work=work_upper,tail=tail_upper,writes=write_upper,margins=[23000000-work_upper,1400000-tail_upper,775000-write_upper]),Root=dict(work=root_work,tail=root_tail,candidate=root_total,saving=600000-root_total),provisional_read=out['provisional_read_ledger']),ensure_ascii=True))

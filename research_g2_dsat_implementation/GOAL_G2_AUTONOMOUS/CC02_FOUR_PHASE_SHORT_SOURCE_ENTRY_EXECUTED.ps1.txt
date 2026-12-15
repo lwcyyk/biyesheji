@@ -1,0 +1,147 @@
+$ErrorActionPreference = 'Stop'
+$location = (Get-Location).ProviderPath
+$read = {param($leaf) [IO.File]::ReadAllBytes((Join-Path $location $leaf))}
+$utf8 = [Text.UTF8Encoding]::new($false,$true)
+function Sha([byte[]]$data) {[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)).ToLowerInvariant()}
+$codec = $utf8.GetString((& $read 'CC02_FOUR_PHASE_JOURNAL_SOURCE_ENVELOPE_V1.cs.txt'))
+$template = $utf8.GetString((& $read 'CC02_FOUR_PHASE_SHORT_SOURCE_BOOTSTRAP_V1.ps1.txt'))
+$binder = & $read 'CC02_FOUR_PHASE_SHORT_SOURCE_BINDER_V1.dll'
+$runner = & $read 'CC02_SYNTHETIC_SLOT_RUNNER_V20.ps1'
+$native = & $read 'CC02_RUNNER_V20_NATIVE.dll'
+$scope = $utf8.GetBytes('{"mode":"short-boot-public-fixture","budget":{"combinedProofComplete":false}}')
+$binderSha = 'af37b7f3128138a9a2f04788facc830ff2a02483a05f9cbf5273e795379ee214'
+$nativeSha = '1f144e53fbc976a175b5eeb94c05c221e27f32718dd9087e7975218811236b8a'
+$runnerSha = Sha $runner
+$scopeSha = Sha $scope
+if ((Sha $binder) -cne $binderSha -or $binder.Length -ne 8704 -or (Sha $native) -cne $nativeSha) {throw 'FROZEN_COMPANION_SOURCE'}
+$public = @'
+public static class CC02ShortBootPublicHost
+{
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool DuplicateHandle(IntPtr self,SafeFileHandle source,SafeProcessHandle target,out IntPtr alias,uint rights,bool inherit,uint options);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int kind,[Out] byte[] data,int size);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern uint WaitForSingleObject(SafeProcessHandle p,uint ms);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool GetProcessTimes(SafeProcessHandle p,out long born,out long end,out long kernel,out long user);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool GetExitCodeProcess(SafeProcessHandle p,out uint exit);
+    static void Win(bool yes){if(!yes)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    public static byte[] Id(SafeFileHandle h){var result=new byte[24];Win(GetFileInformationByHandleEx(h,18,result,result.Length));return result;}
+    public static byte[] Prepare(SafeFileHandle master,byte[] scope,byte[] runner,byte[] native){
+        return CC02JournalSourceEnvelopeV1.Seed(new CC02JournalSourceEnvelopeV1.Meter(),master,new[]{scope,runner,native},
+            new[]{SHA256.HashData(scope),SHA256.HashData(runner),SHA256.HashData(native)});
+    }
+    public static byte[] Packet(SafeFileHandle h,SafeProcessHandle p,byte[] helper){
+        Win(DuplicateHandle(new IntPtr(-1),h,p,out var alias,0x00100081,false,0));
+        var packet=new byte[helper.Length+8];helper.CopyTo(packet,0);
+        BinaryPrimitives.WriteInt64LittleEndian(packet.AsSpan(helper.Length),alias.ToInt64());return packet;
+    }
+}
+'@
+Add-Type -TypeDefinition ($codec + "`n" + $public)
+$observe = @'
+$runnerText=[Text.UTF8Encoding]::new($false,$true).GetString($picked.Runner)
+$tokens=$errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseInput($runnerText,[ref]$tokens,[ref]$errors)
+if($errors.Count -or $ast.ParamBlock.Parameters.Name.VariablePath.UserPath -cnotcontains 'NativeSource'){throw 'FIXTURE_CANDIDATE_AST'}
+$queue=[Collections.Generic.Queue[byte[]]]::new()
+$queue.Enqueue($picked.Native)
+$nativeBytes=$queue.Dequeue()
+$nativeSha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($nativeBytes)).ToLowerInvariant()
+$type=[Reflection.Assembly]::Load($nativeBytes).GetType('CC02SyntheticRunner.Native',$true,$false)
+if($queue.Count -ne 0 -or $type.GetField('SharedJournalStart').GetRawConstantValue() -ne 98304){throw 'FIXTURE_NATIVE_BINDING'}
+[Console]::WriteLine(([ordered]@{
+    type=$type.FullName;realCommandChars=[Environment]::CommandLine.Length;inputFrameBytes=$length+8;
+    sourceCalls=$picked.SourceCalls;sourceReadRequests=$picked.SourceReadRequests;
+    scopeSha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($picked.Scope)).ToLowerInvariant();
+    runnerSha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($picked.Runner)).ToLowerInvariant();
+    nativeSha=$nativeSha;phaseStarted=$false
+}|ConvertTo-Json -Compress))
+'@
+function Format-Boot([string]$fileId,[string]$manifest,[string]$sourceRunnerSha) {
+    $values = [ordered]@{
+        WORK_DEADLINE=([Diagnostics.Stopwatch]::GetTimestamp()+20*[Diagnostics.Stopwatch]::Frequency).ToString([Globalization.CultureInfo]::InvariantCulture)
+        WORKER_IMAGE=[Environment]::ProcessPath.Replace("'","''")
+        FILE_ID=$fileId;CATALOG_SHA=$manifest;SCOPE_SHA=$scopeSha;RUNNER_SHA=$sourceRunnerSha;NATIVE_SHA=$nativeSha
+    }
+    $resolved = $template
+    foreach ($pair in $values.GetEnumerator()) {$resolved=$resolved.Replace('@@'+$pair.Key+'@@',$pair.Value)}
+    if ($resolved.Contains('@@')) {throw 'UNBOUND_TEMPLATE'}
+    return $resolved
+}
+function Start-Comparison($master,[string]$name,[string]$expected,[string]$idHex,[string]$manifestHex) {
+    if ($name -eq 'wrong-id') {$idHex='01'+$idHex.Substring(2)}
+    if ($name -eq 'wrong-directory') {$manifestHex='02'+$manifestHex.Substring(2)}
+    $boundRunner = if ($name -eq 'wrong-runner') {'03'+$runnerSha.Substring(2)} else {$runnerSha}
+    $actual = Format-Boot $idHex $manifestHex $boundRunner
+    $body = "try {`n" + $actual + "`n" + $observe + "`n} catch {`n" +
+        '[Console]::Error.WriteLine($_.Exception.GetBaseException().Message); exit 23' + "`n}"
+    $argv = '-NoLogo -NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
+    $knownFullChars = [Environment]::ProcessPath.Length + 3 + $argv.Length
+    if ($knownFullChars -gt 16000) {throw 'SOURCE_BOOT_COMMAND_WIDTH'}
+    $start = [Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath,$argv)
+    $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
+    $start.RedirectStandardInput=$true
+    $start.RedirectStandardOutput=$true
+    $start.RedirectStandardError=$true
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $child=$process.SafeHandle
+        $birth=$end=$kernel=$user=0L
+        if (-not [CC02ShortBootPublicHost]::GetProcessTimes($child,[ref]$birth,[ref]$end,[ref]$kernel,[ref]$user) -or $end -ne 0) {
+            throw 'SOURCE_CHILD_BIRTH'
+        }
+        $stdout=$process.StandardOutput.ReadToEndAsync()
+        $stderr=$process.StandardError.ReadToEndAsync()
+        $packet=[CC02ShortBootPublicHost]::Packet($master.SafeFileHandle,$child,$binder)
+        if ($name -eq 'wrong-binder') {$packet[0]=$packet[0] -bxor 0xff}
+        $count=if($name -eq 'short-frame'){$packet.Length-1}else{$packet.Length}
+        $process.StandardInput.BaseStream.Write($packet,0,$count)
+        $process.StandardInput.BaseStream.Flush()
+        $process.StandardInput.Close()
+        if ([CC02ShortBootPublicHost]::WaitForSingleObject($child,12000) -ne 0) {throw 'SOURCE_CHILD_EXIT_UNKNOWN'}
+        $sameBirth=0L;$code=0u
+        if (-not [CC02ShortBootPublicHost]::GetProcessTimes($child,[ref]$sameBirth,[ref]$end,[ref]$kernel,[ref]$user) -or
+            -not [CC02ShortBootPublicHost]::GetExitCodeProcess($child,[ref]$code) -or $sameBirth -ne $birth -or $end -lt $birth) {throw 'SOURCE_CHILD_TERMINAL_ID'}
+        if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout,$stderr),3000)) {throw 'SOURCE_CHILD_EOF_UNKNOWN'}
+        $selected=$null
+        if ($name -eq 'accepted') {
+            if($code -ne 0 -or $stderr.Result.Length){throw ('SOURCE_EXPECTED_ACCEPTED '+$stderr.Result)}
+            $selected=$stdout.Result | ConvertFrom-Json -AsHashtable
+            if ($selected.realCommandChars -gt 16000 -or $selected.scopeSha -cne $scopeSha -or
+                $selected.runnerSha -cne $runnerSha -or $selected.nativeSha -cne $nativeSha -or $selected.phaseStarted -ne $false) {
+                throw 'SOURCE_CHILD_SELECTED_BYTES'
+            }
+        } elseif ($code -ne 23 -or $stdout.Result.Length -ne 0 -or $stderr.Result.Trim() -cne $expected) {
+            throw ('SOURCE_EXPECTED_REJECTION '+$name+'/'+$stderr.Result+'/'+$stdout.Result)
+        }
+        [ordered]@{name=$name;exit=$code;expected=$expected;observed=$stderr.Result.Trim();stdinBytes=$count;
+            estimatedCommandChars=$knownFullChars;selected=$selected;creationFiletime=[string]$birth;exitFiletime=[string]$end;dualEof=$true}
+    } finally {$process.Dispose()}
+}
+$path=[IO.Path]::Combine([IO.Path]::GetTempPath(),'cc02-short-bootstrap-'+[Guid]::NewGuid().ToString('N'))
+$master=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None,1,
+    ([IO.FileOptions]::WriteThrough -bor [IO.FileOptions]::DeleteOnClose))
+try {
+    $manifest=[Convert]::ToHexString([CC02ShortBootPublicHost]::Prepare($master.SafeFileHandle,$scope,$runner,$native)).ToLowerInvariant()
+    $id=[Convert]::ToHexString([CC02ShortBootPublicHost]::Id($master.SafeFileHandle)).ToLowerInvariant()
+    $cases=@(
+        (Start-Comparison $master 'accepted' '' $id $manifest)
+        (Start-Comparison $master 'short-frame' 'SOURCE_BOOT_SHORT_FRAME' $id $manifest)
+        (Start-Comparison $master 'wrong-binder' 'SOURCE_BOOT_BINDER_SHA' $id $manifest)
+        (Start-Comparison $master 'wrong-id' 'SOURCE_FILE_ID' $id $manifest)
+        (Start-Comparison $master 'wrong-directory' 'SOURCE_CATALOG_DIGEST' $id $manifest)
+        (Start-Comparison $master 'wrong-runner' 'SOURCE_COMMAND_MEMBER_DIGEST' $id $manifest)
+    )
+} finally {$master.Dispose()}
+if ([IO.File]::Exists($path)) {throw 'OWNED_SOURCE_FILE_PRESENT'}
+$result = [ordered]@{schema='cc02-short-source-entry-public-v1';binderSha=$binderSha;runnerSha=$runnerSha;nativeSha=$nativeSha;
+    binderBytes=$binder.Length;runnerBytes=$runner.Length;nativeBytes=$native.Length;sourceFixtureChildren=$cases.Count;
+    rows=$cases;createdPublicObjectRemoved=$true;completeSuiteStarts=0;credentialReads=0;protectedWrites=0}
+$json=$result | ConvertTo-Json -Depth 7 -Compress
+$file=[IO.FileStream]::new((Join-Path $location 'CC02_FOUR_PHASE_SHORT_SOURCE_ENTRY_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try {$file.Write($utf8.GetBytes($json+"`n"));$file.Flush($true)}finally{$file.Dispose()}
+$json

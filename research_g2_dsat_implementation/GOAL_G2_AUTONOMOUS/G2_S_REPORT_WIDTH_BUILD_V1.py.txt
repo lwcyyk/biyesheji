@@ -1,0 +1,130 @@
+"""Extract only existing S record encoders into an offline width evaluator."""
+from pathlib import Path
+from hashlib import sha256
+import json
+import re
+import subprocess
+
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+S=Path(r'D:\毕业设计\auth-lifecycle\native\g2_native_supervisor_v5.c')
+B=R/'G2_S_REPORT_WIDTH_V1'
+raw=S.read_bytes();assert sha256(raw).hexdigest()=='bcbd187dc8ad403ca127e7d3bb8f6acc42a948827ba2c8ec669f76bc9f07e4c0'
+s=raw.decode('utf-8');assert not B.exists();B.mkdir()
+
+def function(name):
+ m=re.search(r'^static [^\n]*?\b'+re.escape(name)+r'\([^\n]*?\)\s*\{',s,re.M)
+ assert m,name
+ start=s.index('{',m.start());depth=0;state='code';i=start
+ while i<len(s):
+  a=s[i];b=s[i:i+2]
+  if state=='string':
+   if a=='\\':i+=2;continue
+   if a=='"':state='code'
+  elif state=='char':
+   if a=='\\':i+=2;continue
+   if a=="'":state='code'
+  elif state=='line':
+   if a=='\n':state='code'
+  elif state=='comment':
+   if b=='*/':state='code';i+=2;continue
+  elif b=='//':state='line';i+=2;continue
+  elif b=='/*':state='comment';i+=2;continue
+  elif a=='"':state='string'
+  elif a=="'":state='char'
+  elif a=='{':depth+=1
+  elif a=='}':
+   depth-=1
+   if depth==0:return s[m.start():i+1]
+  i+=1
+ raise AssertionError(name)
+
+prefix=s[:s.index('static const uint32_t sha_k')]
+names=['hex','identity_text','appendf','string_json','wide_json','trace_json','report']
+parts={n:function(n)for n in names}
+adapted=parts['appendf'].replace('C.report+C.report_used','audit_buffer+C.report_used').replace('sizeof(C.report)','sizeof(audit_buffer)')
+assert parts['appendf']!=adapted
+program=prefix+'\n#include <float.h>\nstatic char audit_buffer[1048576];\n'+parts['hex']+'\n'+parts['identity_text']+'\n'+adapted+'\n'+'\n'.join(parts[n]for n in ['string_json','wide_json','trace_json','report'])
+program+=r'''
+static void digest_fill(char*s){memset(s,'f',64);s[64]=0;}
+static void path_fill(wchar_t*s,unsigned width,int broad){
+ unsigned i,n=broad?511:width-3;
+ s[0]=L'D';s[1]=L':';s[2]=L'\\';
+ for(i=3;i<n;i++)s[i]=broad?(wchar_t)0x4e00:L'A';s[n]=0;
+}
+static void pin_fill(Pin*p,unsigned width,int broad){
+ path_fill(p->path,width,broad);memset(p->identity.id,255,24);p->identity.bytes=-1;digest_fill(p->sha);
+}
+static void scalar_fill(unsigned width,int broad){
+ unsigned i;ZeroMemory(&C,sizeof(C));
+ memset(C.issue,255,159);C.issue[159]=0;C.issue_error=UINT32_MAX;
+ digest_fill(C.self_sha);digest_fill(C.manifest_sha);
+ C.child.pid=UINT32_MAX;C.child.created=UINT64_MAX;C.child.exited=UINT64_MAX;C.child.exit=UINT32_MAX;
+ C.integrity_rid=C.ordinary_elevation=C.peer_integrity_rid=C.peer_process_error=C.peer_thread_error=UINT32_MAX;
+ C.peak_working=C.peak_commit=(SIZE_T)UINT64_MAX;C.guardian_total=C.guardian_active=UINT32_MAX;
+ for(i=0;i<2;i++){Sink*p=&C.sinks[i];path_fill(p->path,width,broad);memset(p->final_id.id,255,24);p->final_id.bytes=-1;digest_fill(p->sha);p->cap=p->ordinary_mask=UINT32_MAX;}
+ C.process_label_bytes=C.thread_label_bytes=256;memset(C.process_label,255,256);memset(C.thread_label,255,256);
+ C.original_thread_id=UINT32_MAX;for(i=0;i<4;i++)C.peer_process_errors[i]=UINT32_MAX;for(i=0;i<3;i++)C.peer_thread_errors[i]=UINT32_MAX;
+ C.linked_type=C.linked_level=C.comparison_type=C.comparison_level=C.comparison_integrity=UINT32_MAX;
+ C.native_work=C.native_tail=C.status_calls=C.freq_calls=UINT64_MAX;
+ C.self.pid=UINT32_MAX;C.self.created=UINT64_MAX;path_fill(C.self.image,width,broad);path_fill(C.child.image,width,broad);
+ C.self_type=C.self_elevation=C.self_integrity=C.child_type=C.child_elevation=UINT32_MAX;
+ C.self_peak_working=C.self_peak_commit=(SIZE_T)UINT64_MAX;
+ C.frequency.QuadPart=-1;C.start_qpc=C.last_qpc=UINT64_MAX;C.epoch=-DBL_MAX;
+ C.work_calls=C.tail_calls=C.read_requests=C.work_read=C.tail_read=C.write_requests=C.returned_writes=C.raw_reservation=C.clocks=UINT64_MAX;
+ C.live=C.peak=160;C.create_sd=(PSECURITY_DESCRIPTOR)(ULONG_PTR)1;
+}
+static void trace_fill(Trace*t,unsigned kind){
+ ZeroMemory(t,sizeof(*t));t->tail=1;t->stage=2;t->returned=UINT64_MAX;t->error=UINT32_MAX;t->before=t->after=UINT64_MAX;
+ if(kind==1){t->op=O_READ;t->read=131072;t->transferred=UINT32_MAX;t->object=UINT64_MAX;}
+ else if(kind==2){t->op=O_WRITE;t->write=8192;t->transferred=UINT32_MAX;t->object=UINT64_MAX;}
+ else if(kind==3){t->op=O_CLOSE;t->object=UINT64_MAX;}
+ else if(kind==4){t->op=O_LAST-1;t->read=t->write=t->transferred=UINT32_MAX;t->object=UINT64_MAX;}
+ else{t->op=O_LAST-1;t->read=8192;}
+}
+static int evaluate(const char*name,unsigned count,unsigned reads,unsigned writes,unsigned closes,unsigned pins,unsigned images,unsigned width,int broad,int untyped){
+ unsigned i;size_t predicted=999999;scalar_fill(width,broad);
+ C.trace_count=count;C.pin_count=pins;C.image_count=images;
+ for(i=0;i<count;i++)trace_fill(&C.trace[i],untyped?4:i<reads?1:i<reads+writes?2:i<reads+writes+closes?3:0);
+ for(i=0;i<pins;i++)pin_fill(&C.pins[i],width,broad);for(i=0;i<images;i++)pin_fill(&C.images[i],width,broad);
+ for(i=0;i<8;i++)pin_fill(&C.artifacts[i],width,broad);
+ report(FALSE,predicted);if(C.report_overflow||C.report_used>=sizeof(audit_buffer))return 2;
+ /* The normal status spelling is longer than the synthetic error status.
+    Retain its full positive difference as an additional upper-bound term. */
+ printf("{\"name\":\"%s\",\"count\":%u,\"reads\":%u,\"writes\":%u,\"closes\":%u,\"pins\":%u,\"images\":%u,\"path_json_bytes\":%u,\"typed_body_bytes\":%llu,\"normal_status_extra\":%u,\"safe_width_upper\":%llu,\"original_storage_bytes\":%u,\"native_storage_bytes\":%llu}\n",
+  name,count,reads,writes,closes,pins,images,width,(unsigned long long)C.report_used,
+  (unsigned)(strlen("LOCAL_EXPECTATIONS_COLLECTED")-strlen("INCOMPLETE")),
+  (unsigned long long)(C.report_used+strlen("LOCAL_EXPECTATIONS_COLLECTED")-strlen("INCOMPLETE")),REPORT_CAP,(unsigned long long)NATIVE_STORAGE_BYTES);
+ return 0;
+}
+int main(void){
+ if(sizeof(DWORD)!=4||sizeof(void*)!=8||sizeof(wchar_t)!=2)return 2;
+ if(evaluate("source_limits_broad_untyped",1536,0,0,0,96,96,3054,1,1))return 2;
+ if(evaluate("typed_1536",1536,400,100,160,40,32,200,0,0))return 2;
+ if(evaluate("typed_1200",1200,400,100,160,40,32,200,0,0))return 2;
+ if(evaluate("typed_1100",1100,400,100,160,40,32,200,0,0))return 2;
+ if(evaluate("empty_trace",0,0,0,0,40,32,200,0,0))return 2;
+ if(evaluate("one_other",1,0,0,0,40,32,200,0,0))return 2;
+ if(evaluate("one_read",1,1,0,0,40,32,200,0,0))return 2;
+ if(evaluate("one_write",1,0,1,0,40,32,200,0,0))return 2;
+ if(evaluate("one_close",1,0,0,1,40,32,200,0,0))return 2;
+ return 0;
+}
+'''
+# The raw generator's C path character has one escaped backslash.
+program=program.replace("L'\\\\\\\\'", "L'\\\\'")
+assert "L'\\\\'"in program
+source=B/'source.c'
+with source.open('xb')as f:f.write(program.encode('utf-8'))
+with(B/'extraction.json').open('xb')as f:f.write(json.dumps({'source':str(S),'source_sha256':sha256(raw).hexdigest(),'functions':{n:sha256(v.encode()).hexdigest()for n,v in parts.items()},'appendf_change':'output sink and sink-size expression only; original Context remains','formal_Native_runs':0,'whole_R1_R8':False},indent=2).encode()+b'\n')
+vc=Path(r'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207')
+sdk=Path(r'C:\Program Files (x86)\Windows Kits\10')
+compiler=vc/'bin/Hostx64/x64/cl.exe'
+args=[str(compiler),'/nologo','/TC','/std:c11','/O2','/W4','/MT','/utf-8',
+ '/I'+str(vc/'include'),'/I'+str(sdk/'Include/10.0.26100.0/ucrt'),'/I'+str(sdk/'Include/10.0.26100.0/shared'),'/I'+str(sdk/'Include/10.0.26100.0/um'),
+ '/Fo'+str(B/'width.obj'),str(source),'/link','/NOLOGO','/MACHINE:X64','/INCREMENTAL:NO','/NXCOMPAT','/DYNAMICBASE','/OUT:'+str(B/'width.exe'),
+ '/LIBPATH:'+str(vc/'lib/x64'),'/LIBPATH:'+str(sdk/'Lib/10.0.26100.0/um/x64'),'/LIBPATH:'+str(sdk/'Lib/10.0.26100.0/ucrt/x64'),'kernel32.lib']
+with(B/'compile.stdout.raw').open('xb')as out,(B/'compile.stderr.raw').open('xb')as err:
+ result=subprocess.run(args,cwd=B,stdin=subprocess.DEVNULL,stdout=out,stderr=err,timeout=60)
+with(B/'compile_result.json').open('xb')as f:f.write(json.dumps({'exit':result.returncode,'command':args,'project_S_changed':False,'Native_execution':False}).encode())
+print(json.dumps({'state':'BUILT'if result.returncode==0 else'BUILD_FAILED','exit':result.returncode,'source_bytes':source.stat().st_size,'source_sha256':sha256(source.read_bytes()).hexdigest()}))
+assert result.returncode==0

@@ -1,0 +1,161 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02LateTerminalPrefixFixture
+{
+    const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic;
+    const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+    static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern uint WaitForSingleObject(SafeFileHandle process, uint milliseconds);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    static extern bool GetProcessTimes(SafeFileHandle process, out long born, out long exited, out long kernel, out long user);
+
+    static void Require(bool condition, string issue)
+    {
+        if (!condition) throw new InvalidOperationException(issue);
+    }
+
+    static Type TypeOf(Assembly assembly, string name) => assembly.GetType(name, throwOnError: true);
+    static object New(Type type, params object[] arguments) => Activator.CreateInstance(type, Instance, null, arguments, null);
+    static FieldInfo Field(object owner, string name) => owner.GetType().GetField(name, Instance);
+    static object Get(object owner, string name) => Field(owner, name).GetValue(owner);
+    static void Set(object owner, string name, object value) => Field(owner, name).SetValue(owner, value);
+    static object Invoke(object owner, string name, params object[] arguments) => owner.GetType().GetMethod(name, Instance).Invoke(owner, arguments);
+    static object Observe(object owner, string name)
+    {
+        var task = (Task)Invoke(owner, name);
+        task.WaitAsync(Timeout).GetAwaiter().GetResult();
+        return task.GetType().GetProperty("Result").GetValue(task);
+    }
+
+    static NamedPipeServerStream OpenPipe()
+    {
+        string address = "cc02-terminal-prefix-" + Guid.NewGuid().ToString("N");
+        var server = new NamedPipeServerStream(address, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        try {
+            using var client = new NamedPipeClientStream(".", address, PipeDirection.Out);
+            Task connected = server.WaitForConnectionAsync();
+            client.Connect(2000);
+            connected.WaitAsync(Timeout).GetAwaiter().GetResult();
+            return server;
+        } catch {
+            server.Dispose();
+            throw;
+        }
+    }
+
+    static object RunOne(Assembly assembly, SafeFileHandle original, int pid, long created, int prefix, bool candidate)
+    {
+        long cutoff = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 7;
+        using var stdout = OpenPipe();
+        using var stderr = OpenPipe();
+        var stdoutHandle = stdout.SafePipeHandle;
+        var stderrHandle = stderr.SafePipeHandle;
+        var meter = New(TypeOf(assembly, "CC02ArmedSourceEnvelopeV4+Meter"), cutoff);
+        var target = TypeOf(assembly, "CC02OuterMasterTransferV4+Target").GetMethod("Bind", Static)
+            .Invoke(null, new object[] { meter, original, pid });
+        Require((long)Get(target, "Created") == created, "ORIGINAL_EPOCH");
+        var capture = TypeOf(assembly, "CC02OuterRawCaptureV1").GetMethod("Start", Static)
+            .Invoke(null, new object[] { target, stdout, stderr, cutoff, null });
+        var raw = Observe(capture, "ObserveOnceAsync");
+        Require((bool)Get(Get(raw, "Stdout"), "Eof") && (bool)Get(Get(raw, "Stderr"), "Eof"), "BOTH_PIPE_EOF");
+
+        var resultType = TypeOf(assembly, "CC02OuterTerminalWitnessV6+Result");
+        var partial = New(resultType);
+        if (prefix >= 1) Require(WaitForSingleObject(original, 0) == 0, "FIXTURE_ORIGINAL_SIGNAL");
+        if (prefix >= 2) Require(GetProcessTimes(original, out long born, out long exited, out _, out _)
+            && born == created && exited >= born, "FIXTURE_ORIGINAL_TIMES");
+        if (candidate) {
+            var field = Field(partial, "OriginalReapPrefix");
+            field.SetValue(partial, Enum.ToObject(field.FieldType, Math.Min(prefix, 2)));
+        }
+        if (prefix == 3) {
+            Set(partial, "Terminal", true);
+            Set(partial, "Exit", 23u);
+        } else {
+            Set(partial, "Issue", "FIXTURE_INCOMPLETE_TERMINAL");
+        }
+        Set(partial, "RawCapture", raw);
+        var attemptType = TypeOf(assembly, "CC02OuterTerminalWitnessV6+Attempt");
+        var seal = RuntimeHelpers.GetUninitializedObject(attemptType);
+        var completionType = TypeOf(assembly, "CC02OuterTerminalWitnessV6+Completion");
+        var completed = New(completionType, partial);
+        var completedTask = typeof(Task).GetMethod(nameof(Task.FromResult)).MakeGenericMethod(completionType)
+            .Invoke(null, new[] { completed });
+        Set(seal, "open", completedTask);
+        var observed = Invoke(seal, "CompletedObservation");
+        Require(!(bool)Get(observed, "Confirmed") && !(bool)Get(observed, "EvidenceReady"), "DIAGNOSTIC_WITNESS_SCOPE");
+
+        var ownerType = TypeOf(assembly, "CC02OuterInheritedLanesV1");
+        var owner = New(ownerType);
+        var birth = RuntimeHelpers.GetUninitializedObject(TypeOf(assembly, "CC02OuterSupervisorCreationV1+Created"));
+        Set(birth, "Process", original);
+        Set(owner, "birth", birth);
+        Set(owner, "target", target);
+        Set(owner, "absoluteTail", cutoff);
+        Set(owner, "capture", capture);
+        Set(owner, "seal", seal);
+        Set(Get(owner, "output"), "Server", stdout);
+        Set(Get(owner, "output"), "ServerHandle", stdoutHandle);
+        Set(Get(owner, "error"), "Server", stderr);
+        Set(Get(owner, "error"), "ServerHandle", stderrHandle);
+        var finish = New(ownerType.GetNestedType("FinishResult", BindingFlags.NonPublic), owner, raw, observed, 0, false, "FIXTURE_PENDING");
+        Set(owner, "pendingFinish", finish);
+        var reaped = Invoke(owner, "ReapPending", finish);
+        int calls = (int)Get(reaped, "Calls");
+        bool released = (bool)Get(reaped, "Released");
+        var duplicate = Invoke(owner, "ReapPending", finish);
+        int repeat = (int)Get(duplicate, "Calls");
+        Require(released && (uint)Get(reaped, "Exit") == 23u && stdoutHandle.IsClosed && stderrHandle.IsClosed
+            && !original.IsClosed && repeat == 0, "ORIGINAL_REAP_AND_OWNERSHIP");
+        Require(calls == (prefix == 3 ? 2 : candidate ? 5 - prefix : 5), "REAP_CALL_ACCOUNT");
+        return new { prefix, calls, releaseConfirmed = released, exit = 23, stdoutEof = true, stderrEof = true,
+            duplicateCalls = repeat, earlierOutcomePromoted = (bool)Get(observed, "EvidenceReady") };
+    }
+
+    static Assembly Load(string path, string expected)
+    {
+        byte[] raw = File.ReadAllBytes(path);
+        Require(Convert.ToHexStringLower(SHA256.HashData(raw)) == expected, "OUTER_ASSEMBLY_DIGEST");
+        return Assembly.Load(raw);
+    }
+
+    public static string Run(string oldPath, string oldSha, string newPath, string newSha, string shell)
+    {
+        var old = Load(oldPath, oldSha);
+        var candidate = Load(newPath, newSha);
+        var start = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (string argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "exit 23" })
+            start.ArgumentList.Add(argument);
+        using var child = Process.Start(start);
+        long created = child.StartTime.ToFileTimeUtc();
+        using var original = new SafeFileHandle(child.SafeHandle.DangerousGetHandle(), false);
+        var stdout = child.StandardOutput.ReadToEndAsync();
+        var stderr = child.StandardError.ReadToEndAsync();
+        Require(child.WaitForExit(5000) && child.ExitCode == 23, "PUBLIC_CHILD_EXIT");
+        Task.WhenAll(stdout, stderr).WaitAsync(Timeout).GetAwaiter().GetResult();
+        var rows = new object[4];
+        for (int prefix = 0; prefix < rows.Length; prefix++) {
+            rows[prefix] = new { old = RunOne(old, original, child.Id, created, prefix, false),
+                candidate = RunOne(candidate, original, child.Id, created, prefix, true) };
+        }
+        GC.KeepAlive(child);
+        return JsonSerializer.Serialize(new { schema = "cc02-late-terminal-prefix-local-v1", rows,
+            pid = child.Id, creationFiletime = created.ToString(), exit = child.ExitCode, originalHandleObserved = true,
+            stdoutEof = true, stderrEof = true, injectedPartialObservation = true, invokedProductionMain = false,
+            formalFourPhaseStarts = 0, remainingFormalFourPhaseRuns = 1 });
+    }
+}

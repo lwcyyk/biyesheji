@@ -1,0 +1,123 @@
+from pathlib import Path
+from collections import defaultdict
+import hashlib
+import json
+
+
+ROOT = Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+ACTUAL = ROOT / 'G2_P13_ORIGINAL_REJECT_NATIVE_ACTUAL_V1.json'
+OLD = ROOT / 'G2_P12_ORIGINAL_REJECT_NATIVE_RECONCILE_ACTUAL_V3.json'
+PLAN = ROOT / 'G2_FORMAL_EXECUTION_PLAN_TEMPLATE_V6.json'
+OUTPUT = ROOT / 'G2_P13_ORIGINAL_REJECT_NATIVE_RECONCILE_ACTUAL_V1.json'
+
+
+def need(condition, label):
+    if not condition:
+        raise ValueError(label)
+
+
+def ref(path):
+    raw = path.read_bytes()
+    return {'path': str(path), 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+
+
+def normalized(path):
+    return path[4:] if path.startswith('\\\\?\\') else path
+
+
+def id_text(raw_hex):
+    raw = bytes.fromhex(raw_hex)
+    need(len(raw) == 24, 'FILE_ID_WIDTH')
+    return f'{int.from_bytes(raw[:8], "little"):016x}' + raw[8:].hex()
+
+
+def main():
+    actual = json.loads(ACTUAL.read_bytes())
+    previous = json.loads(OLD.read_bytes())
+    plan = json.loads(PLAN.read_bytes())
+    data = actual['observed']
+    reads = data['reads']
+    need(actual['state'] == 'PASS_ORIGINAL_PREWRITER_REFUSAL_NATIVE_READS' and
+         actual['expected_error_present'] and actual['policy_raw'] == actual['approval_raw'] == 'UNREAD', 'EXPECTED_REFUSAL')
+    need(data['original_terminal'] and data['original_handle_closed'] and data['exit'] == data['debug_exit'] == 1 and
+         data['primary_verified'] and data['primary_type'] == 1 and data['primary_elevation'] == 0 and
+         not data['stop_issued'] and not data['unknown_exceptions'] and data['remote_stub_equal_local'], 'ACTUAL_TERMINAL')
+    need(len(reads) == data['final_IO']['read_operations'] == 205 and
+         all(row['type'] == 1 and row['duplicated'] and row['path_observed'] and
+             row['identity_observed'] and row['metadata_copy_closed'] for row in reads), 'EXACT_READ_OBSERVATIONS')
+    need(actual['Native_constructor_calls'] == actual['controller_calls'] == actual['formal_Native_starts'] == 0 and
+         actual['new_Jobs_created'] == 0 and actual['exact_main_calls'] == actual['exact_admit_calls'] == 1,
+         'NO_NATIVE_PROBE')
+
+    groups = defaultdict(list)
+    for row in reads:
+        groups[normalized(row['path'])].append(row)
+    need(len(groups) == 3 and all(len({row['file_id_raw_hex'] for row in rows}) == 1 for rows in groups.values()),
+         'THREE_ORIGINAL_SOURCE_OBJECTS')
+    source = next(rows for path, rows in groups.items() if path.casefold().endswith('g2_native_job_zip_control_v13.py'))
+    archive = next(rows for path, rows in groups.items() if path.casefold().endswith('stdlib.zip'))
+    pth = next(rows for path, rows in groups.items() if path.casefold().endswith('python312._pth'))
+    need(id_text(source[0]['file_id_raw_hex']) == plan['P']['identity'] and
+         normalized(source[0]['path']).casefold() == plan['P']['path'].casefold(), 'P13_PROTECTED_OBJECT')
+    loader = [row for row in source if row['sequence'] < 42]
+    diagnostic = [row for row in source if row['sequence'] > 147]
+    need([row['sequence'] for row in loader] == list(range(12, 42)) and
+         [row['requested'] for row in loader] == [8192, 65558, 1] + [4096] * 27, 'LOADER_PREFIX')
+    need([row['sequence'] for row in archive if row['sequence'] > 41] == list(range(42, 148)) and
+         all(row['requested'] == 8192 for row in archive if row['sequence'] > 41), 'RUNTIME_ARCHIVE_MIDDLE')
+    need([row['sequence'] for row in diagnostic] == list(range(148, 206)), 'DIAGNOSTIC_SUFFIX')
+    encoding = [row for row in diagnostic if row['requested'] == 4096]
+    body = [row for row in diagnostic if row['requested'] == 8192]
+    need(len(encoding) == 6 and len(body) == 52 and len(encoding) + len(body) == len(diagnostic), 'DIAGNOSTIC_GROUPS')
+    need(sum(row['requested'] for row in pth) == 61440 and sum(row['requested'] for row in archive) == 942080,
+         'PTH_ARCHIVE_REQUESTS')
+    total = sum(row['requested'] for row in reads)
+    loader_total = sum(row['requested'] for row in loader)
+    diagnostic_total = sum(row['requested'] for row in diagnostic)
+    need((total, loader_total, diagnostic_total) == (1638423, 184343, 450560), 'REQUEST_TOTALS')
+    old = previous['exact_source_read_split']
+    need(total - old['total_source_requests'] == 12288 and
+         loader_total - old['loader_requests'] == 4096 and
+         diagnostic_total - old['post_refusal_C_source_requests'] == 8192, 'P12_NAMED_DELTA')
+    stderr = Path(actual['child_stderr']['path']).read_bytes().decode('utf-8', 'strict')
+    frames = [line for line in stderr.splitlines()
+              if 'File "' in line and 'g2_native_job_zip_control_v13.py"' in line]
+    need(len(frames) == 6 and all(ref(Path(actual[name]['path'])) == actual[name]
+                                  for name in ('outer_stdout', 'outer_stderr', 'child_stdout', 'child_stderr')),
+         'RAW_TRACEBACK_SOURCES')
+
+    candidate = 2365560
+    result = {
+        'schema': 'g2-P13-first-refusal-native-source-cost/1',
+        'state': 'PASS_ONE_ACTUAL_NO_POLICY_FIRST_REFUSAL; FULL_FAILURE_SCOPE_OPEN',
+        'actual_observation': ref(ACTUAL), 'earlier_P12_observation': ref(OLD), 'current_plan_template': ref(PLAN),
+        'source_groups': [{'path': path, 'calls': len(rows), 'requested_bytes': sum(x['requested'] for x in rows),
+                           'identity': id_text(rows[0]['file_id_raw_hex']), 'source': ref(Path(path))}
+                          for path, rows in groups.items()],
+        'split': {'pth_calls': len(pth), 'pth_requests': 61440, 'archive_calls': len(archive), 'archive_requests': 942080,
+                  'loader_calls': len(loader), 'loader_requests': loader_total,
+                  'C_source_calls': len(diagnostic), 'C_encoding_calls': len(encoding),
+                  'C_encoding_requests': 24576, 'C_body_calls': len(body), 'C_body_requests': 425984,
+                  'C_source_requests': diagnostic_total, 'total_calls': len(reads), 'total_requested': total,
+                  'actual_read_transfers': data['final_IO']['read_transferred']},
+        'P12_to_P13_observed_request_delta': {'loader': 4096, 'C_source': 8192, 'total': 12288,
+                                               'source_path_changed': True,
+                                               'scope': 'Observed same named layout; differences are not isolated causal estimates.'},
+        'traceback_frames': frames,
+        'one_case_candidate_comparison': {'measured_requests': total, 'P_candidate': candidate,
+                                          'conditional_room': candidate - total,
+                                          'other_owners_and_failures_complete': False},
+        'protected_source_hash': plan['P']['sha256'], 'protected_source_identity': plan['P']['identity'],
+        'original_P13_main_calls': 1, 'original_P13_admit_calls': 1, 'Native_constructor_calls': 0,
+        'controller_calls': 0, 'policy_raw': 'UNREAD', 'approval_raw': 'UNREAD',
+        'formal_Native_starts': 0, 'formal_quota_remaining': 1, 'G2_GOAL_COMPLETED': False,
+    }
+    with OUTPUT.open('x', encoding='utf-8', newline='\n') as output:
+        json.dump(result, output, ensure_ascii=False, indent=2)
+        output.write('\n')
+    print(json.dumps({'state': result['state'], 'total': total, 'loader': loader_total,
+                      'C_source': diagnostic_total, 'reads': len(reads), 'room': candidate - total}))
+
+
+if __name__ == '__main__':
+    main()

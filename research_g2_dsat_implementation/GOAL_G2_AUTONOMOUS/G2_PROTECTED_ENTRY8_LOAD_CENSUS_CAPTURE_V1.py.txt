@@ -1,0 +1,111 @@
+from pathlib import Path
+from _sha2 import sha256
+from ctypes import wintypes
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import traceback
+import types
+
+
+ROOT = Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+BUILD = ROOT / 'G2_PROTECTED_ENTRY8_LOAD_CENSUS_BUILD_V1'
+SDK = Path(r'D:\G2-CC02-FormalHostCode-V1\cc02_windows_host_1a8397bec67994ad.py')
+OBSERVER = BUILD / 'g2_protected_entry8_load_census.exe'
+OUTPUT = BUILD / 'terminal.json'
+JOURNAL = BUILD / 'capture.jsonl'
+
+
+def durable(file, value):
+    raw = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+    if file.write(raw) != len(raw):
+        raise OSError('SHORT_CAPTURE_JOURNAL')
+    file.flush()
+    os.fsync(file.fileno())
+
+
+def fresh(path, raw):
+    with path.open('xb') as output:
+        if output.write(raw) != len(raw):
+            raise OSError('SHORT_CAPTURE_OUTPUT')
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def main():
+    source = SDK.read_bytes()
+    if sha256(source).hexdigest() != '1a8397bec67994ad92746c8de3f56b64e7fd80e1538203f107ba3c1e041a973d':
+        raise RuntimeError('SDK_SOURCE_MISMATCH')
+    module = types.ModuleType('_g2_protected_entry8_load_observer')
+    module.__file__ = str(SDK)
+    sys.modules[module.__name__] = module
+    exec(compile(source, str(SDK), 'exec'), module.__dict__)
+    api = module.Win32(module.new_budget())
+    result = {'schema': 'g2-protected-entry8-load-census-capture/1', 'state': 'UNKNOWN',
+              'observer_starts': 0, 'formal_Native_starts': 0, 'Root_S_P_starts': 0, 'new_jobs': 0}
+    pin = None
+    with JOURNAL.open('xb') as journal:
+        try:
+            result['admin'] = module.verified_admin(api, job_free=False)
+            module.need(result['admin']['process']['in_job'], 'INHERITED_JOB_COMPONENT_REQUIRED')
+            pin, result['observer_source'] = module.hash_and_pin(
+                api, OBSERVER, '11c256fa144c8545fe668df76657121f2b4aaf3fa6a312dafc8f8733c3574617')
+            for leaf in ('stdout.raw', 'stderr.raw', 'child.stdout.raw', 'child.stderr.raw'):
+                module.need(not (BUILD / leaf).exists(), 'OUTPUT_ALREADY_EXISTS')
+            durable(journal, {'state': 'OBSERVER_CREATE_ABOUT_TO_BEGIN', 'source': result['observer_source']})
+            process = subprocess.Popen([str(OBSERVER)], cwd=BUILD, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       creationflags=subprocess.CREATE_NO_WINDOW)
+            result['observer_starts'] = 1
+            handle = int(process._handle)
+            get_times = ctypes.WinDLL('kernel32', use_last_error=True).GetProcessTimes
+            get_times.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            get_times.restype = wintypes.BOOL
+
+            def observed_times():
+                values = [wintypes.FILETIME() for _ in range(4)]
+                if not get_times(handle, *(ctypes.byref(value) for value in values)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                return tuple(value.dwLowDateTime | value.dwHighDateTime << 32 for value in values[:2])
+
+            created, _ = observed_times()
+            durable(journal, {'state': 'OBSERVER_ORIGINAL_CREATED', 'pid': process.pid, 'created': str(created)})
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=20)
+                    break
+                except subprocess.TimeoutExpired:
+                    durable(journal, {'state': 'OBSERVER_STILL_WAITING', 'pid': process.pid, 'created': str(created)})
+            final_created, final_exited = observed_times()
+            module.need(final_created == created and final_exited >= created > 0, 'OBSERVER_ORIGINAL_TERMINAL')
+            fresh(BUILD / 'stdout.raw', stdout)
+            fresh(BUILD / 'stderr.raw', stderr)
+            result['observer_terminal'] = {'pid': process.pid, 'created': str(created), 'exited': str(final_exited),
+                                           'exit': process.returncode, 'stdout_eof': process.stdout.closed,
+                                           'stderr_eof': process.stderr.closed, 'same_original_handle': True}
+            result['observed'] = json.loads(stdout)
+            api.source_end_identity(pin, result['observer_source'])
+            result['observer_source_held_to_terminal'] = True
+            module.need(process.returncode == 0 and not stderr and result['observed']['state'] == 'PASS',
+                        'ORIGINAL_OBSERVER_EXPECTED_PASS')
+            result['state'] = 'PROTECTED_ENTRY_LOAD_OBSERVED'
+        except BaseException as error:
+            result['issue'] = {'type': type(error).__name__, 'args': repr(error.args),
+                               'traceback': ''.join(traceback.format_exception(type(error), error, error.__traceback__))}
+        finally:
+            if pin is not None:
+                try:
+                    pin.close(tail=True)
+                except BaseException as error:
+                    result['pin_close_issue'] = repr(error)
+            result['known_handles_final'] = api.budget.live_handles
+            result['counter_before_receipt'] = api.budget.snapshot()
+            durable(journal, {'state': 'FINAL', 'result': result['state'], 'known_handles': result['known_handles_final']})
+            fresh(OUTPUT, json.dumps(result, ensure_ascii=False, indent=2).encode('utf-8') + b'\n')
+    return 0 if result['state'] == 'PROTECTED_ENTRY_LOAD_OBSERVED' else 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

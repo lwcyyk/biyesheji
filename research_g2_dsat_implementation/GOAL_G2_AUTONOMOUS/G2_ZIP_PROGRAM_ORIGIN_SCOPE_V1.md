@@ -1,0 +1,9 @@
+# 标准ZIP来源绑定适配
+
+只读ZIP runtime已准备，原库源码逐成员无损。真实标准加载在钩子之后产生124次raw读取、1015808请求及返回字节、92次源码打开和关闭；前置bootstrap仍单列。源码Archive价格及来源观察证明标准路线可用，完整G4与联合读费保持待证。
+
+本项新增D:\毕业设计\auth-lifecycle\tests\test_job_membership_native_qualification_zip.py，复用当前P并调整SELF/PYTHON/CACHE三个只读输入常量及verify_module_origins。新增研究机制0，通用方法采用相同CPython frozen/ZIP来源解析，创新差距0，属于标准来源接口适配。
+
+frozen模块由其真实frozen spec及绑定的python312.dll代码提供者标识；保留module属性原观测，将未执行的Lib/*.py镜像与执行代码区分。ZIP模块核真实zipimporter、archive、成员路径、spec.origin及冻结成员表；证书files持有物理archive原字节引用。普通文件模块仍核原始路径、cache和证据义务。
+
+原admit、validate_limits、controller、main、entered_main、Native、Bus、spawn、child_role及原R/O/I逻辑保留AST。证据Codec、Policy/Approval原字节、完整Hex与上下文字段保留。证书原批准门及8类默认null保持。来源逻辑组件可以核真实加载／绑定并分别报告其范围；完整证书的approved/closure等资格保持待证。

@@ -1,0 +1,177 @@
+"""Audit existing P13 methods in memory; no driver entry, ABI or Windows call."""
+from pathlib import Path
+from _sha2 import sha256
+import ast,json,os,sys,threading,types
+assert sys.version_info[:3]==(3,12,14)
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+P=Path(r'D:\毕业设计\auth-lifecycle')
+source=P/'tests/test_job_membership_native_qualification_zip_source_view_v13.py'
+raw=source.read_bytes()
+assert sha256(raw).hexdigest()=='bf3c8a8e4526ac73984fec5f70c7889f800e8bbddd24adacfc19b7fa4b449958'
+t=ast.parse(raw)
+def node(tree,n):return next(x for x in tree.body if getattr(x,'name',None)==n)
+helper=R/'G2_P13_RETURN_SLOT_MEMORY_REGRESSION_V1.py.txt'
+prefix=[]
+for n in ast.parse(helper.read_bytes()).body:
+    if isinstance(n,ast.Assign) and any(isinstance(x,ast.Name) and x.id=='rows' for x in n.targets):
+        break
+    prefix.append(n)
+ns={}
+exec(compile(ast.Module(body=prefix,type_ignores=[]),str(helper)+'#definitions-only','exec'),ns)
+state,Slot=ns['state'],ns['Slot']
+cn={'json':json}
+exec(compile(ast.Module(body=[node(t,'canonical')],type_ignores=[]),str(source)+'#canonical','exec'),cn)
+canonical=cn['canonical']
+def ref(p):
+    b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+def save(n,v):
+    b=json.dumps(v,ensure_ascii=False,indent=2).encode()+b'\n'
+    with (R/n).open('xb') as f:
+        assert f.write(b)==len(b);f.flush();os.fsync(f.fileno())
+class CountingLock:
+    def __init__(self):
+        self.inner=threading.RLock();self.enters=0;self.exits=0
+    def __enter__(self):
+        self.enters+=1;self.inner.acquire();return self
+    def __exit__(self,*args):
+        self.inner.release();self.exits+=1
+    def _is_owned(self):return self.inner._is_owned()
+U64=(1<<64)-1;U32=(1<<32)-1;N=200
+class BoxSlot(Slot):
+    @property
+    def result(self):return 0
+    last_error=U32
+    def snapshot(self):
+        if self.stage==1:return dict(stage=1,opcode=8)
+        return dict(stage=self.stage,opcode=8,return_kind=0,
+                    raw_return=0,last_error=U32,effect=3,handle_count=2,
+                    handle0=U64,handle1=U64-1,pid=U32,tid=U32,raw_transferred=0)
+api_names=ast.literal_eval(next(n.value for n in t.body if isinstance(n,ast.Assign)
+    and any(isinstance(x,ast.Name) and x.id=='PLATFORM_API_NAMES' for x in n.targets)))
+widest_name=max(api_names,key=len)
+clock=1.7976931348623157e308
+def pending(i,api='CreateProcessW',role='P'):
+    return dict(api=api,sequence=i,role=role,returned='UNKNOWN',read_handle=None,
+                cleanup=False,admitted_monotonic=clock,returned_monotonic='UNKNOWN')
+cases=[]
+for mode in ('INACTIVE_STAGE2','INACTIVE_STAGE0_STABLE','ACTIVE_FINAL_STAGE1','ACTIVE_FINAL_STAGE2'):
+    x=state();x.lock=CountingLock()
+    st=2 if mode.endswith('STAGE2') else 1 if mode.endswith('STAGE1') else 0
+    x.native_return_slots={i:BoxSlot(st) for i in range(1,N+1)}
+    x.pending={i:pending(i) for i in range(1,N+1)}
+    if mode.startswith('ACTIVE_'):x.active_native_calls=set(range(1,N+1))
+    first=x.recover_returned_slots()
+    final=x.recover_returned_slots(final=True)
+    combined=list(first)
+    for row in final:
+        if row not in combined:combined.append(row)
+    assert len(combined)==N
+    assert x.lock.enters==x.lock.exits
+    assert len(x.log)<=N
+    assert len({r['sequence'] for r in x.log})==len(x.log)
+    if mode=='INACTIVE_STAGE2':
+        assert len(first)==N and not final and len(x.log)==N and not x.pending
+    elif mode=='INACTIVE_STAGE0_STABLE':
+        assert len(first)==len(final)==N and not x.log and len(x.pending)==N
+    else:
+        assert not first and len(final)==N and not x.log and len(x.pending)==N
+    cases.append(dict(case=mode,slots=N,first_rows=len(first),final_rows=len(final),
+        retained_distinct_recovery_rows=len(combined),log_rows=len(x.log),
+        pending_rows=len(x.pending),lock_pairs=x.lock.enters,
+        recovery_list_canonical_bytes=len(canonical(combined)),
+        scope='Memory state box; number of such failures reachable in original controller remains separate'))
+normal=state();normal.lock=CountingLock()
+normal._abi=types.SimpleNamespace(Frame=Slot,invoke=lambda f,op,args:setattr(f,'stage',2))
+for i in range(104):
+    normal.call('ReadFile',7,b'x',1,0,None,read_handle=7)
+assert normal.lock.enters==normal.lock.exits==5*104
+assert len(normal.log)==104 and not normal.pending and not normal.active_native_calls
+# Width box: every integer and every list has a source-bounded field type.
+# This box deliberately allows combinations wider than an individual opcode.
+saved_box=dict(stage=2,opcode=40,return_kind=2,raw_return=U64,last_error=U32,
+               effect=3,handle_count=2,handle0=U64,handle1=U64,pid=U32,tid=U32,
+               raw_transferred=U32)
+recovery_boxes=[
+ dict(sequence=N,saved=saved_box,newly_adopted=[U64,U64],
+      argument_pins='RETAINED_FOR_ORIGINAL_FAILURE_EVIDENCE'),
+ dict(sequence=N,state='PYTHON_CALL_ACTIVE',saved=saved_box,ownership_recovery='DEFERRED'),
+ dict(sequence=N,state='NATIVE_PENDING',saved=saved_box)]
+widest_recovery=max(recovery_boxes,key=lambda r:len(canonical(r)))
+row_width=len(canonical(widest_recovery))
+recovery_list_box=2+N*row_width+max(0,N-1)
+recovered_record=dict(pending(N,widest_name,'H_s'),returned=U64,last_error=U32,
+    read_handle=U64,returned_monotonic='UNKNOWN_RECOVERED_AFTER_EXCEPTION',
+    abi_return_slot=saved_box,recovered_after_exception=True)
+native_record_width=len(canonical(recovered_record))
+native_log_box=2+N*native_record_width+N-1
+pending_map_box=2+sum(len(canonical(str(i)))+1+native_record_width for i in range(1,N+1))+N-1
+base_exit=dict(TERMINATION_REQUESTED=False,TERMINATION_API_RETURNED=False,
+    PROCESS_EXIT_OBSERVED=False,JOB_EMPTY_CONFIRMED=False,CLEANUP_CONFIRMED=False,
+    errors=[],abi_return_slot_recovery=[])
+raw_exit=canonical(base_exit)
+exit_with_recovery_upper=len(raw_exit)-2+recovery_list_box
+# A typed all-retained state is not evidence that the original schedule is reachable.
+candidate=json.loads((R/'G2_TIGHT_NATIVE_JOINT_RESOURCE_CANDIDATE_V7.json').read_bytes())
+exit_cap=candidate['artifact_caps']['EXIT_AND_CLEANUP.json']
+abi=P/'native/g2_platform_abi.c';ab=abi.read_text()
+assert 'InterlockedCompareExchange(&f->stage,1,0)' in ab
+assert ab.index('dispatch_native(f,&p);') < ab.index('Py_END_ALLOW_THREADS',ab.index('dispatch_native(f,&p);'))
+dispatch=ab[ab.index('static void dispatch_native'):ab.index('static PyObject *invoke')]
+assert 'InterlockedExchange(&f->stage,2);' in dispatch
+call=node(node(t,'Native'),'call')
+active_add=next(n.lineno for n in ast.walk(call) if isinstance(n,ast.Call)
+    and isinstance(n.func,ast.Attribute) and n.func.attr=='add'
+    and isinstance(n.func.value,ast.Attribute) and n.func.value.attr=='active_native_calls')
+invoke=next(n.lineno for n in ast.walk(call) if isinstance(n,ast.Call)
+    and isinstance(n.func,ast.Attribute) and n.func.attr=='invoke')
+assert active_add<invoke and isinstance(call.body[-1],ast.Try) and call.body[-1].finalbody
+result=dict(schema='g2-P13-return-slot-cardinality-format-and-sync-increment/1',
+ state='PASS_SOURCE_CAUSAL_CARDINALITY_AND_MEMORY_FORMAT_AUDIT; FULL_FAILURE_CAPACITY_OPEN',
+ source=ref(source),ABI_source=ref(abi),audit=ref(Path(__file__)),
+ cases=cases,
+ causal_proof=[
+ 'Each admitted sequence owns at most one Frame; idempotent log insertion uses the same private lock',
+ 'Active registration precedes invoke and is released in finally; recovery skips active sequences until final read-only snapshot',
+ 'The inspected invoke returns before dispatch only with stage0; completed dispatch sets stage2 before Python resumes',
+ 'Under this unchanged standard C flow an inactive frame has stable stage0 or stage2; inactive stage1 needs an additional fault/corruption premise',
+ 'Stage0 snapshots remain equal between the two sweeps; cleanup retains equal records once',
+ 'Inactive stage2 recovery is attempted once per sequence; active final snapshots contribute one row',
+ 'Therefore original two-sweep cleanup retains at most N distinct recovery rows under these source conditions'],
+ causal_conditions=['Same inspected ABI source loaded and unmodified',
+    'No third-party Frame mutation or unsupported native memory corruption',
+    'Both sweeps and equality checks complete; allocation failures continue INCOMPLETE/UNKNOWN'],
+ normal_method_observation=dict(calls=104,RLock_pairs=normal.lock.enters,
+    old_call_lock_pairs_per_success=2,new_call_lock_pairs_per_success=5,
+    added_pairs_per_success=3,no_lock_across_invoke=True),
+ conditional_increment=dict(N=N,successful_extra_lock_pairs_upper=3*N,
+    two_recovery_sweeps_extra_lock_pairs_upper=3*N,
+    combined_extra_lock_pairs_upper=6*N,
+    total_log_insertion_attempts_upper=2*N,
+    sequence_comparisons_upper=2*N*N,
+    actual_hidden_Windows_sync_calls='UNKNOWN; Python lock pairs are a separate dimension',
+    whole_wall_CPU_and_RSS_qualification=False),
+ serialized_type_boxes=dict(N=N,full_finite_nonnegative_clock_width=len(canonical(clock)),
+    Frame_snapshot_max_bytes=len(canonical(saved_box)),
+    recovery_row_max_bytes=row_width,recovery_list_upper_bytes=recovery_list_box,
+    recovered_native_record_max_bytes=native_record_width,
+    Native_log_upper_bytes=native_log_box,pending_map_upper_bytes=pending_map_box,
+    exit_base_plus_recovery_only_upper=exit_with_recovery_upper,
+    EXIT_candidate_cap=exit_cap,
+    coarse_exit_proof_gap=max(0,exit_with_recovery_upper-exit_cap),
+    exclusions='Other cleanup fields, errors/tracebacks, child summaries, context and repeat publication remain additional',
+    original_all_retained_schedule_reachability='UNKNOWN',
+    actual_formal_capacity_excess='UNKNOWN'),
+ conclusions=[
+ 'The standard causal flow supports N recovery rows, rather than an uncorrelated two-N sum',
+ 'The candidate16KiB EXIT slice is not certified by this N200 type-box envelope',
+ 'A path-specific retained-frame/error bound or revised unqualified artifact allocation is still required',
+ 'Existing complete raw fields and failed/UNKNOWN semantics are preserved'],
+ project_implementation_changes=0,original_P13_entry_runs=0,project_Native_calls=0,
+ Jobs_created=0,formal_Native_starts=0,formal_quota_consumed=0,
+ defaults=[None]*8,evidence_cap=2097152,source_cap=33554432,
+ full_G4=False,full_B_H=False,full_R1_R8=False,G2_GOAL_COMPLETED=False,
+ new_research_candidate_mechanisms=0,separation_claims=0)
+save('G2_P13_RECOVERY_CARDINALITY_AND_COST_ACTUAL_V1.json',result)
+print(json.dumps(dict(state=result['state'],cases=len(cases),max_recovery_rows=N,
+    recovery_list_box=recovery_list_box,exit_coarse_gap=max(0,exit_with_recovery_upper-exit_cap),
+    extra_lock_pairs_upper=6*N,formal_Native_starts=0)))

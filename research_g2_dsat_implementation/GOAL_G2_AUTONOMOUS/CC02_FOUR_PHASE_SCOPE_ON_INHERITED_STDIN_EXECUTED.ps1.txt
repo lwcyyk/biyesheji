@@ -1,0 +1,113 @@
+$ErrorActionPreference='Stop'
+$path=[IO.Path]::GetFullPath('CC02_FOUR_PHASE_SCOPE_ON_INHERITED_STDIN_ACTUAL_V1.json')
+if([IO.File]::Exists($path)){throw 'FIXTURE_ALREADY_RECORDED'}
+$api=@'
+using System;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class PublicStdinScope
+{
+    [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr GetStdHandle(int id);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern uint GetFileType(IntPtr handle);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetNamedPipeServerProcessId(IntPtr handle,out uint pid);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool ReadFile(IntPtr handle,byte[] data,uint amount,out uint read,IntPtr overlapped);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool WriteFile(IntPtr handle,byte[] data,uint amount,out uint wrote,IntPtr overlapped);
+    [DllImport("kernel32.dll",SetLastError=true)] public static extern uint GetProcessId(SafeProcessHandle process);
+    [DllImport("kernel32.dll",SetLastError=true)] public static extern uint WaitForSingleObject(SafeProcessHandle process,uint wait);
+    [DllImport("kernel32.dll",SetLastError=true)] public static extern bool GetProcessTimes(SafeProcessHandle process,out long born,out long end,out long kernel,out long user);
+    [DllImport("kernel32.dll",SetLastError=true)] public static extern bool GetExitCodeProcess(SafeProcessHandle process,out uint code);
+    public static byte[] Data()
+    {
+        byte[] d=new byte[48];
+        for(int i=0;i<d.Length;i++)d[i]=(byte)(i*37+19);
+        return d;
+    }
+    static bool Std(int channel,byte[] bytes)
+    {
+        uint wrote;
+        return WriteFile(GetStdHandle(channel),bytes,(uint)bytes.Length,out wrote,IntPtr.Zero)&&wrote==bytes.Length;
+    }
+    public static int Consume(uint creator)
+    {
+        var nativeIn=GetStdHandle(-10);
+        if(GetFileType(nativeIn)!=3)return 28;
+        uint peer;
+        if(!GetNamedPipeServerProcessId(nativeIn,out peer)) {
+            Console.WriteLine("SERVER_PID_ERROR="+Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture));
+            return 29;
+        }
+        if(peer!=creator)return 30;
+        var received=new byte[48];
+        uint got;
+        if(!ReadFile(nativeIn,received,(uint)received.Length,out got,IntPtr.Zero)||got!=received.Length)return 31;
+        var expected=Data();
+        for(int i=0;i<received.Length;i++)if(received[i]!=expected[i])return 32;
+        if(!Std(-11,new byte[]{0x49,0,0xf3,48})||!Std(-12,new byte[]{0x45,0,0xf2,48}))return 33;
+        return 0;
+    }
+}
+'@
+Add-Type -TypeDefinition $api -CompilerOptions '/langversion:5'
+$lf=[string][char]10
+$body='$ErrorActionPreference=''Stop'';$ProgressPreference=''SilentlyContinue'''+$lf+
+    'Add-Type -TypeDefinition @'+[char]39+$lf+$api+$lf+[char]39+'@'+$lf+
+    'exit [PublicStdinScope]::Consume([uint32]$env:CC02_PUBLIC_CREATOR)'
+$exe='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+$psi=[Diagnostics.ProcessStartInfo]::new($exe)
+$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;$psi.RedirectStandardInput=$true
+$psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true
+$psi.Environment['CC02_PUBLIC_CREATOR']=[string]$PID
+foreach($arg in '-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))){$psi.ArgumentList.Add($arg)}
+function Times($handle){
+    [long]$b=0;[long]$e=0;[long]$k=0;[long]$u=0
+    if(-not [PublicStdinScope]::GetProcessTimes($handle,[ref]$b,[ref]$e,[ref]$k,[ref]$u) -or $b -le 0){throw 'PUBLIC_BIRTH_UNCONFIRMED'}
+    [ordered]@{created=[string]$b;ended=[string]$e}
+}
+function Drain($pipe,[byte[]]$b,$began){
+    if(-not $began.Wait(2000)){throw 'STD_FIRST_READ_TIMEOUT'}
+    $n=$began.Result;$eof=$n -eq 0
+    while(-not $eof -and $n -lt $b.Length){
+        $it=$pipe.ReadAsync($b,$n,$b.Length-$n)
+        if(-not $it.Wait(2000)){throw 'STD_DRAIN_TIMEOUT'}
+        $n+=$it.Result;$eof=$it.Result -eq 0
+    }
+    if(-not $eof){throw 'STD_DRAIN_CAP'}
+    [ordered]@{bytes=$n;raw=[Convert]::ToHexString($b,0,$n);eof=$true}
+}
+$report=[ordered]@{schema='cc02-public-inherited-stdin-scope-v1';explicitPublicLaunches=0;scopeWrites=0;scopeRequestBytes=0;
+    actualFourPhaseStarts=0;credentialReads=0;protectedWrites=0;productionAuthorityProved=$false;issue=$null;pass=$false}
+$p=$null
+try{
+    $p=[Diagnostics.Process]::Start($psi);$report.explicitPublicLaunches=1
+    $h=$p.SafeHandle;$report.pid=[PublicStdinScope]::GetProcessId($h)
+    $birth=Times $h;$report.birth=$birth
+    $o=$p.StandardOutput.BaseStream;$e=$p.StandardError.BaseStream
+    $oBuffer=[byte[]]::new(1024);$eBuffer=[byte[]]::new(1024)
+    $ro=$o.ReadAsync($oBuffer,0,$oBuffer.Length);$re=$e.ReadAsync($eBuffer,0,$eBuffer.Length)
+    $frame=[PublicStdinScope]::Data()
+    $send=$p.StandardInput.BaseStream
+    $report.scopeWrites++;$report.scopeRequestBytes=$frame.Length
+    try{$send.Write($frame,0,$frame.Length);$report.scopeWriteReturned=$true}catch{$report.writeIssue=$_.Exception.GetBaseException().Message}
+    $p.StandardInput.Close()
+    $report.waited=[PublicStdinScope]::WaitForSingleObject($h,10000) -eq 0
+    if(-not $report.waited){throw 'CHILD_EXIT_UNKNOWN'}
+    $report.terminal=Times $h
+    [uint32]$exit=0
+    if(-not [PublicStdinScope]::GetExitCodeProcess($h,[ref]$exit)){throw 'EXIT_CODE_UNKNOWN'}
+    $report.exit=$exit
+    $report.stdout=Drain $o $oBuffer $ro
+    $report.stderr=Drain $e $eBuffer $re
+    $report.pass=$report.scopeWriteReturned -and $report.exit -eq 0 -and $report.pid -eq $p.Id -and
+      $report.terminal.created -ceq $birth.created -and [long]$report.terminal.ended -ge [long]$birth.created -and
+      $report.stdout.raw -ceq '4900F330' -and $report.stderr.raw -ceq '4500F230'
+}catch{$report.issue=$_.Exception.GetBaseException().Message}
+finally{
+    if($null -ne $p){$p.StandardInput.Close();if($report.waited){$p.Dispose()}}
+}
+$j=$report|ConvertTo-Json -Depth 10 -Compress
+$b=[Text.UTF8Encoding]::new($false).GetBytes($j+$lf)
+$f=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew)
+try{$f.Write($b,0,$b.Length);$f.Flush($true)}finally{$f.Dispose()}
+$j

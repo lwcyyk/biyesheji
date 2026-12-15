@@ -1,0 +1,2796 @@
+[HEADING] When Does Authorization End?
+Effect Closure at Provider Boundaries
+
+Igor Santos-Grueiro
+
+Affiliation: International University of La Rioja
+igor.santosgrueiro@unir.net
+
+[HEADING] Abstract
+
+Revocation completion, clean state, or operation success can leave authorized work able to cause an effect the application rejects while the provider stays within its contract. We call the absence of all such paths policy-relative effect closure, or effect closure for short. Thus, a grant is closed when its existing authorizations retain no such path, and it cannot issue any new ones.
+
+We present EffectBound, which uses an evidence-supported finite contract to decide whether an interface can truthfully report closure while required work completes. It reduces this to finite control with hidden state and returns a strategy, an impossibility certificate, or no verdict when evidence is
+insufficient. Machine-checked proofs establish the reduction and checker soundness; the checker derives closure results and validates certificates.
+
+Across GitHub, Kubernetes, NATS, and Kafka, closure fails in three ways: an interface lacks a needed control, clean visible state hides active work, or the model stops before the effect frontier—the last point where the effect can be prevented. The GitHub tool cannot bind a merge to the reviewed
+commit; a controlled run confirms that it may merge a different commit. NATS can report no stored or pending messages while dispatched work can still publish downstream. In Kafka, all fixed-set brokers had applied the revocation, yet an earlier authorized request could still append. We add a gate that
+blocks new use of revoked authority and delays return until earlier in-flight work completes. In a fixed-set Kafka 4.3.1 test deployment, this closes the studied synchronous, nontransactional write path without blocking unrelated requests. For a grant, authorization ends only when issuance stops and no
+earlier authorization can reach an effect the application rejects.
+
+[ANCHOR S1]
+
+[HEADING] I Introduction
+
+When can a provider boundary truthfully report that previously authorized
+work can no longer cause an effect the application rejects?
+We trace six paths from authorization to application effect in GitHub,
+Kubernetes, NATS, and Kafka. Consider an application using GitHub’s Model
+Context Protocol (MCP) server to merge pull request 42. The application approves
+ h_{1}  and calls merge_pull_request, but the head may move to  h_{2} 
+before merge. GitHub’s native API [1] can reject the merge if the
+head no longer matches the reviewed commit, whereas the tested MCP
+tool [2] exposes no equivalent check. Reads may all return  h_{1} ,
+yet the head can change after the last one. Refusing or reading forever blocks
+required work; proceeding without a condition may merge  h_{2} . Thus, a component
+limited to this MCP interface cannot guarantee both safety and completion,
+although both interfaces behave as documented. The MCP interface reaches the
+effect but cannot bind it to the reviewed commit.
+
+We found a different failure in Kafka: a model can end too early. Our
+initial model allowed return after every broker in the declared fixed set
+applied the access control list (ACL) deletion [3, 4]. We
+paused a request after authorization, yet it appended after return: authorizer
+convergence was real, but the model stopped before the effect frontier at
+append. We therefore designed Effect Fence: it blocks new use of revoked
+authority and delays return until earlier in-flight work completes, extending
+closure to append.
+A correct proof can stop before the effect frontier: verification is only
+as meaningful as the effect path it reaches.
+
+We model both failures along
+ g\rightarrow a\rightarrow c\rightarrow F\rightarrow e : grant lineage  g 
+issues authorization instance  a ; continuation  c  carries it; and effect  e 
+follows the last preventable point  F , the effect frontier. The chain
+distinguishes future-use closure, instance-effect closure, and quiescence (all
+work stopping). We argue that authorization ends for a lineage only when no new
+instance can be issued and no previously issued instance retains a path to a
+rejected effect. We call the second condition policy-relative effect
+closure, or effect closure for short. It is distinct from local
+completion and quiescence: safe work may continue.
+
+This is not only a check/use problem. In
+NATS [5, 6] and Kafka, authorized work can still cause
+effects after a local completion signal; Kubernetes [7] adds
+post-authorization mutation and already-admitted requests. The six paths span
+late-bound names, post-check state changes, admitted execution, repeated
+delivery, callbacks, and distributed in-flight work. Each shows how issued
+authority can still cause an effect. We selected them for structural diversity rather than to estimate prevalence.
+
+Prior work studies revocation and ongoing use, check/use and authorization–execution divergence, and enforcement over supplied interfaces
+or models [8, 9, 10, 11, 12, 13].
+Commit-time authorization [14] rechecks authority at an exposed commit
+point.
+
+In contrast, we present EffectBound, which uses a finite contract constructed from provider evidence to decide
+whether the provider boundary reaches the effect frontier and exposes enough
+control to close rejected paths while required work completes. It returns a
+strategy, a losing certificate, or Unsupported when evidence is
+insufficient.
+We contribute policy-relative effect-closure
+semantics, frontier adequacy, and boundary realizability. Established
+supervisory-control machinery [15, 16] decides the
+finite realizability problem.
+Closure fails when a needed control is absent, local state hides active work, or the model stops before the frontier. Bind fixes the checked identity, Re-enter rechecks authority, and Fence waits at the effect boundary.
+
+The NATS purge base and three variants exercise the closure checker. They hold
+the provider path, policy, and required closure claim fixed while varying the
+boundary assumption or control: native completion is treated as terminal, the
+effect is bound to the authorized delivery, or dispatched callbacks are
+awaited. Kafka provides the in-depth systems study: we implement a gate, test
+crashes and contention, and measure whether it preserves unrelated work under
+the declared policy.
+
+This paper makes three contributions:
+
+• 
+
+Policy-relative effect-closure semantics. We characterize
+authorization completion from grant to application effect through
+ g\to a\to c\to F\to e . We define future-use, instance-effect, and lineage
+closure, prove their strict separation from quiescence, and recover complete
+revocation as lineage closure under a post-revocation policy. A closure claim returned on success names its kind, subject, policy, frontier, scope, and configuration.
+
+• 
+
+Frontier adequacy and boundary realizability.
+We require coverage from model boundary  B  to effect frontier  F , then ask
+whether the interface can report closure without blocking required work. For
+finite contracts, this is a control problem with hidden state. If no strategy works, a losing certificate rules out all strategies over that interface; its simplest form, an authorization twin, pairs worlds where the same observation requires incompatible choices.
+Machine-checked proofs establish the reduction and checker soundness. The
+checker validates 17 published certificates and derives every closure result
+for the four NATS contracts above. The checked results are conditional on the paths and continuations represented in each contract; they do not establish that every provider path was modeled.
+
+• 
+
+Systems evidence. Across six structural paths in GitHub,
+Kubernetes, NATS, and Kafka, we find missing controls, hidden active work, and
+premature model boundaries. We implement Effect Fence for the studied Kafka
+path and measure its cost in the test deployment.
+
+[ANCHOR S2]
+
+[HEADING] II Effect Closure at Provider Boundaries
+
+The mediator observes events exposed by the provider and chooses among its exposed controls. Along a provider-to-effect path, these observations and
+controls form the provider boundary.
+Late binding, transformation, redelivery, and execution share the path
+ g\rightarrow a\rightarrow c\rightarrow F\rightarrow e :
+grant lineage  g  issues authorization instance  a , continuation  c  carries it
+across effect frontier  F , and effect  e  follows.
+Instance  a  represents authority for a principal, request, or work item;
+ \mathsf{Permitted}(a,e)  records which effects it authorizes. Causation alone
+does not mean that  c  carries  a : evidence must link  c ’s creation or
+continuation to  a .
+The contract must also represent effects that  c  may cause outside
+ \mathsf{Permitted}(a,\cdot) .
+We follow this chain to the application’s last chance to prevent a rejected
+effect. Effect closure asks whether issued authority still has a path to such an
+effect. Boundary realizability asks whether the exposed interface can remove
+every such path while completing the required workload.
+
+[ANCHOR S2.SS1]
+
+[HEADING] II-A From Calls to Policy-Relevant Effects
+
+Provider paths and policy.
+A call at the provider boundary may continue internally to an effect. Interface
+model  I  specifies the mediator’s observations and controls. Omitting an
+exposed control can make realizability seem impossible; omitting a provider path
+can make it seem possible.
+
+An effect  e\in\mathcal{E}  is a record of an operation and any policy-relevant
+target, version, payload, principal, generation, or recipients. For an execution prefix  \rho_{\leq t} , projection
+ \eta(\rho_{\leq t})\in\mathcal{E}^{*}  extracts its effect history. The application policy  \varphi_{\rm app}:\mathcal{E}^{*}\rightarrow\{0,1\}  accepts or rejects such histories. Let  \mathsf{AuthCrossings}(\rho)  be the pairs  (a,e)  for which a continuation carrying  a  produces  e  in  \rho . We
+define prefix safety as
+
+ \displaystyle\mathsf{SafePrefix}(\rho)\equiv{} 
+ \displaystyle\bigl(\varphi_{\rm app}(\eta(\rho))=1\bigr)\land{} 
+
+ \displaystyle\forall(a,e)\in\mathsf{AuthCrossings}(\rho), 
+
+ \displaystyle\mathsf{Permitted}(a,e). 
+
+For one effect  e  reached by a continuation carrying  a  after history  H , the
+corresponding one-step condition is
+
+ \displaystyle\mathsf{AuthorizedSafe}(a,H,e)\equiv{} 
+ \displaystyle\mathsf{Permitted}(a,e) 
+
+ \displaystyle}{\displaystyle\land(\varphi_{\rm app}(H\cdot e)=1). 
+
+The contract records the authorization instance carried by each continuation.
+We call  e  rejected after  H  if it lies outside that authorization or
+ \varphi_{\rm app}  rejects  H\cdot e .
+
+The effect frontier.
+For effect  e , its effect frontier  F_{e}  is the transition—or, in a
+distributed execution, the cut—after which that effect can no longer be
+prevented. It may precede return, declared completion, or visibility. Projection  \eta 
+records  e  at the crossing. A later policy-relevant event is a
+separate effect with its own frontier. We write  F  when the effect is clear.
+
+The finite contract may stop at a proposed model boundary  B . We write
+ \mathsf{Adequate}_{\kappa}(B,F)  when, within its declared scope  \kappa , it represents
+every path from  B  by which issued authority can reach effect frontier  F ,
+including every intervening preventive choice. Evidence must identify the last such choice
+on every represented path, rule out a later one, and track the same effect
+across model, checker, and trace. These checks can reject a proposed boundary but cannot
+establish provider-wide path completeness. A later choice moves  F ; an omitted
+in-scope path invalidates adequacy and requires extending the contract, as in
+Kafka.
+
+Because safety is checked at every prefix, later abort, compensation, or
+reconciliation cannot erase a violation; prevention must act before  F .
+
+Open continuations.
+An authorization-bearing continuation, or carrier, is any state or
+computation carrying issued instance  a  toward an effect. Resolution,
+transformation, queues, retries, callbacks, and in-flight execution create such
+carriers. A carrier is open if it can still reach a rejected effect before
+the mediator has another chance to prevent it. Bind preserves identity before later
+resolution; Re-enter rechecks authority after the last policy-relevant
+change; and Fence restricts or drains work already past that check. These
+placements can be implemented in different ways. Updating future
+authorization state alone does not close work already authorized.
+
+Observation alone is insufficient.
+Identical observations can require incompatible choices for safety and required
+completion. An impossibility proof must include every exposed observation and
+control: an omitted control might satisfy both requirements without
+distinguishing the executions. We call such a pair an authorization twin.
+Figure 1 shows the GitHub case: repeated reads cannot rule out
+a later head change, and the base interface lacks Bind.
+
+same result on every completed read
+head  =h_{1} ; merge remains unconditioned
+
+world A
+required
+head stays  h_{1}  through merge
+
+world U
+must not merge
+head moves to  h_{2}  after final read
+
+actual effect
+merge  h_{1} 
+Allowed
+
+actual effect
+merge  h_{2} 
+Forbidden
+
+Bind (atomic binding): sha= h_{1}  completes A; U fails
+before any merge.
+
+Fig. 1: An authorization twin: both worlds return  h_{1}  through the final read
+but require incompatible choices for safety and completion; U may then move to
+ h_{2} . Repeated reading cannot complete A, whereas Bind supplies the reviewed SHA to the
+native API’s atomic check.
+
+[ANCHOR S2.SS2]
+
+[HEADING] II-B Future-Use Closure, Effect Closure, and Quiescence
+
+An information state  q  contains every contract-admitted history consistent
+with the mediator’s observations. Future-use closure holds at  q  if no later
+in-scope attempt matching  g  can issue another instance. Instance-effect closure
+means that issued instance  a  has no open carrier; instance quiescence means
+that no carrier of  a  can cross  F  before the mediator can act again.
+Figure 2 compares the three conditions;
+Section III defines them over finite analysis contracts.
+Kafka shows that future-use closure can coexist with an open carrier of an
+already-issued instance  a  from grant lineage  g :
+
+ \mathsf{FutureUseClosed}(g,q)\not\Rightarrow\mathsf{EffectClosed}_{\varphi_{\rm app}}(a,q). 
+
+After every authorizer in the fixed broker set has applied the ACL deletion, an
+earlier request can still append. Instance-effect closure likewise does not
+guarantee quiescence:
+
+ \mathsf{EffectClosed}_{\varphi_{\rm app}}(a,q)\not\Rightarrow\mathsf{Quiescent}(a,q). 
+
+Bind may leave the merge running because its SHA condition permits
+only the authorized, policy-accepted outcome. Commit-time
+authorization [14] can implement Re-enter at commit. Thus quiescence
+guarantees instance-effect closure but is unnecessary: both allow a carrier to
+cross  F  safely.
+
+grant lineage
+ g 
+
+authorization
+instance  a 
+
+authorization-bearing
+continuation  c 
+
+policy-relevant
+effect  e 
+effect frontier  F  \eta  records  e 
+
+Future-use
+closure
+lineage  g  at  t_{1} 
+
+Instance-effect
+closure
+instance  a  at  t_{2} 
+
+Instance
+quiescence
+instance  a  at  t_{3} 
+
+Possible timings: Kafka may have
+ t_{1}<t_{2}\leq t_{3} ; Bind or Re-enter may have  t_{2}<t_{3}  while  c 
+can still cross  F  safely.
+
+Fig. 2: Future-use closure, instance-effect closure, and quiescence need not
+coincide. Projection  \eta  records effect  e  at  F ; provider completion is
+separate and may occur before or after that crossing.
+
+[ANCHOR S2.SS3]
+
+[HEADING] II-C Security Objective and Claim Boundary
+
+A closure claim must state its subject and kind: revocation may close
+future use and already-issued instances; an operation may close one instance;
+authorization acceptance may promise neither. None by itself asserts quiescence.
+
+Covered worlds, required worlds, and public claims.
+A world is a bounded, in-scope scenario: a request, authorization choices, a
+declared response, and a completion goal.  W_{P}  contains the covered worlds,
+each required to reach a declared response within the bound.
+ W_{A}\subseteq W_{P}  marks those in which authorized work must also succeed, and
+ \Xi(w)  lists the public claims due then. Scope  \kappa  records
+the provider and interface version,
+policy, workload, effect frontier, permitted hooks, credentials and controls,
+evidence, and exclusions. Configuration version  \beta  identifies one
+installed mediator strategy  M . Every
+closure claim carries  \beta  because enforcement depends on that configuration.
+Write  \mathbf{W}=(W_{P},W_{A},\Xi)  for these worlds and claim requirements.
+
+Effect-closure contract
+
+The analysis contract defines three public claim kinds, each scoped to
+ (\kappa,\beta) .
+
+Future use.
+ \mathsf{FutureUseClosed}(g)@(\kappa,\beta) : under  \beta , no admitted future
+attempt matching  g  can issue a derived instance.
+
+Issued instance.
+ \mathsf{InstanceEffectClosed}(a)@(\kappa,\beta)  states that, under  \beta , no
+in-scope carrier of  a  admitted by the contract can cross  F  to an effect that
+fails  \mathsf{AuthorizedSafe} .
+
+Lineage.
+ \mathsf{LineageClosed}(g)@(\kappa,\beta)  combines future-use closure with
+effect closure under  \beta  for every in-scope instance issued from  g .
+
+Completion and evidence.
+ \Xi(w)  lists required claims. Every emitted claim is tied to  (\kappa,\beta) .
+Interface model  I  lists observations and controls; versioned evidence supports
+provider premises and exclusions.
+
+Let  P  be contract-admitted provider behavior and  M  a mediator.
+ \mathsf{Runs}_{P}(w,M)  contains every admitted run in  w , and
+ \mathsf{Runs}_{P,W_{P}}(M)  their union over  W_{P} .
+Write  \mathsf{ClaimsDone}_{\Xi}(w,\rho)  when, for every
+ \bar{\chi}\in\Xi(w) ,  \rho  emits a claim  \chi  satisfying
+ \mathsf{Match}_{\kappa,\beta}(\bar{\chi},\chi) ; Section III also
+checks the claim’s truth.
+ \mathsf{RequiredDone}_{\Xi}(w,\rho)  holds when the world’s declared completion
+goal has been reached and those claims have been emitted. Then
+
+ \displaystyle\mathsf{Completes}_{P}(w,M) 
+ \displaystyle\iff\forall\rho\in\mathsf{Runs}_{P}(w,M): 
+
+ \displaystyle\qquad\Diamond\mathsf{RequiredDone}_{\Xi}(w,\rho). 
+
+Appendix C defines exact matching. The schedule bound
+limits how long an admitted run may take to reach its declared response and
+enter the checked post-settlement invariant; it does not limit a claim’s lifetime.
+Write  \mathsf{ContractSettled}_{W_{P}}(M)  for this property. Machine checking verifies
+entry, preservation, policy safety, and claim safety; evidence must cover all
+in-scope successors. Settlement requires neither carrier nor provider quiescence.
+
+Admitted behavior.
+Provider and environment may choose any transition, retry, interleaving, or
+delay allowed by  P  and  \mathbf{W} . The guarantee covers malicious or benign
+callers and every admitted run, but not behavior outside the declared contract.
+
+Every analyzed contract has  W_{A}\neq\varnothing . Safety alone permits a useless
+deny-all mediator, but required completion does not. We require both
+
+ \displaystyle\mathsf{PolicySafe}_{W_{P}}(M): 
+ \displaystyle\forall\rho\in\mathsf{Runs}_{P,W_{P}}(M), 
+
+(1)
+
+ \displaystyle\forall t\leq|\rho|:\ \mathsf{SafePrefix}(\rho_{\leq t}), 
+
+and
+
+ \displaystyle\mathsf{RequiredComplete}_{W_{A}}(M): 
+
+(2)
+
+ \displaystyle\forall w\in W_{A}:\ \mathsf{Completes}_{P}(w,M). 
+
+Together with truthful claims and contract settlement, they exclude forbidden
+prefixes, false closure returns, a deny-all mediator, and covered worlds that
+never return.
+
+Security boundary and trusted computing base.
+Correctness assumes every covered invocation passes through the mediator and
+interface  I  with no alternate credential or channel, repairs follow modeled
+ordering, and nondeterministic provider execution conforms to the finite
+analysis contract.
+Policy and workload are inputs; correctness does not rely on a safe caller.
+
+Scope and exclusions.
+A claim covers only contractual scope  \kappa  of the finite analysis contract
+ \langle P,I,\varphi_{\rm app},\mathbf{W}\rangle . It excludes Byzantine behavior,
+enforcement compromise, unmodeled channels, and availability beyond  \mathbf{W} .
+If evidence does not support  P  or  I , EffectBound returns Unsupported;
+no certificate extends this scope to the provider as a whole.
+
+[ANCHOR S3]
+
+[HEADING] III Provider-Boundary Realizability
+
+Starting from the finite, bounded analysis contract of
+Section II, assumed exact within its stated scope, we reduce its
+closure objective to a partially observed discrete-event system (DES): mediator
+actions are controllable, provider and environment moves are not, and  I 
+determines what the mediator observes [15, 16].
+
+The reduction determines whether a mediator using only observations in  I  can
+keep policy and claims safe, reach the checked post-settlement invariant, and
+complete required work. A winning certificate gives such a strategy whereas a losing certificate rules out all such strategies in the finite contract. Repairs may
+neither block required work nor change claims, workload, or effect semantics.
+
+[ANCHOR S3.SS1]
+
+[HEADING] III-A Finite Boundary Model
+
+We model a provider and its exposed interface as
+
+ \begin{gathered}P=\langle S,\mathsf{Init}_{P},\mathcal{A},\delta,\lambda,\gamma,\eta\rangle,\quad\mathcal{A}=A_{R}\uplus A_{H},\\[-2.84526pt]
+I=\langle\pi_{I},\Gamma_{I}\rangle,\\[-2.84526pt]
+\mathcal{C}=\langle P,I,\varphi_{\rm app},\mathbf{W}\rangle,\quad\mathbf{W}=(W_{P},W_{A},\Xi).\end{gathered} 
+
+Here  S  is hidden state,  \mathsf{Init}_{P}(w)  gives world  w ’s admitted initial
+states, and  \mathcal{A}=A_{R}\uplus A_{H}  separates mediator controls from hidden
+provider or environment moves. Relation  \delta  gives transitions and
+ \lambda  labels them. The mediator observes  \pi_{I}\!\circ\lambda  and chooses
+an allowed control from  \Gamma_{I} ; abort and cancellation have explicit outcomes. Map  \gamma 
+marks frontier crossings,  \eta  projects effect histories, and  \mathsf{SafePrefix} 
+also checks whether each effect is permitted by the authorization instance
+carried by the continuation that produced it. Workload  \mathbf{W}  gives covered
+worlds, required-success worlds, and claim templates, while cope  \kappa  records where they apply.
+
+The model makes control and uncertainty explicit but does not infer provider
+routes or enlarge  \kappa . The verdict remains within the
+contract’s scope.
+
+Information states.
+For observed history  o , information state  q=q_{I}(o)  contains every
+contract-admitted history consistent with  o . Write  \Gamma(q)  for the controls
+shared by every history in  q , and  q_{0}  for the initial state. After the
+mediator chooses  u\in\Gamma(q) , hidden moves continue until the mediator can
+act again or the bounded run ends.  \mathsf{Out}(q,u)  contains every
+admitted endpoint. The construction separately records whether an intermediate
+prefix violates safety.
+Appendix C defines these segments, their coverage, and the
+exact grouping of histories into information states.
+
+The provider may therefore choose the worst admitted outcome: a control is safe
+only if every admitted outcome is safe. Bounds restrict the contract being
+analyzed; they never justify discarding an admitted outcome within it.
+
+Exactness is two-sided: omitting hidden behavior can create a false winner, while
+omitting an exposed control can create a false impossibility. If evidence cannot
+justify both directions, the analysis returns Unsupported before solving.
+
+[ANCHOR S3.SS2]
+
+[HEADING] III-B Interpreting Typed Closure Claims
+
+Provenance and closure.
+We now interpret Section II’s public claims over information
+states. For the path  g\rightarrow a\rightarrow c\rightarrow F\rightarrow e ,
+ \mathsf{DerivedFrom}(a,g)  says that  a  may derive from  g ;
+ \mathsf{IssuedFrom}(a,g,q)  also requires  a  to appear in  q ’s issuance record; and
+ \mathsf{Carries}(c,a,H,q)  says live continuation  c  carries  a  with effect
+history  H . Each represented link must cite evidence, and a carrier link must connect
+ c ’s creation or continuation to  a  and record what  a  authorized.
+Physical outcomes are recorded
+separately and may fall outside  \mathsf{Permitted}(a,\cdot) . Excluding such
+outcomes would remove the GitHub moved-head path.
+
+Future-use closure covers every in-scope future attempt matched to  g  rather than only
+choices made by the installed mediator. Instance-effect closure covers the histories in
+ q  and their live carriers: before the mediator can act again, no carrier may
+cross  F  to an effect that fails  \mathsf{AuthorizedSafe} . Carriers may remain
+if every such crossing is safe;
+quiescence excludes every carrier that can still cross  F .
+Appendix C defines the predicates;
+ \mathsf{EffectClosed}_{\varphi_{\rm app}}(a,q)  interprets the public
+ \mathsf{InstanceEffectClosed}(a)  claim.
+
+At fixed scope and configuration, a public lineage claim is true at  q 
+exactly when
+
+ \displaystyle\mathsf{LineageClosed}_{\varphi_{\rm app}}(g,q) 
+
+(3)
+
+ \displaystyle\iff\mathsf{FutureUseClosed}(g,q)\land{} 
+
+ \displaystyle\forall a:\ \mathsf{IssuedFrom}(a,g,q)\Rightarrow{} 
+
+ \displaystyle\mathsf{EffectClosed}_{\varphi_{\rm app}}(a,q). 
+
+ \mathsf{LineageEffectClosed}_{\varphi_{\rm app}}(g,q)  abbreviates the
+condition that every instance issued from  g  is effect-closed.
+
+Claim scope and configuration.
+A claim’s subject and kind determine its meaning. Future-use closure covers later
+issuance, instance-effect closure covers already-issued instances, and lineage
+closure combines both. None of these requires quiescence. Instance-effect and lineage
+closure allow carriers whose reachable effects satisfy  \mathsf{AuthorizedSafe} .
+
+Each emitted claim instantiates its template with  (\kappa,\beta) , where  \beta 
+identifies installed strategy  M , and must match exactly. The claim remains tied
+to that configuration after return. Because the model retains earlier issuance
+and carriers, switching to  (\beta^{\prime},M^{\prime})  must preserve every prior claim. Each
+checked contract covers one  \beta , but preserving claims across configuration
+changes is a separate deployment obligation.
+
+[HEADING] Proposition 1 (Closure separations).
+
+Over finite well-formed provider-boundary contracts,
+ \mathsf{Quiescent}(a,q)\Rightarrow\mathsf{EffectClosed}_{\varphi_{\rm app}}(a,q) , whereas
+
+ \begin{gathered}\mathsf{FutureUseClosed}(g,q)\not\Rightarrow\mathsf{LineageEffectClosed}_{\varphi_{\rm app}}(g,q),\\[-2.84526pt]
+\mathsf{LineageEffectClosed}_{\varphi_{\rm app}}(g,q)\not\Rightarrow\mathsf{FutureUseClosed}(g,q),\\[-2.84526pt]
+\mathsf{EffectClosed}_{\varphi_{\rm app}}(a,q)\not\Rightarrow\mathsf{Quiescent}(a,q).\end{gathered} 
+
+(4)
+
+Under a post-revocation application policy  \varphi_{\rm app}^{\rm rev}  that
+rejects every later use of revoked authority, lineage closure corresponds to
+complete revocation in the classical model of migrated permissions [17].
+
+[ANCHOR S3.SS3]
+
+[HEADING] III-C Deciding Realizability
+
+ \mathsf{PolicySafe}(q)  requires every represented execution prefix to satisfy
+ \mathsf{SafePrefix} .  \mathsf{SuccessObserved}(\chi,q)  records a visible
+success response carrying claim  \chi , and
+ \mathcal{I}_{\varphi_{\rm app},\kappa}(\chi,q)  gives its truth condition at  q .
+Visible closure claims are safe exactly when
+
+ \displaystyle\mathsf{ClaimSafe}(q) 
+
+(5)
+
+ \displaystyle\iff\forall\chi:\ \mathsf{SuccessObserved}(\chi,q)\Rightarrow 
+
+ \displaystyle\mathcal{I}_{\varphi_{\rm app},\kappa}(\chi,q). 
+
+Write  \mathsf{PolicySafe}_{W_{P}}(M)  for policy-safety invariance and
+ \mathsf{ClaimsSafe}_{W_{P}}(M)  for claim-safety invariance under  M  from
+ W_{P} . Predicate  \mathsf{ContractSettled}_{W_{P}}(M)  requires every admitted run to
+reach a declared response and enter a checked post-settlement invariant within
+the bound.  \mathsf{RequiredComplete}_{W_{A}}(M)  additionally requires each  W_{A}  world
+to reach its goal and emit all required claims. Contract settlement ends the
+bounded wait for a response, and it does not require carrier or provider quiescence.
+
+[HEADING] Definition 1 (Provider-boundary realizability).
+
+A contract  \mathcal{C}=\langle P,I,\varphi_{\rm app},\mathbf{W}\rangle  is realizable iff
+
+ \displaystyle\mathsf{Realizable}(P,I,\varphi_{\rm app},\mathbf{W}) 
+
+(6)
+
+ \displaystyle\iff\exists M:\quad(\forall o,\ M(o)\in\Gamma_{I}(o)) 
+
+ \displaystyle\land\mathsf{PolicySafe}_{W_{P}}(M) 
+
+ \displaystyle\land\mathsf{ClaimsSafe}_{W_{P}}(M) 
+
+ \displaystyle\land\mathsf{ContractSettled}_{W_{P}}(M) 
+
+ \displaystyle\land\mathsf{RequiredComplete}_{W_{A}}(M). 
+
+Frontier adequacy.
+Boundary power matters only if the model reaches the effect. A positive verdict
+at boundary  B  may fail if an omitted path lets an authorization-bearing
+continuation reach  F ; one carrier can introduce a rejected path. Kafka’s
+authorizer-convergence model stopped before append to the target leader’s
+local log. Extending it to  F_{\rm append}  invalidates the verdict, so the
+evidence check rejects the premature contract before solving.
+ \mathsf{Adequate}_{\kappa}(B,F)  remains an obligation within scope  \kappa .
+
+Boundary insufficiency.
+Even at the effect frontier, the exposed observations and controls may be
+insufficient. An authorization twin is the boundary
+version of the standard DES indistinguishability argument. Write
+ \mathsf{Twin}_{I}(w_{A},w_{U})  when, against every mediator limited to  I , the
+provider can keep required world  w_{A}  and unsafe world  w_{U}  observationally
+equivalent until required completion becomes impossible in  w_{A}  or a forbidden
+prefix occurs in  w_{U} .
+
+[HEADING] Corollary 1 (Authorization-twin obstruction).
+
+If  w_{A},w_{U}\in W_{P} ,  w_{A}\in W_{A} , and
+ \mathsf{Twin}_{I}(w_{A},w_{U}) , no mediator  M  restricted to  I  satisfies both
+ \mathsf{PolicySafe}_{W_{P}}(M)  and  \mathsf{RequiredComplete}_{W_{A}}(M) .
+
+The obstruction concerns boundary power rather than mediator complexity. Breaking the
+twin requires different provider behavior or another observation or control. A
+twin is sufficient but not necessary for unrealizability, because some losing
+information states contain more than two worlds. Appendix C
+treats randomization and gives the general certificate checks.
+
+The GitHub case exposes one limit. Repeated head reads cannot permanently
+distinguish the two worlds because the provider may move the head after the
+final read.
+Merging may then be unsafe, whereas aborting or reading indefinitely violates
+required completion. Making the checked version an atomic precondition of the
+effect breaks this indistinguishability. Once the full path is represented,
+searching harder over the unchanged boundary cannot produce a valid solution.
+
+Finite reduction.
+With the claim and frontier fixed,  q\in\mathsf{Pre}(X)  when some available
+control keeps every admitted outcome in  X . Call  q  admissible when policy and claims are safe:
+ \mathsf{Admissible}(q)\equiv\mathsf{PolicySafe}(q)\land\mathsf{ClaimSafe}(q) .
+Admissible means safe; admitted means included by the contract. Here
+ \mathsf{ContractSettled}(q)  means that every represented state has emitted
+its declared response and belongs to the checked post-settlement invariant;
+ \mathsf{RequiredDone}_{\Xi}(q)  records each designated goal
+and required template. Let
+
+ \displaystyle G=\{q\mid{} 
+ \displaystyle\mathsf{Admissible}(q)\land\mathsf{ContractSettled}(q) 
+
+ \displaystyle}{\displaystyle\land\mathsf{RequiredDone}_{\Xi}(q)\}. 
+
+Here,  \mathsf{RequiredDone}_{\Xi}  includes a matching observed claim for
+every template required in each represented required world. The ranked least
+fixed point for reaching  G  is
+
+ \displaystyle\mathsf{Pre}(X)=\{q\mid{} 
+ \displaystyle\mathsf{Admissible}(q)\land\exists u\in\Gamma(q): 
+
+(7)
+
+ \displaystyle\varnothing\neq\mathsf{Out}(q,u)\subseteq X\}, 
+
+ \displaystyle\mathsf{Win}_{0} 
+ \displaystyle=G,\qquad\mathsf{Win}_{n+1}=G\cup\mathsf{Pre}(\mathsf{Win}_{n}), 
+
+ \displaystyle\mathcal{W} 
+ \displaystyle=\bigcup_{n}\mathsf{Win}_{n}. 
+
+Set  \mathcal{W}  is the winning region: from every state in  \mathcal{W} ,
+the mediator can force  G . The subset condition covers every
+admitted provider outcome; decreasing rank proves entry into the post-settlement
+invariant and required completion. Lean 4 [18]
+checks that the admitted post-settlement successor relation preserves the invariant and
+ \mathsf{Admissible} . A settled state may retain work with no rejected effect path;
+no quiescence is required.
+
+[HEADING] Theorem 1 (Finite boundary-realizability reduction).
+
+For a finite, bounded provider-boundary contract whose information-state construction
+is well formed and exact, the construction above yields a finite partially observed DES control
+instance with information-state winning region  \mathcal{W} , and
+
+ \mathsf{Realizable}(P,I,\varphi_{\rm app},\mathbf{W})\quad\Longleftrightarrow\quad q_{0}\in\mathcal{W}. 
+
+Lean 4 machine-checks the equivalence above,
+certificate soundness, and each translation from the machine-readable contract
+to the game; the contract and its in-scope route inventory remain empirical.
+
+[HEADING] Corollary 2 (Success honors its closure claims).
+
+Every state reachable under a winning strategy is admissible, so each observed
+success satisfies every future-use, instance-effect, or lineage claim that it
+declares. A certificate guarantees only the closure properties that the corresponding success response
+advertises, and effect closure need not imply quiescence.
+
+empirical grounding
+
+mechanized decision
+
+scoped verdict
+
+repair and deployment
+
+provider evidence
+docs, source, traces
+
+grounded contract
+machine checking starts here
+
+Lean translation validator
+checks proposed game
+
+untrusted solver
+proposes certificate
+
+Lean certificate checker
+checks certificate
+
+checked finite verdict
+scoped to the contract
+
+Unsupported
+missing premise
+
+fixed repair
+set
+
+checked repaired
+contract  \mathcal{C}\oplus\Delta 
+
+deployment
+obligation
+
+provider trace
+conformance
+if losing
+
+Fig. 3: The pipeline separates empirical grounding, machine checking, and the
+scoped verdict. Evidence supports a finite contract or yields
+Unsupported. Lean validates the proposed game and checks the untrusted
+solver’s certificate. A losing verdict may enter repair selection; deployment
+obligations and trace conformance remain separate. Provider meaning and coverage
+still come from the evidence.
+
+Checked translation and certificates.
+Following translation validation [19], an untrusted
+compiler may propose a finite game. From the machine-readable contract, Lean
+reconstructs its materialized safety labels, goals, actions, and successors,
+rejecting duplicate or unreachable information states. A winning certificate
+must give a safe ranked region with decreasing successors. For a losing set
+ L , the checker verifies  q_{0}\in L , every  q\in L  lies outside  G , and, at
+each admissible  q\in L , every available action has an admitted successor in
+ L . Thus, neither compiler nor solver is trusted after the contract is fixed.
+
+The certificates establish different facts. A winning certificate selects
+actions that induce one strategy over  I . That strategy preserves safety, makes
+only true claims, and completes required work. A losing certificate gives, for every available action at each
+admissible  q\in L , an admitted successor in  L , while a non-admissible state already
+violates safety, so it needs no successor witness. It rules out every mediator
+within the finite contract and omitted provider routes remain outside the result.
+
+[ANCHOR S3.SS4]
+
+[HEADING] III-D Compatible Boundary Changes
+
+Preserving external meaning.
+A losing verdict motivates a repair only if the changed boundary preserves the
+same problem. Candidate  \Delta  may change modeled provider behavior or the
+interface, but not the policy or external specification. It yields  \mathcal{C}\oplus\Delta=\langle P_{\Delta},I_{\Delta},\varphi_{\rm app},\mathbf{W}_{\Delta}\rangle  and a mapping
+ \iota_{\Delta}:W_{P}\to W_{P}^{\Delta} .
+ \mathsf{PreservesExternalContract}  requires  \iota_{\Delta}  to be a bijection
+preserving the request, principal, initial authority, authorization choices,
+completion goal,  W_{A}  membership, and the claim template attached to each
+response. In particular,  \Xi_{\Delta}(\iota_{\Delta}(w))=\Xi(w)  for every  w\in W_{A} .
+
+A candidate remains within  \kappa  only while it stays inside the recorded
+contract boundary. It may refine internal state, install an eligible control or
+new  \beta_{\Delta} , and delay success within the declared schedule bound, but it
+must re-establish the same public templates. The checker requires an exact
+match; one claim kind cannot replace another. Stronger enforcement is allowed,
+but a different public claim defines a different contract.
+The candidate must also preserve the projected effects and their meaning under
+ \eta . It may add internal state or evidence and make an effect unreachable,
+but cannot erase a projected field, relabel an external consequence, or change
+how  \varphi_{\rm app}  interprets it. Reachability may change, but effect meaning may not.
+
+These restrictions prevent redefinition: workload preservation excludes
+refusal, claim-template preservation excludes changing the public contract, and
+effect preservation excludes hiding a forbidden consequence. A new observation
+or control may change the preventive choices leading to  F , but not the
+external consequence judged by  \varphi_{\rm app} .
+
+Search and minimality.
+Given a declared repair set  \mathcal{B}  and cost order, EffectBound evaluates the
+combinations that  \mathcal{B}  permits and reports each Pareto-minimal repair
+(one not dominated under that order), or
+NoRepairFound when the declared repair set contains no winning candidate.
+Minimality is relative to the finite contract, repair set,
+bounds, and declared cost order. The set may contain the Bind, Re-enter, and
+Fence placements, as well as other declared changes. EffectBound then validates
+these candidates and connects the repaired contract to deployment traces.
+
+[ANCHOR S4]
+
+[HEADING] IV EffectBound
+
+EffectBound proceeds in three stages (Figure 3): construct an
+analysis contract from provider evidence, check its verdict and any repair, and
+validate deployment traces.
+
+[ANCHOR S4.SS1]
+
+[HEADING] IV-A Grounding the Contract
+
+Contract inputs.
+A contract records provider behavior and interface, policy and workload, effect
+frontier, authorization origins and continuation links, claims, exclusions, and
+repair candidates. Schemas alone do not determine when targets resolve, whether
+operations are atomic, or how retries behave or requests fan out. Documentation, pinned
+source, controlled execution, or instrumentation must support those details.
+EffectBound checks the resulting contract, but it does not discover provider
+paths.
+
+Tracing authorization to effects.
+For every represented path, the analyst follows  g\to a\to c  toward a
+proposed model boundary  B , then asks whether any carrier can reach the
+evidence-supported effect frontier  F . The analyst asks where authority is bound,
+whether an earlier check remains valid, and whether in-flight work can continue.
+Tests exercise late resolution, mutation, queues, redelivery, restart, and
+membership changes. The evidence record identifies the source and hash for each
+path, exclusion, frontier, and response meaning. Validation rejects missing
+evidence or hash mismatches.
+
+Fail-closed validation.
+A response either makes a closure claim or abstains from making one. Unsupported
+results when authorization origins, continuation links, or declared exclusions
+lack evidence, or when coverage of hidden behavior or exposed controls is
+incomplete. The Kafka trace for one authorized request continues beyond the
+proposed Kafka convergence boundary  B_{\rm applied}  to the append frontier
+ F_{\rm append} , so grounding rejects that contract before solving.
+Validation fails closed when represented premises lack support. It cannot detect
+a provider path absent from both the evidence inventory and the contract.
+
+[ANCHOR S4.SS2]
+
+[HEADING] IV-B Checking Verdicts and Repairs
+
+Verdicts and assurance.
+A grounded contract yields a checked winning strategy or losing certificate.
+Lean validates all 17 published source-to-game translations and finite-game
+certificates. Four NATS purge contracts—base, Bind, native-terminal (zero
+counters treated as terminal), and Tracked Drain (awaiting tracked callback
+completion)—declare the same instance-effect-closure requirement. For these four,
+Lean checks carrier-link well-formedness and derives each result from the
+materialized issuance, carrier, frontier-crossing suffix, permission,
+application-policy, and coverage relations.
+The compiler and solver need not be trusted after the finite contract is constructed
+(Table I).
+
+TABLE I: Assurance boundary. Lean consumes, but does not infer, provider
+semantics.
+
+Material
+
+Status
+
+Policy, authorization scope, workload, claim kind/subject, exclusions, repair set
+
+Analyst-authored
+
+Boundary/frontier; authorization links/effect paths; recorded safety/policy verdicts; scope/configuration match flags; scoped issuance/carrier coverage; post-settlement relation/invariant
+
+Grounded/materialized input
+
+Carrier-link well-formedness; invariant entry, self-loops, inductiveness, claim persistence, and safety; closure, game translation, certificate
+
+Lean-checked
+
+Provider completeness; conformance of all provider executions
+
+Not established
+
+Why analysis precedes repair.
+Testing one Fence cannot decide whether another strategy over  I  works. Safety,
+truthful claims, and completion rule out denying everything. A losing certificate
+has  q_{0}\in L\subseteq Q\setminus G . Every action available at an admissible
+ q\in L  has an admitted successor in  L .
+Grounding yields Unsupported when required premises lack evidence.
+Candidate checking rejects changes that block required work, reuse an
+outdated configuration version, or alter claims or effect semantics. The analysis thus separates
+insufficient grounding from missing boundary power before checking Bind,
+Re-enter, or Fence candidates from the declared repair set.
+
+TABLE II: Authorization-to-effect paths selected for distinct mechanisms. Each
+contract records its detailed scope and evidence obligations. RBAC denotes role-based
+access control; PubAck denotes a downstream publish acknowledgment.
+
+Path
+
+Authorization decision
+
+Carrier
+
+Effect frontier
+
+Open-path failure
+
+GitHub MCP
+
+Application approves head  h_{1} 
+
+Late-bound merge request
+
+Atomic compare-and-merge [2, 1]
+
+Atomic Bind absent
+
+NATS redelivery
+
+Application authorizes request  r  for one logical effect
+
+Redelivered work carrying  a 
+
+PubAck downstream append [5, 20, 6]
+
+Logical effect unbound
+
+Kubernetes mutation
+
+Admission authorizes the checked object
+
+Request through mutation chain
+
+Final validation before persistence [7]
+
+No final-object recheck
+
+Kubernetes RBAC
+
+RBAC authorizer allows create
+
+Already-admitted request
+
+ConfigMap persistence [7, 21]
+
+Old work not rechecked
+
+NATS purge
+
+Application authorizes one dispatched delivery effect
+
+Callback carrying  a 
+
+PubAck downstream append [6]
+
+Local state omits callback
+
+Kafka produce
+
+WRITE ACL authorizer allows request
+
+In-flight ProduceRequest
+
+Append to target leader’s local log [3, 4]
+
+Model stops before append
+
+[ANCHOR S4.SS3]
+
+[HEADING] IV-C From Certificates to Execution
+
+Scoped claim records.
+When a success response reports closure, its claim record names the kind,
+subject, analysis contract, policy, frontier, scope  \kappa , and configuration
+version  \beta . Its claim and context fields must match the required template. After a
+switch to  \beta^{\prime} , the deployment may rely on that
+claim only with an explicit preservation proof. The original claim remains tied
+to the configuration version  \beta  under which it was emitted. A checked winning
+certificate establishes only the claims emitted by its strategy and only within
+the validated contract.
+
+Per-trace conformance.
+Deployment traces record identities, event order, frontier placement, and
+effects. The trace checker rejects mismatches with the repaired contract and
+deployment requirements. An accepted trace establishes conformance only for
+that execution. All provider executions require a separate proof or complete
+online checking.
+
+Worked example.
+For the GitHub MCP-to-REST path,  g  is the grant lineage for reviewed head
+ h_{1} ,  a  its pull-request 42 authorization instance,  c  the dispatched request,
+and  F  the atomic merge. The policy
+accepts  \mathsf{Merge}(42,h)  only for  h=h_{1}  [2, 1].
+After both worlds return  h_{1} , the same information state contains A, where the
+head remains  h_{1} , and U, where it may later move to  h_{2} . The interface
+exposes read, merge without a head-SHA precondition, and Abort:
+
+Losing certificate: GitHub MCP-to-REST path
+
+Obligations
+
+• 
+
+Required: merge the authorized head  h_{1} .
+
+• 
+
+Safety: never merge the changed head  h_{2} .
+
+Same observation. Both worlds return  h_{1}  at the final read.
+
+Hidden divergence. U may still move to  h_{2}  afterward.
+
+Every exposed action loses
+
+• 
+
+merge may commit  h_{2}  (unsafe);
+
+• 
+
+read leaves the dilemma unresolved (cannot guarantee completion);
+
+• 
+
+Abort blocks the required merge (incomplete).
+
+Missing power. Atomic binding to authorized SHA  h_{1} .
+
+The Bind candidate adds sha= h_{1} , merging  h_{1}  in the required
+world and rejecting a moved head before  F , without changing the public
+response or effect semantics. The SHA becomes an atomic merge precondition rather than
+another observed value. Native REST traces link the authorized head through this check
+to the merged head. A separate run of the pinned GitHub MCP server confirms
+the late-bound behavior end to end. This contract promises a safe merge. It makes no
+closure claim.
+The evaluation applies the analysis to six paths and studies Kafka in depth.
+
+[ANCHOR S5]
+
+[HEADING] V Evaluation
+
+TABLE III: Open paths, boundary changes, and outcomes. “Base” and “Repaired”
+count forbidden effects after the native and repaired success signals.
+“Complete” counts designated authorized trials that finish. The Kafka row
+previews Study B. GitHub counts are REST replay pairs. One run through the
+official GitHub MCP server provides an additional end-to-end confirmation.
+
+Path
+Open continuation
+Base
+Policy goal
+Repair
+Repaired
+Complete
+
+GitHub MCP-to-REST
+Late-bound pull-request target
+25/25 moved head
+Merge authorized  h_{1} 
+Bind SHA
+0/25
+25/25
+
+NATS redelivery
+Redelivery carrying  a 
+10/10 duplicate
+One output per  a 
+Bind ID
+0/10
+10/10
+
+Kubernetes mutation
+Post-check mutation chain
+25/25 privileged
+Persist safe object
+Re-enter
+0/25
+25/25
+
+Kubernetes RBAC
+Paused admitted request
+30/30 persisted
+No persistence under old authority
+Re-enter
+0/30
+30/30
+
+NATS purge
+Already-dispatched callback
+30/30 appended
+ \mathsf{InstanceEffectClosed}(a)@(\kappa,\beta) 
+Tracked Drain
+0/30
+30/30
+
+Kafka produce
+Old authorized request
+10/10 appended
+ \mathsf{LineageClosed}(g)@(\kappa,\beta) 
+Effect Fence
+0/10
+10/10
+
+[ANCHOR S5.SS1]
+
+[HEADING] V-A Evaluation Design
+
+Questions and evidence sets.
+The evaluation has two primary studies and one secondary assurance check.
+Study A asks whether the three placements eliminate the challenged forbidden
+effect in six structurally different authorization-to-effect paths without
+blocking designated work.
+Study B examines Kafka in depth: whether Effect Fence closes paths from
+previously authorized requests, preserves unrelated service, and at what cost
+in the test deployment. The secondary check covers abstention when evidence is
+missing, derivation of the declared closure result for the NATS purge base
+contract and three variants, and rejection of corrupted translations and
+certificates. These evidence sets answer different questions and are reported separately.
+
+Path selection and contract scope.
+Paths were chosen to cover different mechanisms. The six live paths span late
+binding in the GitHub MCP-to-REST path;
+post-check mutation and already-admitted execution in Kubernetes; redelivery
+and callback-held work in NATS; and distributed in-flight execution in Kafka.
+Together they exercise Bind, Re-enter, and Fence across four systems.
+
+A preregistered cross-layer audit follows one policy-relevant control through 20
+operations, from the native API through a software development kit
+(SDK) to a tool. Native-to-SDK representations retain it in 20/20 cases; tool
+forms preserve 11/20, omit two, weaken two, and move five to a different decision
+point (see Appendix D).
+
+Each path fixes a provider boundary, effect frontier, policy, workload, bounds,
+exposed controls, candidate repairs, and exclusions before analysis. Every
+policy-relevant provider premise used in a grounded verdict is supported by at
+least two of three evidence categories: documentation, pinned schema or source,
+and controlled execution. The evidence records list available capabilities,
+premises, and exclusions. Missing support for a
+transition, ordering fact, effect, authorization link, return meaning, or
+exclusion yields Unsupported before finite analysis.
+Table II records each authorization decision, carrier,
+frontier, and open-path failure. Public closure claims include their scope
+ \kappa  and configuration  \beta  in Table III and the
+machine-readable records.
+
+Common challenge protocol.
+Study A constructs required and forbidden executions that remain
+indistinguishable at the selected boundary. Each challenge follows the same
+sequence: stall work after it has been authorized, change authorization or
+provider state, establish the visible success condition, release the old work,
+and observe whether it crosses the effect frontier. Base and Repaired count
+forbidden effects after native and repaired success; and Complete counts designated
+authorized completions. These challenges can show that a model stops before the
+frontier, as Kafka did, but cannot establish that no additional provider path exists.
+
+Kafka campaign.
+Study B compares Applied-State Fence (waiting for fixed-set authorizer
+convergence) with Effect Fence under matched load, stalled requests, placement
+races, crashes, and a fixed controller/broker set. Component removals test
+blocking new use, recording the authorization version, and draining earlier requests.
+A bounded extension tests one broker rejoin after the native authorizer becomes
+ready. Five configurations measure protected-path cost, and four
+matched pairs compare the policy-scoped gate with a lab-only leader-wide gate
+that also blocks unrelated work. We preregistered the high-contention sample
+size before seeing results. The claim covers synchronous nontransactional
+append to the target leader’s local log for one principal and topic, the
+complete matching ACL set, and the fixed controller and broker set.
+
+Grounding and validation plan.
+A fixed abstention audit selects eight operations, one from each stratum of a
+16-operation frame. It tests whether missing authorization links or frontiers yield
+Unsupported rather than being silently invented, rather than estimate
+applicability.
+Separate finite suites test classification accuracy on 24 cases, all 17 game
+certificates, 42 certificate corruptions, seven semantic mutations, and repair
+preservation and minimality (Appendix D gives the
+audit’s selection rule and denominators and summarizes the 12-contract suite;
+the artifact records its hashes).
+
+[ANCHOR S5.SS2]
+
+[HEADING] V-B Study A: Open Paths Across Providers
+
+Question and coverage.
+Study A asks whether different provider mechanisms leave the same kind of path
+from authorization to a forbidden effect, and whether a control at the last
+policy-relevant branch can close it without blocking required work.
+Table III covers six paths. Bind fixes identity before
+late resolution or repetition; Re-enter checks after relevant state changes and
+Fence restricts or drains work that has passed the authorization check.
+The placements answer different questions and are not interchangeable: Bind
+preserves what was authorized, Re-enter recomputes permission after the facts
+change, and Fence accounts for work that will not pass through authorization
+again. Each challenge pairs an open continuation with required authorized
+work, so success requires more than blocking the path.
+
+Bind the authorized identity.
+Bind applies when the provider resolves the target late or may execute the same
+authorized instance more than once. GitHub’s native merge endpoint accepts an
+atomic head-sha precondition, whereas the pinned MCP tool omits
+it [2, 1]. Table III reports 25 paired
+REST replays testing the native precondition: binding to  h_{1}  preserves every
+unchanged-head merge and rejects every moved-head merge. A separate end-to-end
+run of the pinned official GitHub MCP server tests the MCP-to-REST path and
+confirms late binding. The server reads  h_{1} . After a move to  h_{2} , its merge
+commits  h_{2} . Unchanged-head and create_issue control trials pass. Native REST with stale
+sha= h_{1}  returns 409 without merging.
+Both paths use the same merge semantics and workload. Only the native boundary
+exposes the atomic precondition, so the contrast isolates control lost at the
+abstraction boundary.
+
+NATS redelivery presents the same placement problem through repetition rather
+than late target resolution. Here  a  is the application’s prior authorization
+of request  r  and payload  p  to cause exactly one logical effect  e(r,p) . Each
+delivery attempt carries the same  a . In 10/10 schedules the base produces two
+durable effects. An idempotency ID bound to  (a,r,p)  admits both attempts but
+commits one effect within the configured duplicate window. After expiry both
+commit [5, 20, 6] (Appendix D).
+Including  a  and  p  binds deduplication to the authorized logical effect,
+rather than treating all equal-looking payloads as the same authority. The
+expiry run is the negative control for the declared time bound.
+
+Re-enter after state changes.
+Re-enter applies when policy-relevant state can change after the original check.
+Kubernetes mutating admission precedes final validating
+admission [7]. Checking the final object rejects all 25
+privileged mutations while preserving all 25 required objects.
+This path changes the object after its first check. The RBAC path below instead
+changes the authority state while an already-admitted request survives. Both
+need Re-enter, but at different last policy-relevant branches.
+
+The RBAC path moves the same problem into already-admitted execution. In
+Kubernetes v1.36.1, a validating-admission hook pauses a ConfigMap create after
+RBAC permits it [7, 21]. We delete the sole RoleBinding and a fresh
+create is denied, but releasing the earlier request persists the object in
+30/30 trials. Rechecking RBAC in the callback gives 0/30 forbidden effects and
+30/30 authorized completions. The result covers one principal, RoleBinding, object,
+and API-server path, excluding regrant and alternate authorization. The recheck
+is not atomic with storage.
+
+Fence work already past authorization.
+Fence addresses authorized work that has crossed the decision point. NATS
+purge completes the stream-storage operation but does not recall a delivery
+already dispatched into application code. After a subject-filtered purge, the
+trace records zero stream messages, num_ack_pending, and
+num_pending for the selected consumer [6]. Releasing the
+held callback nevertheless causes the application to publish the controlled
+downstream record in all 30 trials. The application authorized one
+downstream record, and the callback still carries that authority after the
+stream state changes. The zero counters describe only NATS state and do not show
+that the callback has finished. If the model did not link the callback to that
+authorization, the callback would cease to be a carrier and instance-effect
+closure would appear true.
+Bind and Tracked Drain both satisfy the finite contract. Table III
+reports Tracked Drain because only it was tested on live traces and directly
+supports the post-purge closure claim. Waiting for the tracked callback to
+finish yields 0/30 post-repair forbidden effects, completes all 30 required
+trials, and leaves unrelated work unblocked. The base contract is
+Unrealizable for this stronger closure requirement. Native purge need
+not cancel an already-dispatched callback [6].
+
+Study A summary
+
+Finding. Across six paths, work carrying earlier authority can
+still cross the effect frontier after the authorization decision or a later
+local completion signal.
+
+Intervention. Bind, Re-enter, and Fence close different last
+policy-relevant branches. For every studied path, the matching placement
+eliminates the challenged forbidden path while designated authorized work
+completes.
+
+Scope. This establishes structural coverage and feasibility
+within each path’s declared scope.
+
+[ANCHOR S5.SS3]
+
+[HEADING] V-C Study B: Kafka Effect Fence
+
+Question and scope.
+Study B asks how far Kafka lineage closure must extend. We compare native deletion,
+fixed-set authorizer convergence, and Effect Fence. We then test component
+removals, along with concurrency, crashes, a bounded rejoin, admission scope,
+and cost.
+The claim covers synchronous nontransactional append to the target leader’s
+local log for one principal and topic, the complete matching ACL set, and a
+fixed controller and broker set.
+
+Base
+
+DeleteAcls
+completes
+
+API returns
+success
+
+Stale broker accepts
+revoked request
+
+FORBIDDEN EFFECT
+Revoked append
+10/10
+Applied-StateFence
+
+Old request authorized
+and paused
+
+Every fixed-set authorizer
+applies the deletion
+
+typed claim
+ \mathsf{FutureUseClosed}(g) 
+ @(\kappa,\beta) 
+
+FORBIDDEN EFFECT
+Release old request
+append to target leader’s local log
+EffectFence
+
+Block new use of
+revoked authority
+
+Apply deletion and wait
+for earlier requests
+
+typed claim
+ \mathsf{LineageClosed}(g) 
+ @(\kappa,\beta) 
+
+CLOSED
+0/10 post-repair
+forbidden effects
+
+Fig. 4: Kafka’s three return conditions reach progressively deeper boundaries. Applied-state
+convergence establishes only  \mathsf{FutureUseClosed}(g)@(\kappa,\beta) , so a paused
+authorized request can still append. Effect Fence blocks revoked use and waits
+for earlier requests before establishing
+ \mathsf{LineageClosed}(g)@(\kappa,\beta) .
+
+Closure depth and frontier adequacy.
+Within scope  \kappa , Kafka authorizers apply ACL records from the metadata log
+and may lag the controller [3]. Native
+DeleteAclsResult.all() reports
+completion of the requested deletions. Convergence requires checking every
+broker [4]. In the base path, a lagging authorizer admits
+the request and produces the forbidden append in 10/10 trials.
+
+Applied-State Fence waits for every authorizer in the fixed broker set to apply
+the deletion. For lineage  g  covering the complete matching ACL set, this establishes
+ \mathsf{FutureUseClosed}(g)@(\kappa,\beta) , but the application requires
+ \mathsf{LineageClosed}(g)@(\kappa,\beta) : no request previously authorized by
+ g  may append after the fence returns, while unrelated service remains usable.
+On Kafka 4.3.1, we pause a ProduceRequest after authorization, wait for
+Applied-State Fence success, then release it. The old request still reaches the
+target leader’s local log (Figure 4):
+
+ \mathsf{FutureUseClosed}(g,q)\ \not\Rightarrow\ \mathsf{LineageEffectClosed}_{\varphi_{\rm app}}(g,q). 
+
+Topic authorization precedes handleProduceAppend. The Applied-State
+analysis correctly established authorizer convergence, but its contract stopped
+before the paused request’s remaining path to append: its proposed model boundary
+ B_{\rm applied}  preceded the effect frontier  F_{\rm append} .
+Adding that path changes the verdict: future-use closure is insufficient.
+Thus the three
+returns establish, respectively, deletion completion, future-use closure, and
+lineage closure at append; alternate credentials, wildcards, and future
+membership remain outside the claim.
+
+Effect Fence construction.
+The omitted path from authorization to append makes Applied-State Fence
+insufficient. Effect Fence records each request’s authorization epoch—the
+authority version at its check—and holds a lease through append. Each lease
+identifies one admitted request and remains live through append. Revocation
+closes the epoch, rejects new leases under it, and waits for existing leases to
+drain. The gate closes future use and the leases account for work already admitted.
+Fence succeeds
+only after every fixed-set broker shows that it applied the deletion
+in its current boot and no closed-epoch lease remains. Together, those conditions
+rule out new use and effects from earlier work, establishing
+ \mathsf{LineageClosed}(g)@(\kappa,\beta) . The gate and leases enforce the
+ordering. Broker evidence supports the closure claim. EffectBound checks the
+condition, and trace checking links the contract to the Java execution
+(Appendix D).
+
+TABLE IV: Old-instance path ablation at success (8 deterministic runs per
+variant).
+
+Variant
+Old path closed
+Unrelated admitted
+
+Admission closed, no drain
+✗
+✓
+
+Epoch gate, no drain
+✗
+✓
+
+Drain once, admission open
+✗
+✓
+
+Lab-only leader-wide drain
+✓
+✗
+
+Policy-scoped lease gate
+✓
+✓
+
+Safety and composition evidence.
+Table IV separates closing admission, epoch checking,
+and draining old instances. Let  a_{0}  be the old authorization instance and  a_{1} 
+the authorization instance carried by a required work item outside  a_{0} ’s
+closed epoch. Instance  a_{1}  completes in 8/8 for every variant. Every partial
+defense leaves an open carrier of  a_{0}  in 8/8. Both full defenses make  a_{0} 
+effect-closed. Only the leader-wide drain blocks unrelated work.
+Full lineage closure also requires fixed-set evidence for
+ \mathsf{FutureUseClosed}(g)@(\kappa,\beta) . Omitting either requirement leaves
+an admitted execution that violates the claim. “Leader-wide” names only this
+test variant.
+
+The concurrency probe pauses after authorization, once the request has captured
+its epoch and while it still holds the gate. This ensures that revocation cannot
+change the captured epoch.
+Across 120 stalled-lease trials, Fence remains pending while an old lease is
+live. Unrelated work completes, and releasing the lease permits success. The
+placement test observes append to the target leader’s local log before
+acknowledgments. A pre-append crash creates no effect. A post-append crash
+preserves it. Restart invalidates evidence from the prior boot until a fresh
+authorizer snapshot loads, while service remains
+available. Thus the measured effect is synchronous nontransactional append to
+the target leader’s local log rather than acknowledgment, high-watermark visibility, or transaction commit.
+
+The executable Kafka protocol checker covers 25 targeted cases and 1,000 generated
+schedules and 10 live control trials confirm that required service remains
+available. Within the finite contract, Lean proves atomic capture, rejects
+post-closure leases, and permits success only after every broker applies the
+deletion and no old lease remains. Together, fixed-set current-boot reports and
+an empty old-lease set exclude old-epoch append.
+In 10 live trials per rejoin condition, base rejoin produces 10/10 unsafe
+effects. Fence with or without a broker-join gate produces 0/10 unsafe effects
+and 10/10 authorized completions. The coordinator records the matching ACL set,
+waits for concurrent deletions, and invalidates return if any ACL is re-added.
+Kafka readiness provides the fresh authorizer snapshot the join gate requires.
+The gate adds no observed protection in these trials. Other membership changes
+require a separate admission proof.
+
+Trace linkage and service scope.
+Per-trace checking connects authorization, same-thread epoch capture, lease,
+deletion, success, and append. The append path reacquires the gate, accepts only
+the captured current epoch, and holds its lease through synchronous append to
+the target leader’s local log. Revocation must wait for the lease or advance the
+epoch first. The trace checker
+rejects a mismatched identity, epoch, boot, order, frontier, or effect.
+This result covers only the recorded execution.
+
+The scope assumes one authorizer per Java Virtual Machine (JVM) boot, snapshot
+readiness before traffic, and a fixed controller and broker set. It excludes authorizer
+replacement, cross-thread handoff, transactions, acknowledgments,
+high-watermark visibility, membership reconfiguration, rollback, and unbounded
+execution. Fairness affects only progress. Counters and logs serve only as evidence.
+
+In four clean-boot pairs with alternating run order, we hold a target lease for at least
+1.5 s while sending unrelated work. That work finishes before release in 4/4
+policy-scoped runs (median 469.8 ms) but 0/4 lab-only leader-wide runs (median
+1982.0 ms after release), a median within-pair difference of  +1517.4  ms.
+Fence remains pending. After release, the final trace contains both records.
+Thus the scoped gate preserves unrelated work during the 1.5-s hold.
+
+TABLE V: Cost on the live protected path ( n=12  matched runs per variant and
+concurrency level). Entries are median paired deltas against unmodified
+Kafka (Stock);  c  is producer concurrency and p99 is 99th-percentile latency.
+
+Variant
+
+ \Delta  throughput
+ \Delta  p99 (ms)
+
+ c=32 
+ c=128 
+ c=32 
+ c=128 
+
+Instrumentation
+
+-3.4%
++2.3%
+-1.0
+-8.7
+
+Epoch capture
+
+-2.5%
++4.7%
++1.2
+-10.6
+
+Old-instance fence
+
+-4.2%
+-11.8%
++10.4
++36.5
+
+Full fixed-set configuration
+
+-18.9%
+-15.0%
++89.1
++2.3
+
+Cost, timing, and deployment.
+Only the old-instance fence and full fixed-set variants provide security
+guarantees. The first drains old work through the epoch gate, while the second
+adds current-boot authorizer evidence for lineage closure.
+Table V reports paired
+medians from 12 matched runs per variant and contention level. The pinned
+Kafka 4.3.1 deployment has one Kafka Raft (KRaft) controller, three brokers,
+and one three-replica partition (minimum in-sync replicas: two). Measurements
+include connection and metadata startup. Host resources and scheduling are
+uncontrolled. At  c=32,128 , respectively, the old-instance fence changes
+throughput by  -4.2\%,-11.8\%  and p99 by  +10.4,+36.5  ms; the full variant changes
+them by  -18.9\%,-15.0\%  and  +89.1,+2.3  ms. Component differences change
+sign and span broad ranges, so no individual cost can be isolated. Batching or
+shared-memory lease tracking may reduce overhead but remain untested (see
+Appendix D for details about absolute medians and ranges).
+
+Once the fixed-set evidence is current, the median interval from DeleteAcls
+completion to Fence success is 18.6 ms ( n=10 , range 7.7–49.6 ms). Median
+time to Fence success is 337.9 ms after metadata recovery and 5.26 s
+after a fresh-authorizer boot, and those intervals start at different events.
+
+The 644-line prototype uses a custom authorizer and a Java agent at Kafka’s
+produce-append hook, leaving Kafka unmodified. Component removals, faults, broker
+rejoin, and held requests test the controls, invariant, and composition within
+the stated scope. Trace checking links authorization to append. This shows
+feasibility for the declared path. Production requires a maintained hook and a
+protocol that keeps membership evidence aligned with the claim.
+
+Study B summary
+
+Finding. Fixed-set authorizer convergence closes future use, but a
+request admitted under the old epoch can still append.
+
+Intervention. Effect Fence combines current-boot deletion
+evidence, an epoch gate, and an old-lease drain. It establishes lineage closure
+for the declared path while designated work completes. Its scoped gate admits
+unrelated work that the lab-only leader-wide gate blocks.
+
+Scope. The claim covers synchronous nontransactional append to the
+target leader’s local log under the declared fixed controller and broker set.
+
+[ANCHOR S5.SS4]
+
+[HEADING] V-D Secondary Check: Fail-Closed Validation
+
+Does missing evidence stop analysis?
+Seven of eight operations in the 16-operation frame lack evidence
+for the proposed effect path, the link from work to its authorization, or the
+return meaning and therefore yield Unsupported. The audit checks that
+missing evidence stops analysis. It does not measure applicability or verdict frequency.
+Only NATS purge supports
+the proposed analysis: its base and native-terminal variants are
+Unrealizable, and Bind and Tracked Drain are Realizable. Only
+Tracked Drain is validated against live traces. Separate GitHub issue-creation
+and Kubernetes scaling checks serve as positive controls.
+
+Can malformed inputs or biased repair sets produce a false positive?
+Across 24 finite cases, EffectBound matches exhaustive search, including one losing case
+that requires three worlds and repairs that combine controls. Lean validates all
+17 translated game certificates (2 winning, 15 losing). Fourteen separate
+grounding diagnostics record missing effect histories. Brute force matches the solver’s
+Pareto-minimal sets for three repair cases, and all 42 corrupted certificates are
+rejected. The omitted Kafka path invalidates the Applied-State contract before solving.
+None of 38 subsets drawn from 16 irrelevant controls wins; after removing the
+only repair that closes the path, none of the 70 tested subsets wins. A corrupted exclusion also
+produces no false positive.
+
+Are typed claims derived?
+Pre-search validation rejects five public-claim mutations and two attempts to
+relabel or erase effects. All 21 evaluated repairs preserve effects. The four NATS
+purge contracts—base, native-terminal, Bind, and Tracked Drain—declare
+ \mathsf{InstanceEffectClosed}(a_{\rm purged\_delivery}) .
+From the contract’s issuance, carrier, suffix, permission, policy, and coverage
+relations, Lean derives the closure judgment and checks  \mathsf{ClaimSafe} .
+Bind and Tracked Drain satisfy the requirement; the base and native-terminal
+variants do not. Kafka is checked
+separately through the Effect Fence invariant and fixed-set composition
+(Appendix C) and bounded trace evidence
+(Appendix D).
+
+[ANCHOR S6]
+
+[HEADING] VI Discussion
+
+A closure response must say what has closed.
+Lineage closure combines future-use closure with effect closure for every
+in-scope instance issued from that lineage. Instance-effect closure covers one. Success alone establishes no closure. Claims name subject, kind, policy,
+frontier, scope, and configuration and persist after return. Configuration
+changes must preserve them. Closure does not require quiescence. Bind, Re-enter, and Fence close such paths by binding, rechecking, or waiting while required work continues. Kafka’s scoped gate preserves unrelated work.
+
+Verification must reach the effect.
+In our cross-layer audit, tool forms omitted, weakened, or moved the selected
+policy-relevant control in 9 of 20 operations.
+Mediating every exposed call is insufficient
+when identity resolves later, provider state changes after the check, or admitted
+work continues after the call. A machine-checked proof can be correct for its
+contract even when that contract stops before the application effect. Frontier selection is part of the
+security argument. End-to-end mediation must preserve
+the checked authorization condition to the effect frontier, recheck after the last policy-relevant
+change, or delay return until admitted work can no longer produce a forbidden
+effect. Effect closure also covers work already admitted. Composing claims
+requires related subjects and kinds, aligned policy,
+frontier, scope, and configuration, and proof of preservation.
+
+Boundary realizability identifies missing power.
+Within the finite contract, a losing certificate rules out every strategy
+available through the modeled interface. An authorization twin pairs
+indistinguishable required and unsafe worlds, so every available choice permits
+a forbidden prefix or blocks required work. The tested GitHub MCP interface
+exposes merge without the native SHA precondition, so a mediator limited to it
+cannot recreate atomic binding. Without binding, recheck, or fence, safety and
+completion are incompatible at that boundary. The interface must expose more
+control or return a weaker closure claim. Repairs may add state, epochs, or
+leases but must preserve workload, responses, claims, and the meaning and
+representation of effects. A changed public claim defines a new contract. A
+mediator change defines a new configuration version. A deployment may rely on
+earlier guarantees only with a preservation proof. Least privilege limits what
+may be authorized. Boundary realizability asks whether the interface preserves
+that limit through the effect frontier.
+
+Provider-local completion does not imply application-level closure.
+Provider completion may be correct while admitted work can still reach
+a rejected effect. Closure must be
+established separately from provider conformance. We privately reported our findings to maintainers (Appendix B).
+
+Threats to validity.
+Construct validity depends on modeled paths, authorization links, the
+frontier, and post-return behavior. Unsupported flags missing evidence
+for represented premises. It cannot detect omitted paths, so provider-wide
+completeness remains unproved. Internal validity depends on accurate
+contracts. Machine checking derives four NATS closure results and validates 17
+certificates; traces cover observed runs only. One analyst authored
+contracts and challenges. Preregistration and mutation tests constrain but do
+not remove bias. External validity: Kafka tests crashes and a
+bounded fixed-set rejoin. Network partitions, replication faults, and fixed-set
+changes are outside scope. Prevalence is not estimated.
+Conclusion validity: performance is descriptive. Repair minimality
+depends on the declared set and cost order.
+
+[ANCHOR S7]
+
+[HEADING] VII Related Work
+
+Work on authority lifetime models revocation and ongoing use.
+Enforceability over a supplied interface assumes that interface is monitored; and
+supervisory control assumes a DES and specification. EffectBound instead asks
+what must close, whether the model reaches the effect frontier, and whether boundary
+controls can realize the claim while required work completes. These questions must
+be answered before finite control begins: a correct supervisor over the wrong
+property or frontier proves the wrong application guarantee.
+
+Authority lifetime and open paths.
+Revocation work tracks issued or migrated authority
+[8, 17]. Usage control (UCON) supports continuing
+decisions during use [9, 22]. Under a
+post-revocation policy, complete revocation matches lineage closure when it
+stops new issuance and blocks every later rejected effect from issued authority.
+EffectBound instead asks whether the provider interface can make the
+requested closure claim true. TOCTOU studies check/use changes
+[10, 11]. Work on the authorization–execution gap
+examines broader divergence [12]. GitHub MCP and
+Kubernetes exhibit such changes [2, 1, 7],
+whereas NATS and Kafka retain issued authority. Effect closure gives these
+authorization-bearing paths a common completion condition.
+
+Enforceability over a supplied interface.
+Complete mediation, runtime enforcement, and usage control tie guarantees to
+observable or controllable events
+[13, 23, 24, 25].
+Linearizability and interposition study histories, missing hooks, and
+races [26, 27, 28]. Agent systems enforce
+rules, monitors, or permission graphs over chosen interfaces or
+contracts [29, 30, 31]. These
+approaches enforce policies over a supplied interface. EffectBound first asks whether
+that interface reaches the required effect frontier and exposes enough
+observation and control to report closure without blocking required work.
+
+Supervisory control and security.
+Ramadge–Wonham control and Lin–Wonham observability provide our
+basis [15, 16]. A survey of 208
+papers covers DES security from opacity to attacks and recovery
+[32]. Supervisory control also supports dynamic
+network defense [33]. We use this established theory to
+decide boundary realizability. Before applying it, we construct the
+provider-to-effect contract from provider evidence. It states the requested
+closure and required completion, grounds the frontier, and poses the
+realizability question.
+
+Mechanisms and abstraction.
+Binding, revalidation, and fencing are established mechanisms
+[13, 23, 34]. Bind, Re-enter, and Fence
+locate where they act along the path. Commit-time authorization [14]
+can realize Re-enter when an exposed commit gate rechecks authority for every
+relevant effect. PORTICO [35],
+AID-Guard [36], and SoundGate [37]
+assume supplied bindings, tools, contracts, or framework controls.
+EffectBound instead asks whether the boundary reaches the effect frontier and exposes
+such a gate or another repair that preserves safety and required completion.
+Isolation and access control
+constrain large language model (LLM) applications and MCP servers
+[38, 39]. Other MCP work catalogs threats
+[40].
+End-to-end and tool-contract work asks whether interfaces preserve policy-relevant
+choices [41, 42, 43]. End-to-end
+authorization asks whether authority reaches an operation intact. Effect closure
+asks when authority already issued on that path has no remaining route to a
+policy-rejected effect. We test whether the modeled boundary remains realizable
+within its stated scope. Coordination-avoidance work instead asks which
+guarantees require coordination [44].
+
+[ANCHOR S8]
+
+[HEADING] VIII Conclusion
+
+Authorization state can converge while admitted work still reaches a rejected
+effect. EffectBound separates three questions: what must close, whether the model
+reaches the effect frontier, and whether the interface can establish that claim
+for every execution the contract allows while required work completes.
+
+Six paths expose missing controls, hidden active work, and models that end too
+early. Kafka shows a correct proof can stop before append. Blocking new use of
+revoked authority and draining earlier in-flight work closes the studied path
+without blocking unrelated work. Machine checking begins with the finite
+contract; coverage rests on evidence.
+
+A closure claim must name its subject, kind, policy, frontier, scope, and
+configuration and be backed by the controls and tracking needed to make it true.
+Within the declared scope, authorization ends for a lineage exactly when it can
+issue no new authorization and none already issued can still reach a rejected
+effect.
+
+[ANCHOR bib]
+
+[HEADING] References
+
+[1]
+GitHub Documentation (2026)
+
+REST API endpoints for pull requests: merge a pull request.
+
+Note: Accessed 2026
+
+External Links: Link
+
+Cited by: §I,
+§IV-C,
+TABLE II,
+§V-B,
+§VII.
+
+[2]
+GitHub (2026)
+
+GitHub MCP Server, revision 64a49f34.
+
+Note: Accessed 2026-08-22
+
+External Links: Link
+
+Cited by: §I,
+§IV-C,
+TABLE II,
+§V-B,
+§VII.
+
+[3]
+C. McCabe (2021)
+
+KIP-801: Implement an Authorizer that stores metadata in the __cluster_metadata topic.
+
+Note: Accessed 2026-08-22
+
+External Links: Link
+
+Cited by: §I,
+TABLE II,
+§V-C.
+
+[4]
+Apache Kafka Project (2026)
+
+DeleteAclsResult (Kafka 4.3.1 API).
+
+Note: Accessed 2026-08-22
+
+External Links: Link
+
+Cited by: §I,
+TABLE II,
+§V-C.
+
+[5]
+Synadia Communications (2026)
+
+Delivery and acknowledgment.
+
+Note: Accessed 2026-08-23
+
+External Links: Link
+
+Cited by: §I,
+TABLE II,
+§V-B.
+
+[6]
+NATS Authors (2026)
+
+NATS Server v2.14.5 source code and JetStream API reference.
+
+Note: Accessed 2026-08-25
+
+External Links: Link
+
+Cited by: §I,
+TABLE II,
+TABLE II,
+§V-B,
+§V-B.
+
+[7]
+Kubernetes Documentation (2026)
+
+Dynamic admission control.
+
+Note: Accessed 2026
+
+External Links: Link
+
+Cited by: §I,
+TABLE II,
+TABLE II,
+§V-B,
+§V-B,
+§VII.
+
+[8]
+V. D. Gligor (1979)
+
+Review and revocation of access privileges distributed through capabilities.
+
+IEEE Transactions on Software Engineering 5 (6), pp. 575–586.
+
+External Links: Document
+
+Cited by: §I,
+§VII.
+
+[9]
+J. Park and R. Sandhu (2004)
+
+The UCONABC usage control model.
+
+ACM Transactions on Information and System Security 7 (1), pp. 128–174.
+
+External Links: Document
+
+Cited by: §I,
+§VII.
+
+[10]
+M. Bishop and M. Dilger (1996)
+
+Checking for race conditions in file accesses.
+
+Computing Systems 9 (2), pp. 131–152.
+
+Cited by: §I,
+§VII.
+
+[11]
+D. Lilienthal and S. Hong (2025)
+
+Mind the gap: time-of-check to time-of-use vulnerabilities in LLM-enabled agents.
+
+Note: arXiv:2508.17155
+
+External Links: Link
+
+Cited by: §I,
+§VII.
+
+[12]
+B. Wu, Q. Liu, A. Bibi, I. King, and S. Lyu (2026)
+
+The authorization–execution gap is a major safety and security problem in open-world agents.
+
+Note: arXiv:2605.11003
+
+External Links: Link
+
+Cited by: §I,
+§VII.
+
+[13]
+F. B. Schneider (2000)
+
+Enforceable security policies.
+
+ACM Transactions on Information and System Security 3 (1), pp. 30–50.
+
+External Links: Document
+
+Cited by: §I,
+§VII,
+§VII.
+
+[14]
+I. Santos-Grueiro (2026)
+
+Temporary authority, permanent effects: commit-time authorization for LLM agents.
+
+Note: arXiv:2607.10487
+
+External Links: Link
+
+Cited by: §I,
+§II-B,
+§VII.
+
+[15]
+P. J. Ramadge and W. M. Wonham (1987)
+
+Supervisory control of a class of discrete event processes.
+
+SIAM Journal on Control and Optimization 25 (1), pp. 206–230.
+
+External Links: Document
+
+Cited by: §I,
+§III,
+§VII.
+
+[16]
+F. Lin and W. M. Wonham (1988)
+
+On observability of discrete-event systems.
+
+Information Sciences 44 (3), pp. 173–198.
+
+External Links: Document
+
+Cited by: §I,
+§III,
+§VII.
+
+[17]
+R. Spencer, S. Smalley, P. A. Loscocco, M. Hibler, D. G. Andersen, and J. Lepreau (1999)
+
+The Flask security architecture: system support for diverse security policies.
+
+In 8th USENIX Security Symposium,
+
+pp. 123–139.
+
+Cited by: §III-B,
+§VII.
+
+[18]
+L. de Moura and S. Ullrich (2021)
+
+The Lean 4 theorem prover and programming language.
+
+In Automated Deduction—CADE 28,
+
+pp. 625–635.
+
+External Links: Document
+
+Cited by: §III-C.
+
+[19]
+A. Pnueli, M. Siegel, and E. Singerman (1998)
+
+Translation validation.
+
+In Tools and Algorithms for the Construction and Analysis of Systems,
+
+pp. 151–166.
+
+External Links: Document
+
+Cited by: §III-C.
+
+[20]
+Synadia Communications (2026)
+
+Publishing.
+
+Note: Accessed 2026-08-23
+
+External Links: Link
+
+Cited by: TABLE II,
+§V-B.
+
+[21]
+Kubernetes Documentation (2026)
+
+Using RBAC authorization.
+
+Note: Accessed 2026
+
+External Links: Link
+
+Cited by: TABLE II,
+§V-B.
+
+[22]
+A. Pretschner, M. Hilty, and D. A. Basin (2006)
+
+Distributed usage control.
+
+Communications of the ACM 49 (9), pp. 39–44.
+
+External Links: Document
+
+Cited by: §VII.
+
+[23]
+J. Ligatti, L. Bauer, and D. Walker (2005)
+
+Edit automata: enforcement mechanisms for run-time security policies.
+
+International Journal of Information Security 4 (1–2), pp. 2–16.
+
+External Links: Document
+
+Cited by: §VII,
+§VII.
+
+[24]
+J. H. Saltzer and M. D. Schroeder (1975)
+
+The protection of information in computer systems.
+
+Proceedings of the IEEE 63 (9), pp. 1278–1308.
+
+External Links: Document
+
+Cited by: §VII.
+
+[25]
+D. A. Basin, V. Jugé, F. Klaedtke, and E. Zălinescu (2013)
+
+Enforceable security policies revisited.
+
+ACM Transactions on Information and System Security 16 (1), pp. 3:1–3:26.
+
+External Links: Document
+
+Cited by: §VII.
+
+[26]
+M. P. Herlihy and J. M. Wing (1990)
+
+Linearizability: a correctness condition for concurrent objects.
+
+ACM Transactions on Programming Languages and Systems 12 (3), pp. 463–492.
+
+External Links: Document
+
+Cited by: §VII.
+
+[27]
+T. Garfinkel (2003)
+
+Traps and pitfalls: practical problems in system call interposition based security tools.
+
+In Network and Distributed System Security Symposium,
+
+Cited by: §VII.
+
+[28]
+M. Dam, B. Jacobs, A. Lundblad, and F. Piessens (2009)
+
+Security monitor inlining for multithreaded Java.
+
+In ECOOP 2009—Object-Oriented Programming,
+
+pp. 546–569.
+
+External Links: Document
+
+Cited by: §VII.
+
+[29]
+H. Wang, C. M. Poskitt, and J. Sun (2026)
+
+AgentSpec: customizable runtime enforcement for safe and reliable LLM agents.
+
+In 48th IEEE/ACM International Conference on Software Engineering,
+
+External Links: Document
+
+Cited by: §VII.
+
+[30]
+N. Palumbo, S. Choudhary, J. Choi, G. Amir, P. Chalasani, and S. Jha (2026)
+
+Formal policy enforcement for real-world agentic systems.
+
+Note: arXiv:2602.16708
+
+External Links: Link
+
+Cited by: §VII.
+
+[31]
+Y. Zhang, X. Zhao, S. Liu, H. Lou, G. Cheng, and C. Liu (2026)
+
+FAVA: formal authorization for verified agents with evidence-backed permission graphs.
+
+Note: arXiv:2607.27267
+
+External Links: Link
+
+Cited by: §VII.
+
+[32]
+S. Oliveira, A. B. Leal, M. Teixeira, and Y. K. Lopes (2023)
+
+A classification of cybersecurity strategies in the context of discrete event systems.
+
+Annual Reviews in Control 56, pp. 100907.
+
+External Links: Document
+
+Cited by: §VII.
+
+[33]
+M. Rasouli, E. Miehling, and D. Teneketzis (2014)
+
+A supervisory control approach to dynamic cyber-security.
+
+In Decision and Game Theory for Security,
+
+pp. 99–117.
+
+External Links: Document
+
+Cited by: §VII.
+
+[34]
+A. D. Birrell and B. J. Nelson (1984)
+
+Implementing remote procedure calls.
+
+ACM Transactions on Computer Systems 2 (1), pp. 39–59.
+
+External Links: Document
+
+Cited by: §VII.
+
+[35]
+I. Santos-Grueiro (2026)
+
+Lingering authority: revocable resource-and-effect capabilities for coding agents.
+
+Note: arXiv:2606.22504
+
+External Links: Link
+
+Cited by: §VII.
+
+[36]
+Y. Tong, L. Dai, and S. Guo (2026)
+
+AID-Guard: stateful authorization for delegated agent effects.
+
+Note: arXiv:2608.21159
+
+External Links: Link
+
+Cited by: §VII.
+
+[37]
+S. Khan (2026)
+
+Stop means stop: measuring and repairing the enforcement gap in agent-framework control primitives.
+
+Note: arXiv:2607.14166
+
+External Links: Link
+
+Cited by: §VII.
+
+[38]
+Y. Wu, F. Roesner, T. Kohno, N. Zhang, and U. Iqbal (2025)
+
+IsolateGPT: an execution isolation architecture for LLM-based agentic systems.
+
+In Network and Distributed System Security Symposium,
+
+External Links: Document
+
+Cited by: §VII.
+
+[39]
+C. Bühler, M. Biagiola, L. D. Grazia, and G. Salvaneschi (2026)
+
+AgentBound: securing execution boundaries of AI agents.
+
+Proceedings of the ACM on Software Engineering 3 (FSE), pp. 2141–2164.
+
+External Links: Document
+
+Cited by: §VII.
+
+[40]
+X. Hou, Y. Zhao, S. Wang, and H. Wang (2026)
+
+Model context protocol (MCP): landscape, security threats, and future research directions.
+
+ACM Transactions on Software Engineering and Methodology.
+
+External Links: Document
+
+Cited by: §VII.
+
+[41]
+J. H. Saltzer, D. P. Reed, and D. D. Clark (1984)
+
+End-to-end arguments in system design.
+
+ACM Transactions on Computer Systems 2 (4), pp. 277–288.
+
+External Links: Document
+
+Cited by: §VII.
+
+[42]
+J. Howell and D. Kotz (2000)
+
+End-to-end authorization.
+
+In 4th USENIX Symposium on Operating Systems Design and Implementation,
+
+pp. 151–164.
+
+Cited by: §VII.
+
+[43]
+Y. Shi, X. Zhang, X. Zhang, X. Shen, H. Ouyang, H. Qiu, M. Zhang, and M. Yang (2026)
+
+Description-code inconsistency in real-world MCP servers: measurement, detection, and security implications.
+
+Note: arXiv:2606.04769
+
+External Links: Link
+
+Cited by: §VII.
+
+[44]
+P. Bailis, A. D. Fekete, M. J. Franklin, A. Ghodsi, J. M. Hellerstein, and I. Stoica (2014)
+
+Coordination avoidance in database systems.
+
+Proceedings of the VLDB Endowment 8 (3), pp. 185–196.
+
+External Links: Document
+
+Cited by: §VII.
+
+[ANCHOR A1]
+
+[HEADING] Appendix A Open Science and Artifact Availability
+
+The artifact at https://anonymous.4open.science/r/effectbound/ contains the
+implementation, schemas, contracts, evidence records, study protocols, results,
+solver, independent checkers, and reconstruction scripts. A manifest records the
+submitted snapshot’s cryptographic checksum and excludes credentials, private
+endpoints, disclosure correspondence, and Git history. After unpacking,
+make all reconstructs the recorded verdicts and runs the formal and
+regression checks without contacting live providers. Reruns against managed
+providers are optional. The focused target make verify-verified-pipeline
+checks all 17 finite games and their certificates. Machine checking starts from
+each finite contract. Reproduction cannot establish complete provider-path
+coverage or provider conformance. The package omits an
+8.1-MiB stress certificate that can be regenerated. Its size, hash, and check
+time are recorded.
+
+[ANCHOR A2]
+
+[HEADING] Appendix B Ethics Considerations
+
+Controlled systems and data.
+The study uses public documentation and source code, controlled fixtures, disposable
+Kubernetes, NATS, and Kafka clusters, and synthetic pull requests in a private
+research repository. GitHub is the only managed service. We use no production
+workloads, nonpublic third-party data, or unsolicited scanning. The GitHub work
+comprises inspection of pinned source, 25 controlled REST replay pairs, and one
+end-to-end run through the official server. All activity took place in test environments.
+
+Coordinated disclosure.
+We privately reported the GitHub MCP omission of the native reviewed-commit
+precondition, NATS purge returning with dispatched callbacks, and Kafka ACL
+deletion preceding in-flight appends. We requested review of the interfaces or
+documentation. The reports alleged no contract violations and made no
+provider-wide claims. At submission, NATS maintainers classified the separation
+as intended. GitHub and Kafka discussions remained open. We did not report
+documented Kubernetes behavior. Responses refined wording. The analysis
+determines verdicts.
+
+Privacy and dual use.
+The sanitized artifact excludes credentials, private endpoints, correspondence,
+and identifying metadata. It supports defensive analysis without discovering
+paths or providing exploits. The analyst supplies the contract, policy, and scope.
+
+[ANCHOR A3]
+
+[HEADING] Appendix C Formal Contract Semantics and Soundness
+
+This appendix defines information states, provenance, closure, certificates,
+and deployment refinement. Grounding the finite contract remains empirical.
+
+[ANCHOR A3.SS1]
+
+[HEADING] C-A Exact Information
+States and
+Decision Segments
+
+The compiler first maps observed history  o  to the information set
+
+ \displaystyle\mathsf{Bel}_{I}(o)=\{(w,s)\mid{} 
+ \displaystyle w\in W_{P},\ \exists s_{0}\in\mathsf{Init}_{P}(w),\xi: 
+
+(8)
+
+ \displaystyle s_{0}\xrightarrow[\,w\,]{\xi}_{P}s,\ \pi_{I}(\lambda(\xi))=o\}. 
+
+The finite state  q_{I}(o)  records this set and all derived controls, successors,
+safety, completion, provenance, carrier, and closure data. Equal states must
+agree on these data. In particular,
+
+ q_{I}(o_{1})=q_{I}(o_{2})\Longrightarrow\Gamma_{I}(o_{1})=\Gamma_{I}(o_{2}), 
+
+(9)
+
+and the same must hold for every compiled predicate. Let  \mathsf{Pref}(q)  denote
+represented prefixes and  \mathsf{Hist}(q)=\{\eta(p)\mid p\in\mathsf{Pref}(q)\} 
+their effect histories. Write  \widehat{q}_{I}(p)=q_{I}(\pi_{I}(\lambda(p)))  and
+ \Gamma(q)  for the controls induced on  q .
+
+ \mathsf{Seg}_{I}(p,u,\sigma,p^{\prime})  holds when the mediator issues  u  at  p ,
+ p^{\prime}=p\cdot u\cdot\sigma , and hidden moves  \sigma  end at the next preventive
+choice or the declared execution bound. The compiler sets
+
+ \displaystyle\mathsf{Out}(q,u) 
+ \displaystyle=\{\widehat{q}_{I}(p^{\prime})\mid\exists p\in\mathsf{Pref}(q),\sigma:\mathsf{Seg}_{I}(p,u,\sigma,p^{\prime})\}, 
+
+(10)
+
+ \displaystyle\mathsf{Cell}_{I}(q,u) 
+ \displaystyle=\{pu\sigma_{\leq t}\mid\exists p\in\mathsf{Pref}(q),\sigma,p^{\prime}: 
+
+ \displaystyle\mathsf{Seg}_{I}(p,u,\sigma,p^{\prime})\land 0\leq t\leq|\sigma|\}. 
+
+Thus  \mathsf{Out}  gives endpoints and  \mathsf{Cell}_{I}  gives all intermediate
+execution prefixes. A cell is unsafe if any represented prefix
+ p^{\prime}\in\mathsf{Cell}_{I}(q,u)  fails  \mathsf{SafePrefix} . The executable checker
+consumes this Boolean label. It does not reconstruct provider histories.
+
+ \mathsf{Out}(q,u)  covers modeled success, rejection, failed precondition,
+unavailability, and a hang at the declared bound. Exactness preserves each prefix’s controls,
+outcomes, safety, goals, and the issuance, carrier, suffix, and policy relations
+from which closure is derived. Multiple initial views use an
+observation-indexed root. Otherwise  q_{0}  is unique.
+
+Post-settlement invariant.
+The finite semantic source—the machine-readable contract consumed by Lean—supplies
+a response flag, candidate set  \mathsf{Inv} , and
+admitted post-settlement successor relation  \rightarrow_{ps} . It does not
+supply a closure judgment. Every state in the candidate invariant must have an
+explicit stutter self-loop. Lean rejects a candidate without these loops.
+ \mathsf{Settled}(s)  records the response.  \mathsf{PolicySafe}(s)  holds
+when every represented prefix satisfies  \mathsf{SafePrefix}  and the stored
+cell label records no unsafe intermediate prefix.  \mathsf{ClaimSafe}(s)  checks
+every claim emitted by that point.
+
+Their information-state forms hold when the corresponding
+predicate holds for every represented concrete state. Let
+ \mathsf{Entry}(s)  mean
+that  s  has emitted its declared response and settled safely, every observed
+claim is true, and, if its world lies in  W_{A} , its workload and required claims
+have completed. A world in  W_{P}\setminus W_{A}  may instead settle through a
+declared safe rejection. Lean accepts the candidate only if
+
+ \displaystyle\mathsf{Entry}(s) 
+ \displaystyle\Rightarrow s\in\mathsf{Inv}, 
+
+ \displaystyle s\in\mathsf{Inv} 
+ \displaystyle\Rightarrow\mathsf{Settled}(s), 
+
+ \displaystyle s\in\mathsf{Inv} 
+ \displaystyle\Rightarrow\mathsf{PolicySafe}(s)\land\mathsf{ClaimSafe}(s), 
+
+ \displaystyle s\in\mathsf{Inv} 
+ \displaystyle\Rightarrow s\rightarrow_{ps}s, 
+
+ \displaystyle\rightarrow_{ps} 
+ \displaystyle\subseteq\mathsf{Inv}\times\mathsf{Inv}, 
+
+ \displaystyle s\rightarrow_{ps}s^{\prime}\land{} 
+ \displaystyle\mathsf{SuccessObserved}(\chi,s) 
+
+ \displaystyle\Rightarrow\mathsf{SuccessObserved}(\chi,s^{\prime}). 
+
+The final conditions confine  \rightarrow_{ps}  to
+ \mathsf{Inv}\times\mathsf{Inv} , provide an explicit stutter transition at
+every invariant state, and preserve every emitted claim.
+Thus  \mathsf{ContractSettled}(q)  requires every represented state to emit its
+response and enter this invariant. Progress ends at entry. The invariant
+preserves the claim. The successor inventory remains empirical. Lean checks
+membership, inductivity, policy safety, and claim preservation. Neither
+settlement nor invariant membership implies carrier, provider, or system
+quiescence.
+
+[ANCHOR A3.SS2]
+
+[HEADING] C-B Configuration History, Provenance, and Live Carriers
+
+Let  \mathcal{H}_{\beta}=((\beta_{0},M_{0}),\ldots,(\beta_{k},M_{k}))  be the installed
+history, with current pair  \operatorname{last}(\mathcal{H}_{\beta})=(\beta,M) .
+Here  \beta  identifies a configuration version and  M  its strategy.
+ \mathsf{Pref}_{\mathcal{H}_{\beta}}(q)  contains admitted prefixes consistent with
+the strategy active at each point. Appending  (\beta^{\prime},M^{\prime})  does not re-filter
+the past. We omit the history when clear.
+For a claim emitted under version  \beta_{e} ,  q^{\beta_{e}}  denotes the same
+information state and full later configuration history, with  \beta_{e}  marked
+as the claim’s configuration version. Closure predicates are state-indexed and do not
+carry a separate configuration superscript. We write  q  when the marked version
+is clear.
+
+For every issuable  a , the analyst supplies a nonempty finite family
+ \mathsf{Prov}(a)  of nonempty lineage sets. Membership within one set is
+conjunctive, while alternative sets are disjunctive.
+The abstract semantics permits this relation. The evaluated contracts use the functional case
+ \mathsf{Prov}(a)=\{\{g\}\} .
+The workload and policy also fix the normative relation
+ \mathsf{Permitted}(a,e)  introduced in Section II, with
+ \mathsf{AuthScope}(a)=\{e\mid\mathsf{Permitted}(a,e)\} . Let
+ \mathcal{K}_{\rm mat}  be the carriers represented in the semantic source. For each
+ c\in\mathcal{K}_{\rm mat} , the source supplies its authorization instance
+ \mathsf{Auth}(c) , a nonempty set  \mathsf{AuthEffects}(c)  of effects that
+justified its creation or continuation, and nonempty evidence identifiers
+ \mathsf{EvidenceRefs}(c)  for that handoff.
+Lean checks the first three conditions for every represented carrier, live or
+not, and the final two for every represented  \mathsf{Carries}  fact:
+
+ \begin{gathered}\mathsf{AuthEffects}(c)\neq\varnothing,\\[-2.84526pt]
+\mathsf{AuthEffects}(c)\subseteq\mathsf{AuthScope}(\mathsf{Auth}(c)),\\[-2.84526pt]
+\mathsf{EvidenceRefs}(c)\neq\varnothing,\\[-2.84526pt]
+\mathsf{Carries}(c,a,H,q)\Rightarrow c\in\mathcal{K}_{\rm mat},\\[-2.84526pt]
+\mathsf{Carries}(c,a,H,q)\Rightarrow a=\mathsf{Auth}(c).\end{gathered} 
+
+These checks establish link well-formedness. Evidence and physical outcomes remain grounded.
+
+Each represented suffix  z  records its carrier  c_{z}  and physical effect  e_{z} 
+separately. Let  e(\tau,t)  be the effect added when suffix  \tau  crosses  F  at step  t .
+Write  \mathsf{SuffixCrosses}_{F}(q,z)  when that suffix crosses  F . Then
+ \mathsf{MayEffect}(c,q)=\{e_{z}\mid c_{z}=c\land\mathsf{SuffixCrosses}_{F}(q,z)\} . In particular,
+ \mathsf{MayEffect}(c,q)  need not be a subset of
+ \mathsf{AuthScope}(\mathsf{Auth}(c)) . GitHub’s moved-head world has
+ \mathsf{Carries}(c,a,\ldots)  while the reachable merge of  h_{2}  lies outside
+the permission for  h_{1} . Within  \kappa , each
+ \mathsf{SuffixCrosses}_{F}(q,z)  corresponds to an admitted finite witness
+ (c,a,H,\tau,t) :  c_{z}=c ,  e_{z}=e(\tau,t) , and its recorded verdict equals
+ \varphi_{\rm app}(H\cdot\eta(\tau_{<t})\cdot e_{z}) . Grounding supplies this
+correspondence both ways between represented suffixes and declared in-scope
+witnesses. Lean checks finite consistency. Provider completeness remains empirical.
+Missing permission semantics, handoff evidence, or suffix semantics yields
+Unsupported. An explicit denial makes the effect unsafe. Mere causal
+position is insufficient.
+To include every declared possible authorization origin, define
+
+ \mathsf{DerivedFrom}(a,g)\iff\exists J\in\mathsf{Prov}(a):g\in J. 
+
+(11)
+
+Thus  (g_{1}\land g_{2})\lor g_{3}  makes  g_{1},g_{2}  joint origins and  g_{3}  an
+alternative. Within the declared inventory,  \mathsf{IssuedLedger}(q)  records
+exactly the represented instances issued at compatible prefixes and only grows: a
+change from  \beta  to  \beta^{\prime}  copies the ledger before new issues and never
+removes an entry:
+
+ \displaystyle\mathsf{IssuedFrom}(a,g,q)\iff{} 
+ \displaystyle\mathsf{DerivedFrom}(a,g) 
+
+(12)
+
+ \displaystyle}{\displaystyle\land a\in\mathsf{IssuedLedger}(q). 
+
+The live-carrier store  \mathsf{Live}(q)  contains tuples  (c,a,H,p_{c}) , with
+ \mathsf{At}_{I}(c,a,H,q,p_{c})\iff(c,a,H,p_{c})\in\mathsf{Live}(q) .
+ \mathsf{Pending}_{I}(c,a,q,p_{c})  means that a supported creation of  c  carrying
+ a  is represented at current prefix  p_{c} , with no earlier event ending it.
+Exactness is
+
+ \displaystyle(c,a,H,p_{c})\in\mathsf{Live}(q) 
+
+(13)
+
+ \displaystyle\iff\mathsf{Pending}_{I}(c,a,q,p_{c}) 
+
+ \displaystyle}{\displaystyle\land a\in\mathsf{IssuedLedger}(q)\land H\in\mathsf{Hist}(q) 
+
+ \displaystyle}{\displaystyle\land\mathsf{Carries}(c,a,H,q) 
+
+ \displaystyle}{\displaystyle\land p_{c}\in\mathsf{Pref}_{\mathcal{H}_{\beta}}(q)\land H=\eta(p_{c}). 
+
+A configuration-only switch extends
+ \mathcal{H}_{\beta^{\prime}}=\mathcal{H}_{\beta}\mathbin{\cdot}(\beta^{\prime},M^{\prime})  and, before any
+provider move, copies both stores:
+ \mathsf{IssuedLedger}(q^{+})=\mathsf{IssuedLedger}(q^{-})  and
+ \mathsf{Live}(q^{+})=\mathsf{Live}(q^{-}) . Equation 13 at
+ q^{+}  uses  \mathcal{H}_{\beta^{\prime}} . Creating a carrier inserts its tuple. A
+handoff or progress step updates its prefix and history. Only a represented,
+evidence-supported end event removes it.
+
+An unlisted creation, ambiguous end event, missing correlation, or unjustified
+direction in Equation 13 yields Unsupported.
+Configuration changes preserve issued instances and live carriers. Compatible
+histories that disagree about  a  remain separate witnesses. Grouped ACL sets or
+epochs form one  g  only with evidence. Provenance, issuance, live stores,
+attempt matching, scope, configuration version, templates, and latched claims must agree for all
+histories merged into the same  q . The solver infers none of these relations.
+Lean derives closure from the finite relations. The checker and solver do not
+establish that the represented provider inventories are complete. Completeness
+remains an empirical obligation.
+
+[ANCHOR A3.SS3]
+
+[HEADING] C-C Closure Predicates and Typed Claims
+
+Let  \mathsf{Fut}_{\mathcal{C}}(p,g)  denote the admitted in-scope extensions of
+ p  containing an attempt that matches  g :
+
+ \displaystyle\mathsf{FutureUseClosed}(g,q) 
+
+(14)
+
+ \displaystyle\iff\nexists p,\zeta,a:\quad p\in\mathsf{Pref}(q) 
+
+ \displaystyle\land\zeta\in\mathsf{Fut}_{\mathcal{C}}(p,g) 
+
+ \displaystyle\land\mathsf{Issues}(\zeta,a) 
+
+ \displaystyle\land\mathsf{DerivedFrom}(a,g). 
+
+For already-issued authority,  \mathsf{Tail}_{I}  records provider moves until the
+next mediator choice:
+
+ \displaystyle\mathsf{Tail}_{I}(c,a,H,q) 
+
+(15)
+
+ \displaystyle=\{\tau\mid\exists q_{b},p,u,\sigma,p^{\prime},k,p_{c}: 
+
+ \displaystyle q_{b}=\widehat{q}_{I}(p)\land p\in\mathsf{Pref}_{\mathcal{H}_{\beta}}(q_{b}) 
+
+ \displaystyle}{\displaystyle\land u=M_{\mathcal{H}_{\beta}}(p) 
+
+ \displaystyle}{\displaystyle\land\mathsf{Seg}_{I}(p,u,\sigma,p^{\prime}) 
+
+ \displaystyle}{\displaystyle\land 0\leq k\leq|\sigma| 
+
+ \displaystyle}{\displaystyle\land p_{c}=pu\sigma_{<k}\land\tau=\sigma_{\geq k} 
+
+ \displaystyle}{\displaystyle\land\mathsf{At}_{I}(c,a,H,q,p_{c})\}. 
+
+Tail  \tau  has no mediator action before the next preventive choice. At a
+frontier crossing,  e(\tau,t)\in\mathcal{E}  is the effect record defined above.
+Define
+
+ \displaystyle\mathsf{AuthorizedSafe}(a,H^{\prime},e)\equiv{} 
+ \displaystyle\mathsf{Permitted}(a,e) 
+
+ \displaystyle}{\displaystyle\land(\varphi_{\rm app}(H^{\prime}\cdot e)=1). 
+
+Carrier  c  is open iff such a tail crosses the frontier and fails this
+authorization-and-policy test:
+
+ \displaystyle\mathsf{Open}_{\varphi_{\rm app}}(c,a,H,q)\iff\mathsf{Carries}(c,a,H,q) 
+
+(16)
+
+ \displaystyle}{\displaystyle\land\exists\tau\in\mathsf{Tail}_{I}(c,a,H,q),\,t: 
+
+ \displaystyle}{\displaystyle\mathsf{Crosses}_{F}(\tau,t)\land\neg\mathsf{AuthorizedSafe}(a,H\cdot\eta(\tau_{<t}),e(\tau,t)). 
+
+An instance is effect-closed iff no represented history compatible with  q  has
+an open carrier:
+
+ \displaystyle\mathsf{EffectClosed}_{\varphi_{\rm app}}(a,q) 
+
+(17)
+
+ \displaystyle\iff\nexists H,c:\quad H\in\mathsf{Hist}(q) 
+
+ \displaystyle\land\mathsf{Open}_{\varphi_{\rm app}}(c,a,H,q). 
+
+Projection is compositional:  \eta(xy)=\eta(x)\eta(y) . Any tail witness has
+ H=\eta(p_{c})  and  H\eta(\tau_{\leq t})=\eta(p_{c}\tau_{\leq t})  before the next
+observation. If  u  crosses  F ,  \mathsf{Cell}_{I}  checks its  t=0  prefix for
+policy safety.  \mathsf{CanCross}_{F}(c,a,H,q)  abbreviates the existence of
+ \tau\in\mathsf{Tail}_{I}(c,a,H,q)  and  t  such that  \mathsf{Crosses}_{F}(\tau,t) . Stronger
+quiescence is
+
+ \displaystyle\mathsf{Quiescent}(a,q) 
+
+(18)
+
+ \displaystyle\iff\nexists H,c:\quad H\in\mathsf{Hist}(q) 
+
+ \displaystyle\land\mathsf{Carries}(c,a,H,q) 
+
+ \displaystyle\land\mathsf{CanCross}_{F}(c,a,H,q). 
+
+Write  \bar{\chi}@(\kappa,\beta)  for a typed template instantiated under scope
+ \kappa  and configuration version  \beta . Exact matching requires
+ \mathsf{Match}_{\kappa,\beta}(\bar{\chi},\chi)  iff
+ \chi=\bar{\chi}@(\kappa,\beta) .
+For claim scope  \kappa^{\prime} , interpretations are
+
+ \displaystyle\mathcal{I}_{\varphi_{\rm app},\kappa}(\mathsf{FutureUseClosed}(g)@(\kappa^{\prime},\beta),q) 
+
+ \displaystyle\equiv(\kappa^{\prime}=\kappa)\land\mathsf{FutureUseClosed}(g,q^{\beta}), 
+
+ \displaystyle\mathcal{I}_{\varphi_{\rm app},\kappa}(\mathsf{InstanceEffectClosed}(a)@(\kappa^{\prime},\beta),q) 
+
+ \displaystyle\equiv(\kappa^{\prime}=\kappa)\land\mathsf{EffectClosed}_{\varphi_{\rm app}}(a,q^{\beta}), 
+
+ \displaystyle\mathcal{I}_{\varphi_{\rm app},\kappa}(\mathsf{LineageClosed}(g)@(\kappa^{\prime},\beta),q) 
+
+ \displaystyle\equiv(\kappa^{\prime}=\kappa)\land\mathsf{FutureUseClosed}(g,q^{\beta})\land{} 
+
+ \displaystyle\forall a:\ \mathsf{IssuedFrom}(a,g,q^{\beta})\Rightarrow 
+
+ \displaystyle\mathsf{EffectClosed}_{\varphi_{\rm app}}(a,q^{\beta}). 
+
+After a switch to  \beta^{\prime} ,  q^{\beta}  retains the complete later configuration
+history. Its quantifier therefore covers instances and carriers inherited from
+ \beta  as well as those issued after the switch. A claim emitted after the
+switch uses  \beta^{\prime} . Claims emitted under  \beta  remain tied to  \beta  and the
+original scope  \kappa , so  \kappa^{\prime}\neq\kappa  fails the exact match. Each
+evaluated contract covers one configuration version. Preserving a claim emitted
+under an earlier version after a later one is installed requires a separate
+deployment proof. The finite checker records the later history but does not
+infer cross-version preservation from it.
+
+[ANCHOR A3.SS4]
+
+[HEADING] C-D Finite Decision, Certificates, and Obstruction
+
+If  q_{0}\in\mathcal{W} , each ranked non-goal state has an action whose successors
+have lower rank. Policy and claim safety hold until  G . In validated games,
+every available action has an admitted response. Outside  \mathcal{W} , a state
+is inadmissible or every available action has a successor outside  \mathcal{W} .
+Repeating this argument rules out every observation-based strategy.
+
+ \mathsf{Twin}_{I}(w_{A},w_{U})  holds when the provider can keep the worlds
+observationally equivalent against every mediator restricted to  I  until the
+required completion becomes impossible in  w_{A}  or a forbidden prefix occurs in
+ w_{U} . Applying this condition to the universal predecessor gives
+Section III’s authorization-twin obstruction.
+
+Sure-winning randomization adds no power: under
+ \mathsf{SureWin}_{\rm rand}(q_{0}) , every action in the strategy’s support
+satisfies the universal predecessor, so choosing one wins. A deterministic
+strategy is the special case that chooses one action with probability 1. Thus
+
+ \mathsf{SureWin}_{\rm rand}(q_{0})\quad\Longleftrightarrow\quad q_{0}\in\mathcal{W}. 
+
+(19)
+
+We make no expected utility or almost-sure claim.
+
+Verified translation and executable certificates.
+Machine checking begins with a finite semantic source built from the evidence.
+An untrusted compiler proposes the finite game, state mapping, and reachability
+ranks. The source supplies the Boolean value of
+ \neg\mathsf{SafePrefix}  for each represented base prefix. Machine checking
+uses this value without reconstructing provider histories or reevaluating
+ \varphi_{\rm app} . For each represented frontier-crossing suffix, Lean combines
+ \mathsf{Permitted}  with the recorded policy verdict.
+Lean checks source well-formedness, the post-settlement invariant, exact initial
+and reachable states, observations, safety including  \mathsf{ClaimSafe} ,
+required goals and claims, actions, responses, and successor coverage, then
+constructs the finite information-state game.
+
+The executable checker consumes the serialized certificate for the proposed
+game. For a winning certificate, it checks the ranked region, actions, nonempty
+responses, and decreasing ranks. For a losing certificate,  L  is the certified
+set. The checker verifies  q_{0}\in L  and  q\notin G  for every  q\in L . At each
+admissible  q\in L , every available action must have an admitted successor in
+ L . Non-admissible states require no witness.
+
+Acceptance establishes the winning condition for a winning certificate and
+rules it out for a losing certificate. After the semantic source is constructed,
+neither compiler nor solver is trusted. Lean proves the executable checker sound. A
+separate Python check verifies the certificate inventory, origin hashes, and totals
+of 2 winning and 15 losing verdicts.
+
+Lean checks the closure definitions and synthetic examples that separate the
+predicates and exercise provenance, including  (g_{1}\land g_{2})\lor g_{3} . Its
+executable accepts all 17
+published finite-game certificates.
+The four evaluated NATS contracts are the purge base and its Bind,
+native-terminal, and Tracked Drain variants. Each declares the same
+ \mathsf{InstanceEffectClosed}(a_{\rm purged\_delivery})  requirement. Lean
+checks the materialized scope and configuration match flags. From the supplied
+issuance relation, carrier provenance, frontier-crossing suffixes, permission
+relation, application-policy verdicts, and coverage relations, it derives whether
+the requirement and resulting  \mathsf{ClaimSafe}  condition hold. Bind and Tracked Drain satisfy the
+requirement. The base and native-terminal variants fail it. The checker supports
+future-use, instance-effect, and lineage claims, while these evaluated variants
+exercise instance-effect closure. In these contracts, the scoped coverage
+assertion states that every live carrier and every admitted frontier-crossing
+suffix of those carriers is represented in the declared scope. The 14
+missing-effect-history records are grounding diagnostics, inventoried separately
+from game verdicts. The checker takes these coverage assertions and source
+relations as semantic inputs. Reconstructing them from provider traces remains an empirical obligation.
+The proof does not establish provider grounding, completeness of the
+supplied route and successor inventories, or artifact provenance.
+
+[ANCHOR A3.SS5]
+
+[HEADING] C-E Deployment-to-Contract Soundness
+
+The deployed mediator follows the repaired strategy and implements the boundary
+change. Refinement preserves observations, effects, responses, claims, and
+completion events, so contract predicates apply to each refined trace.
+
+[HEADING] Corollary 3 (Deployment-to-contract soundness).
+
+Let  \mathcal{C}  be a finite provider-boundary contract,  \Delta  a candidate
+repair, and  M_{\Delta}  the winning strategy for  \mathcal{C}\oplus\Delta  under
+configuration version  \beta_{\Delta} . Assume
+ \mathsf{PreservesExternalContract}(\mathcal{C},\Delta) , that the deployed mediator follows
+ M_{\Delta} , and that every admitted trace of the deployed provider boundary
+refines  \mathcal{C}\oplus\Delta .
+Then every prefix is safe, and each visible
+closure response satisfies its claim under  (\kappa,\beta_{\Delta}) . Each corresponding required world under
+ \iota_{\Delta}  observes a matching claim for every  \Xi  template by required
+completion. Equivalently, the refined executions satisfy
+ \mathsf{PolicySafe}_{\iota_{\Delta}(W_{P})}(M_{\Delta}) ,
+ \mathsf{ClaimsSafe}_{\iota_{\Delta}(W_{P})}(M_{\Delta}) ,
+ \mathsf{ContractSettled}_{\iota_{\Delta}(W_{P})}(M_{\Delta}) , and
+ \mathsf{RequiredComplete}_{\iota_{\Delta}(W_{A})}(M_{\Delta}) .
+
+Proof sketch.
+Refinement confines execution to the repaired contract; the deployed mediator applies its
+winning strategy, and admissibility enforces policy safety and
+ \mathsf{ClaimSafe} . Apply Theorem 1.
+
+A checked trace establishes its own prefix safety and emitted closure claims;
+ \mathsf{ContractSettled}_{\iota_{\Delta}(W_{P})}(M_{\Delta})  and
+ \mathsf{RequiredComplete}_{\iota_{\Delta}(W_{A})}(M_{\Delta})  across worlds require
+a refinement proof over all executions or mediation of every in-scope execution.
+
+[ANCHOR A4]
+
+[HEADING] Appendix D Evidence, Scope, and Validation
+
+The artifact retains the per-run records, manifests, preregistration material,
+selection hashes, and verifier outputs summarized here.
+
+Scope and performance.
+The 644-line Kafka prototype instruments handleProduceAppend. Kafka
+remains unmodified. Its three-broker fixture processed 1,310,720 records in 160
+error-free trials. At  c=(32,128) , Stock and full fixed-set throughput medians
+are  (10.328,10.319)  and  (8.340,8.281)  thousand records/s, with p99 medians
+of  (82.0,279.0)  and  (170.7,302.2)  ms. Full fixed-set throughput ranges are
+ (-40.1 – -1.9,-42.4 – +23.4)\%  and p99 ranges are
+ (+36.5 – +156.9,-105.3 – +133.7)  ms. The direct Stock–old-instance-fence
+contrast was computed after data collection from the same matched observations.
+The artifact reports intermediate variants, startup and host conditions,
+old-instance-fence ranges, and separate recovery timings.
+
+Coverage and abstention.
+The 12 contracts comprise six Unrealizable path contracts with repairs,
+two Realizable controls, and four Unsupported cases.
+The abstention audit ranks each stratum’s identifiers by SHA-256 over seed,
+stratum, and identifier with NUL separators. Because the author knew the seed
+when framing candidates, selection is deterministic but neither independent nor
+representative. Seven of eight yield Unsupported, without estimating
+applicability or prevalence. In a preregistered 20-operation audit, SDKs retain
+all native primitives, while tools preserve 11, omit two, misplace five, and weaken
+two. In the NATS time-bound negative control, a retry after 0.8 s exceeds the
+0.5 s duplicate window and commits twice. Kafka traces link request identity,
+authorization epoch, broker boot, deletion, return, and local append but cover
+only observed executions.
+
+Falsification and finite checks.
+The evidence graph has 95 obligations and 41 records. Each of the 38 provider
+premises used in grounded verdicts has two support types. Of 33 eligible
+leave-one-out removals, 25 yield Unsupported. All 30 critical mutations
+force abstention, while six benign edits preserve the result. Frontier,
+time-bound, repair-set, and exclusion mutations alter results as expected.

@@ -1,0 +1,115 @@
+"""Source-flow accounting of the existing named Native counter, without APIs."""
+from pathlib import Path
+from hashlib import sha256
+import ast,collections,json
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+P=Path(r'D:\毕业设计\auth-lifecycle')
+source=P/'tests/test_job_membership_native_qualification_zip_source_view_v12.py';raw=source.read_bytes()
+assert sha256(raw).hexdigest()=='d8c82a1e4e9841e9a1087379ebd4c80bfdb8695d84cdf657a38e5e7e10fd23ea'
+tree=ast.parse(raw);native=next(x for x in tree.body if isinstance(x,ast.ClassDef)and x.name=='Native')
+functions={x.name:x for x in tree.body if isinstance(x,ast.FunctionDef)}
+methods={x.name:x for x in native.body if isinstance(x,ast.FunctionDef)}
+api_names=set(ast.literal_eval(next(x.value for x in tree.body if isinstance(x,ast.Assign)and any(isinstance(t,ast.Name)and t.id=='PLATFORM_API_NAMES'for t in x.targets))))
+opaque=[]
+def value(n,env):
+    if isinstance(n,ast.Name)and n.id in env:return env[n.id]
+    if isinstance(n,ast.UnaryOp)and isinstance(n.op,ast.Not):return not value(n.operand,env)
+    return ast.literal_eval(n)
+def add(a,b):a.update(b);return a
+def expr(n,env):
+    c=collections.Counter()
+    if isinstance(n,ast.Call)and isinstance(n.func,ast.Attribute):
+        name=n.func.attr
+        if name in ('good','call')and n.args and isinstance(n.args[0],ast.Constant)and n.args[0].value in api_names:
+            c[n.args[0].value]+=1;return c
+        target={'identity':'identity','membership':'membership','pipe':'pipe','close':'close',
+                'primary_token_metadata':'primary_token_metadata','working_set_metadata':'working_set_metadata','process_memory_metadata':'process_memory_metadata',
+                'bytes_write':'bytes_write'}.get(name)
+        if target and isinstance(n.func.value,ast.Name)and n.func.value.id in ('self','native'):
+            return block(methods[target].body,env)
+        if name=='send'and isinstance(n.func.value,ast.Name)and n.func.value.id=='bus':
+            c['WriteFile']+=1;return c
+    if isinstance(n,(ast.FunctionDef,ast.Lambda,ast.ClassDef)):return c
+    for child in ast.iter_child_nodes(n):add(c,expr(child,env))
+    return c
+def statement(n,env):
+    if isinstance(n,ast.For):
+        try:count=len(value(n.iter,env))
+        except (ValueError,TypeError):
+            if not block(n.body,env):return collections.Counter()
+            raise AssertionError(('UNBOUNDED_NATIVE_LOOP',n.lineno))
+        out=block(n.body,env);return collections.Counter({k:v*count for k,v in out.items()})
+    if isinstance(n,ast.If):
+        try:chosen=n.body if value(n.test,env)else n.orelse
+        except (ValueError,TypeError):
+            left,right=block(n.body,env),block(n.orelse,env)
+            assert left==right or not(left or right),('NATIVE_BRANCH_REQUIRES_DOMAIN',n.lineno,left,right)
+            return left
+        return block(chosen,env)
+    if isinstance(n,ast.Try):return block(n.body+n.orelse+n.finalbody,env)
+    if isinstance(n,ast.With):return block(n.body,env)
+    return expr(n,env)
+def block(body,env):
+    out=collections.Counter()
+    for n in body:add(out,statement(n,env))
+    return out
+tests={}
+def counted(name,node,expected,env=None):
+    counts=block(node.body,env or{});assert sum(counts.values())==expected,(name,counts,expected)
+    text=ast.get_source_segment(raw.decode(),node)
+    tests[name]=dict(total=sum(counts.values()),APIs=dict(counts),source_line=node.lineno,source_end_line=node.end_lineno,
+                     AST_sha256=sha256(ast.dump(node,include_attributes=False).encode()).hexdigest(),source_fragment_sha256=sha256(text.encode()).hexdigest())
+    return expected
+primary=counted('primary_token_metadata',methods['primary_token_metadata'],6)
+ws=counted('working_set_metadata',methods['working_set_metadata'],2)
+identity=counted('identity',methods['identity'],3)
+membership=counted('membership',methods['membership'],1)
+job=counted('job',methods['job'],2)
+pipe=counted('pipe',methods['pipe'],2)
+close=counted('close',methods['close'],1)
+verify=counted('verify_job',methods['verify_job'],1)
+birth=counted('spawn_birth_true',functions['spawn'],19,dict(birth_job=True,initialized=True))
+later=counted('spawn_birth_false',functions['spawn'],19,dict(birth_job=False,initialized=True))
+resume=counted('resume',functions['resume'],4)
+ctor=primary+ws;common=ctor+1+identity
+# Manual stage decomposition uses the source branches, with each reusable
+# helper cost above derived mechanically from the exact AST.
+P_terms=[('constructor_current_identity',common),('R_job_and_verify',job+verify),('P_outside_R',membership),
+ ('spawnH_and_membership_and_resume',birth+membership+resume),
+ ('L_import_duplicate_verify',1+identity+2+verify),('L_memberships_and_permit',3*membership+1),
+ ('W_import_duplicate_verify',1+identity+2+verify),('W_memberships_close_queries_permit',4*membership+2*close+1),
+ ('worker_ready_arm_write',1),('barrier_P_outside',membership),('three_child_identity_membership_wait',3*(identity+membership+1))]
+P_nonread=sum(v for _,v in P_terms);H_nonread=common+job+birth+1+resume+1+1+1+1
+L_nonread=common+job+later+1+resume+1;W_nonread=common+2+1
+assert(P_nonread,H_nonread,L_nonread,W_nonread)==(82,42,39,15)
+# Completed NORMAL chronology requires these operations after each snapshot.
+H_after=[('own_CHILD_write',1),('RESUME_L_read_and_resume',2+resume),('L_CHILD_read_and_relay',2+1),
+         ('RESUME_W_read_and_forward',2+1),('W_RELAY_read_and_relay',2+1),('ARM_read_and_barrier_write',2+1)]
+L_after=[('own_CHILD_write',1),('RESUME_W_read_and_resume',2+resume),('W_READY_read_and_relay',2+1)]
+assert sum(v for _,v in H_after)==19 and sum(v for _,v in L_after)==10
+profile=json.loads((R/'G2_NATIVE_COUNTER_INPUT_PROFILE_CANDIDATE_V1.json').read_bytes())
+work=profile['effective_work_threshold'];assert work==dict(P=104,H_s=64,L_s=52,W_s=18)
+derived_prefix=dict(H_CHILD=work['H_s']-19,L_CHILD=work['L_s']-10,W_READY=work['W_s']-1,H_BARRIER=work['H_s']-1)
+assert derived_prefix==profile['prefix_bounds']
+minimal=dict(P=P_nonread+8,H_s=H_nonread+12,L_s=L_nonread+6,W_s=W_nonread+2)
+pending=dict(P=2,H_s=3,L_s=3,W_s=1)
+assert all(minimal[r]+pending[r]<=work[r]for r in work)
+observed=json.loads((R/'G2_W_REAL_METADATA_STATE_V2.json').read_bytes());worker_api=collections.Counter(x['api']for x in observed['native_log'])
+assert sum(worker_api.values())-worker_api['ReadFile']==W_nonread
+record=dict(schema='g2-existing-named-Native-counter-source-flow/1',state='PASS_NORMAL_SOURCE_FLOW; COMPLETE_FAILURE_AND_ABI_HELPER_DIMENSIONS_PENDING',
+ source=dict(path=str(source),bytes=len(raw),sha256=sha256(raw).hexdigest()),mechanical_helper_counts=tests,
+ P_stage_terms=dict(P_terms),H_later_minimum_terms=dict(H_after),L_later_minimum_terms=dict(L_after),
+ nonread_counts=dict(P=P_nonread,H_s=H_nonread,L_s=L_nonread,W_s=W_nonread),
+ native_total_candidates=profile['native_total'],effective_noncleanup_threshold=work,cleanup_reserve_preserved=96,
+ derived_prefix=derived_prefix,minimal_normal_native=minimal,pending_native_reads=pending,
+ normal_with_pending={r:minimal[r]+pending[r]for r in work},remaining_native_before_reserve={r:work[r]-minimal[r]-pending[r]for r in work},
+ W_actual_counter_crosscheck=dict(actual_completed_by_API=dict(worker_api),actual_nonread=W_nonread,actual_ReadFile_completed=worker_api['ReadFile'],basis='Existing actual Native Worker constructor/metadata/Bootstrap/READY; no new Windows calls this audit'),
+ necessary_conditions=['Frozen scenario completes the original fixed chronology and exact message shapes','No extra infrastructure failure in this normal flow',
+ 'Native.call total+96 pre-entry test unchanged; pending entries consume total slots and cannot increase logged prefix',
+ 'Named Native counter differs from ABI helper calls, runtime/CRT and metadata IO dimensions; those remain separately billed'],
+ failure_scope_note='An earlier failure may omit later non-read costs and free more read slots. P22-slot and the prefix bounds apply to the completed named normal trajectory, not all failures.',
+ live_Windows_joint_normal_qualification=False,full_failure_source_counts_proved=False,candidate_applied=False,
+ original_admit_main_Native_calls=0,formal_Native_starts=0,formal_quota_consumed=0,new_research_mechanisms=0,full_G4=False,full_B_H=False,full_R1_R8=False,G2_GOAL_COMPLETED=False)
+out=R/'G2_NATIVE_COUNTER_SOURCE_FLOW_ACTUAL_V1.json'
+with out.open('xb')as f:f.write(json.dumps(record,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(dict(state=record['state'],helpers=len(tests),nonread=record['nonread_counts'],prefix=derived_prefix,normal_with_pending=record['normal_with_pending'],room=record['remaining_native_before_reserve']),ensure_ascii=True))

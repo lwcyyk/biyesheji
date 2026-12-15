@@ -1,0 +1,5 @@
+在原 PID 30756 管理员控制台执行下列冻结命令一次，回传最后一行。该入口仅发布六件候选及其独立退出回证。
+
+```powershell
+$cc02Wrapper='D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS\G2_V591_NATIVE_V590_PROTECTED_PUBLICATION_V1\publish_from_existing_console.ps1'; $cc02Handle=[IO.FileStream]::new($cc02Wrapper,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read); try { $cc02Bytes=[byte[]]::new(13571); if($cc02Handle.Length -ne $cc02Bytes.Length -or $cc02Handle.Read($cc02Bytes,0,$cc02Bytes.Length) -ne $cc02Bytes.Length){throw 'V591_WRAPPER_LENGTH'}; $cc02Hash=[Security.Cryptography.SHA256]::Create(); try {$cc02Digest=([BitConverter]::ToString($cc02Hash.ComputeHash($cc02Bytes))).Replace('-','').ToLowerInvariant()} finally {$cc02Hash.Dispose()}; if($cc02Digest -cne 'efb2555233f879af08699e6caebfaf8ffbed400f04981de68ed75a5861c47df1'){throw 'V591_WRAPPER_SHA'}; & ([ScriptBlock]::Create([Text.UTF8Encoding]::new($false,$true).GetString($cc02Bytes))) -ExpectedWrapperSha256 'efb2555233f879af08699e6caebfaf8ffbed400f04981de68ed75a5861c47df1' } finally {$cc02Handle.Dispose()}
+```

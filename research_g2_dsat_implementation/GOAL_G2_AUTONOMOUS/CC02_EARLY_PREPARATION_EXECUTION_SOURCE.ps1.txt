@@ -1,0 +1,389 @@
+$ErrorActionPreference='Stop'
+$OutputEncoding=[System.Text.UTF8Encoding]::new($false)
+$py='C:\Users\a1887\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe'
+$me=[System.Security.Principal.WindowsIdentity]::GetCurrent()
+if(([System.Security.Principal.WindowsPrincipal]::new($me)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Current owner process is elevated'}
+$env:G2_CC02_PREPARATION_OWNER=$me.User.Value
+if((Get-FileHash -Algorithm SHA256 -LiteralPath $py).Hash -ne '50f885251e42eb8cd1fbf5d4fbcc01efdbe8b9f4d4379e16664d4d0f3d4a9869'){throw 'Interpreter pin mismatch'}
+@'
+from contextlib import ExitStack, contextmanager
+import ctypes as c
+from ctypes import wintypes as w
+from datetime import datetime
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import traceback
+
+def now():
+    return datetime.now().astimezone().isoformat()
+
+def digest(raw):
+    return sha256(raw).hexdigest()
+
+def pin(path, raw):
+    return {"path": str(path), "bytes": len(raw), "sha256": digest(raw)}
+
+def must(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+def exclusive_json(path, value):
+    body = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    with path.open("xb") as stream:
+        must(stream.write(body) == len(body), "short evidence write")
+        stream.flush()
+        os.fsync(stream.fileno())
+    must(path.read_bytes() == body, "evidence readback mismatch")
+    return pin(path, body)
+
+root = Path.cwd()
+root_expected = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+must(root == root_expected, "working directory")
+lock_path = root/"SOURCE_LOCK.json"
+lock_raw = lock_path.read_bytes()
+must(digest(lock_raw) == "c93ffbc9c9018ba961ee4b18119fc75ff138ab1c8110c01a82fb5c705baa3c3a", "prior source lock drift")
+lock = json.loads(lock_raw)
+bundle_path = root/"HUMAN_APPROVAL_BUNDLE.json"
+bundle_raw = bundle_path.read_bytes()
+must(pin(bundle_path,bundle_raw) in lock["report_pins"], "approval bundle drift")
+bundle = json.loads(bundle_raw)
+issue = next(x for x in bundle["issues"] if x["id"] == "CC02_EARLY_PREPARATION_ONLY")
+must(issue["decision"] == "UNDECIDED" and issue["execution_status"] == "NOT_RUN", "preparation state drift")
+inventory_record = issue["read_only_preflight"]["record"]
+inventory_path = Path(inventory_record["path"])
+inventory_raw = inventory_path.read_bytes()
+must(inventory_record in lock["report_pins"] and pin(inventory_path,inventory_raw) == inventory_record,
+     "inventory drift")
+inventory = json.loads(inventory_raw)
+target = Path(inventory["target_root"])
+owner = issue["target"]["owner_sid"]
+budget = inventory["copy_content_budget"]
+recipes = inventory["acl_recipe_definitions"]
+result_file = root/"CC02_EARLY_PREPARATION_RESULT.json"
+decision_file = root/"CC02_EARLY_PREPARATION_DECISION.json"
+must(target == root/"CC02_EARLY_PRE_WRITER_V1" and str(target) == issue["target"]["path"], "wrong target")
+must(not any(os.path.lexists(q) for q in (target, result_file, decision_file)), "preparation object already exists")
+must(owner == os.environ["G2_CC02_PREPARATION_OWNER"], "owner mismatch")
+must(recipes == issue["target"]["DACL"] and budget == issue["target"]["copy_content_budget"],
+     "protected recipe or budget drift")
+must(budget["content_write_cap"] == 10306973 and budget["total_with_sentinel_reserve"] == 20614308, "budget mismatch")
+must(lock["native_probe_runs"] == lock["dynamic_test_runs"] == lock["source_modifications"] == 0, "formal execution state drift")
+
+def relative(text, allow_root=False):
+    if text == "." and allow_root:
+        return Path(".")
+    path=Path(text)
+    must(not path.is_absolute() and not path.drive and bool(path.parts) and str(path)==text, f"unsafe path: {text}")
+    for component in path.parts:
+        must(re.fullmatch(r"[A-Za-z0-9_.-]+",component) and component not in (".","..")
+             and not component.endswith("."), f"unsafe component: {component}")
+        base=component.split(".",1)[0].upper()
+        must(base not in {"CON","PRN","AUX","NUL"} and not re.fullmatch(r"(COM|LPT)[1-9]",base),
+             f"reserved component: {component}")
+    must((target/path).is_relative_to(target), "target traversal")
+    return path
+
+dir_specs = sorted([(relative(row["relative"],True),row["acl_recipe"]) for row in inventory["directories"]],
+                   key=lambda x:(len(x[0].parts),str(x[0]).casefold()))
+file_specs = [(relative(row["relative"]),row) for row in inventory["files"]]
+all_paths = [str(r).casefold() for r,_ in dir_specs+file_specs]
+must(len(dir_specs)==13 and len(file_specs)==187 and len(set(all_paths))==200, "inventory object count")
+must({p for p,_ in dir_specs} == {parent for p,_ in file_specs for parent in p.parents}, "directory set")
+copies=[row for _,row in file_specs if row["kind"]=="exact_copy"]
+must(len(copies)==186 and sum(row["bytes"] for row in copies)==10306962, "copy budget")
+must(sum(row["bytes"] for _,row in file_specs)==10306973, "write budget")
+must(all(r in recipes for _,r in dir_specs) and all(row["acl_recipe"] in recipes for _,row in file_specs), "unknown recipe")
+literal=[row for _,row in file_specs if row["kind"]=="fixed_literal"]
+must(len(literal)==1 and bytes.fromhex(literal[0]["hex"])==b"Lib\r\nDLLs\r\n", "invalid runtime search literal")
+
+H,D,B,V,W=w.HANDLE,w.DWORD,w.BOOL,c.c_void_p,w.WORD
+kernel=c.WinDLL("kernel32.dll",use_last_error=True,winmode=0x800)
+adv=c.WinDLL("advapi32.dll",use_last_error=True,winmode=0x800)
+def bind(dll,name,result,*types):
+    f=getattr(dll,name)
+    f.restype=result
+    f.argtypes=types
+    return f
+
+file_open=bind(kernel,"CreateFileW",H,w.LPCWSTR,D,D,V,D,D,H)
+make_dir=bind(kernel,"CreateDirectoryW",B,w.LPCWSTR,V)
+close=bind(kernel,"CloseHandle",B,H)
+flush=bind(kernel,"FlushFileBuffers",B,H)
+info=bind(kernel,"GetFileInformationByHandleEx",B,H,D,V,D)
+final_name=bind(kernel,"GetFinalPathNameByHandleW",D,H,w.LPWSTR,D,D)
+read=bind(kernel,"ReadFile",B,H,V,D,c.POINTER(D),V)
+write=bind(kernel,"WriteFile",B,H,V,D,c.POINTER(D),V)
+local_free=bind(kernel,"LocalFree",V,V)
+sd_decode=bind(adv,"ConvertStringSecurityDescriptorToSecurityDescriptorW",B,w.LPCWSTR,D,c.POINTER(V),c.POINTER(D))
+sid_encode=bind(adv,"ConvertSidToStringSidW",B,V,c.POINTER(V))
+descriptor_dacl=bind(adv,"GetSecurityDescriptorDacl",B,V,c.POINTER(B),c.POINTER(V),c.POINTER(B))
+descriptor_control=bind(adv,"GetSecurityDescriptorControl",B,V,c.POINTER(W),c.POINTER(D))
+security_info=bind(adv,"GetSecurityInfo",D,H,D,D,c.POINTER(V),c.POINTER(V),c.POINTER(V),c.POINTER(V),c.POINTER(V))
+acl_info=bind(adv,"GetAclInformation",B,V,V,D,D)
+get_ace=bind(adv,"GetAce",B,V,D,c.POINTER(V))
+
+class FileId(c.Structure):
+    _fields_=[("volume",c.c_uint64),("id",c.c_ubyte*16)]
+class Standard(c.Structure):
+    _fields_=[("allocation",c.c_int64),("eof",c.c_int64),("links",D),
+              ("delete_pending",c.c_ubyte),("directory",c.c_ubyte)]
+class Security(c.Structure):
+    _fields_=[("length",D),("descriptor",V),("inherit",B)]
+must(c.sizeof(Standard)==24 and c.sizeof(Security)==24, "unknown Win32 layout")
+
+INVALID=c.c_void_p(-1).value
+FILE_FLAGS=0x00200000
+DIR_FLAGS=FILE_FLAGS|0x02000000
+META_READ=0x00020080
+def win(ok,operation):
+    if not ok:
+        raise OSError(c.get_last_error(),operation)
+def open_existing(path,rights,sharing,directory):
+    handle=file_open(str(path),rights,sharing,None,3,DIR_FLAGS if directory else FILE_FLAGS,None)
+    win(handle not in (None,INVALID), f"open: {path}")
+    return handle
+
+@contextmanager
+def owned(handle):
+    try:
+        yield handle
+    finally:
+        win(close(handle), "CloseHandle")
+
+def identity(handle,path,directory):
+    fid,std,tags=FileId(),Standard(),(D*2)()
+    win(info(handle,18,c.byref(fid),c.sizeof(fid)),"FileIdInfo")
+    win(info(handle,1,c.byref(std),c.sizeof(std)),"FileStandardInfo")
+    win(info(handle,9,c.byref(tags),c.sizeof(tags)),"FileAttributeTagInfo")
+    must(not tags[0]&0x400 and not std.delete_pending and bool(std.directory)==directory,
+         f"unexpected object attributes: {path}")
+    buf=c.create_unicode_buffer(512)
+    n=final_name(handle,buf,len(buf),0)
+    win(n>0,"GetFinalPathNameByHandleW")
+    must(n<len(buf) and Path(buf.value.removeprefix("\\\\?\\"))==path,f"unexpected final path: {path}")
+    must(directory or std.links==1, f"unexpected hard link count: {path}")
+    return {"volume_serial":f"{fid.volume:016x}","file_id":bytes(fid.id).hex(),
+            "returned_final_path":str(Path(buf.value.removeprefix("\\\\?\\"))),
+            "bytes":std.eof,"hardlinks":int(std.links),"delete_pending":bool(std.delete_pending),
+            "directory":directory}
+
+def acl_bytes(acl):
+    size=(D*3)()
+    win(acl_info(acl,c.byref(size),c.sizeof(size),2),"GetAclInformation")
+    out=[]
+    must(2<=size[0]<=5,"unexpected ACE count")
+    for i in range(size[0]):
+        ace=V()
+        win(get_ace(acl,i,c.byref(ace)),"GetAce")
+        width=int.from_bytes(c.string_at(ace.value+2,2),"little")
+        must(8<=width<=size[1],"unexpected ACE width")
+        out.append(c.string_at(ace,width))
+    return out
+
+def expected_dacl(desc):
+    present,defaulted,dacl=B(),B(),V()
+    win(descriptor_dacl(desc,c.byref(present),c.byref(dacl),c.byref(defaulted)),"GetSecurityDescriptorDacl")
+    must(present.value and dacl.value,"required explicit DACL")
+    return acl_bytes(dacl)
+
+def confirm_dacl(handle, recipe, expected):
+    owner_pointer,acl,sd=V(),V(),V()
+    error=security_info(handle,1,5,c.byref(owner_pointer),None,c.byref(acl),None,c.byref(sd))
+    if error:
+        raise OSError(error,"GetSecurityInfo")
+    try:
+        control,revision=W(),D()
+        win(descriptor_control(sd,c.byref(control),c.byref(revision)),"GetSecurityDescriptorControl")
+        must(control.value&0x1000 and owner_pointer.value and acl.value,"missing owner or protected DACL")
+        owner_text=V()
+        win(sid_encode(owner_pointer,c.byref(owner_text)),"ConvertSidToStringSidW")
+        try:
+            must(c.wstring_at(owner_text)==owner,"owner differs from approved owner")
+        finally:
+            local_free(owner_text)
+        actual=acl_bytes(acl)
+        must(actual==expected,f"DACL differs from frozen recipe {recipe}")
+        return {"recipe":recipe,"owner_sid":owner,"protected":True,
+                "aces_sha256":digest(b"".join(actual)),"ace_count":len(actual)}
+    finally:
+        local_free(sd)
+
+ledger={
+    "created_directories":[], "created_files":[],
+    "source_reads":0,"source_bytes":0,"target_reads":0,"target_bytes":0,
+    "content_read_requested":0,"content_write_requested":0,"content_write_returned":0,
+    "files_flushed":0, "acl_confirmed_files":0, "acl_confirmed_directories":0,
+}
+decision = {
+    "event_id":"G2-CC02-EARLY-PREPARATION-USER-APPROVE-20261118-01",
+    "issue_id":issue["id"],"decision":"APPROVE",
+    "user_message_item_id":'["request_user_input_async","call_fa01b3f5d59b457c9773691d0eb6c563",0]',
+    "answer_exact":"执行目录准备","authorized_inventory":inventory_record,
+    "target_root":str(target),"owner_sid":owner,"owner_verified_non_elevated":True,
+    "approved_content_budget":budget,"formal_grant_or_run_authorized":False,
+    "recorded_at":now(),
+}
+decision_pin = exclusive_json(decision_file, decision)
+
+def bounded_read(handle,size,side,path):
+    amount=size+1
+    must(ledger["content_read_requested"]+amount<=budget["total_with_sentinel_reserve"],"read envelope exhausted")
+    ledger["content_read_requested"]+=amount
+    ledger[side+"_reads"]+=1
+    data,count=c.create_string_buffer(amount),D()
+    win(read(handle,data,amount,c.byref(count),None),f"ReadFile: {path}")
+    ledger[side+"_bytes"]+=int(count.value)
+    must(count.value==size,f"short or surplus content: {path}")
+    return data.raw[:size]
+
+def read_source(row):
+    record=row["source"]
+    snap=row["source_physical_observation"]
+    p=Path(record["path"])
+    must(p.is_absolute() and not p.is_relative_to(target),"invalid source")
+    must(all(not n.lstat().st_file_attributes&0x400 for n in (*p.parents,p)),f"reparse in source: {p}")
+    with owned(open_existing(p,0x80000000,1,False)) as handle:
+        must(identity(handle,p,False)==snap,f"source physical pin drift: {p}")
+        raw=bounded_read(handle,row["bytes"],"source",p)
+        must(record["bytes"]==row["bytes"] and digest(raw)==record["sha256"]==row["sha256"],
+             f"source digest drift: {p}")
+        must(identity(handle,p,False)==snap,f"source changed during read: {p}")
+        return raw
+
+result={
+    "schema":"cc02-early-preparation-result/1", "status":"STARTED",
+    "started_at":now(), "approved_decision":decision_pin,"inventory":inventory_record,
+    "target_root":str(target), "ledger":ledger,
+    "security_method":"Exact explicit protected DACL at each exclusive creation; independent bottom-up readback, directory root last.",
+    "formal_grant":False,"formal_profile_created":0,"formal_target_runs":0,
+    "actual_Approval_body_reads":0,"project_source_edits":0,"attempt_slots":0,
+}
+guards={}
+step="resolving approved recipe descriptors"
+try:
+    with ExitStack() as stack:
+        acl_specs={}
+        for recipe,sddl in recipes.items():
+            ptr=V()
+            win(sd_decode("O:"+owner+sddl,1,c.byref(ptr),None),"ConvertStringSecurityDescriptorToSecurityDescriptorW")
+            stack.callback(local_free,ptr)
+            acl_specs[recipe]=(Security(c.sizeof(Security),ptr,0),expected_dacl(ptr))
+        for p in reversed((root,*root.parents)):
+            must(not p.lstat().st_file_attributes&0x400,f"reparse in target ancestor: {p}")
+            h=stack.enter_context(owned(open_existing(p,META_READ|(4 if p==root else 0),3,True)))
+            guards[p]=h
+            identity(h,p,True)
+        seen_parent=identity(guards[root],root,True)
+        old_parent=inventory["parent_optional_add_subdirectory_right_probe"]["directory_identity"]
+        must(all(seen_parent[k]==old_parent[k] for k in ("volume_serial","file_id","returned_final_path")),
+             "parent physical identity drift")
+        result["parent_identity_at_prepare"]=seen_parent
+        must(not os.path.lexists(target),"target leaf appeared before creation")
+        known={}
+        for rel,recipe in dir_specs:
+            step=f"directory creation: {rel}"
+            p=target/rel
+            must(p.parent in guards and not os.path.lexists(p),f"directory destination occupied: {p}")
+            descriptor,expected=acl_specs[recipe]
+            win(make_dir(str(p),c.byref(descriptor)),step)
+            item={"relative":str(rel),"phase":"CREATED"}
+            ledger["created_directories"].append(item)
+            h=stack.enter_context(owned(open_existing(p,META_READ,3,True)))
+            guards[p]=h
+            actual=identity(h,p,True)
+            must(actual["volume_serial"]==seen_parent["volume_serial"],f"destination volume drift: {p}")
+            item.update(identity=actual,creation_acl=confirm_dacl(h,recipe,expected))
+            known[p]=actual
+        for rel,row in file_specs:
+            p=target/rel
+            step=f"verify source for {rel}"
+            raw=read_source(row) if row["kind"]=="exact_copy" else bytes.fromhex(row["hex"])
+            must(len(raw)==row["bytes"] and digest(raw)==row["sha256"],f"invalid source: {p}")
+            step=f"file creation: {rel}"
+            must(p.parent in guards and not os.path.lexists(p),f"file destination occupied: {p}")
+            descriptor,expected=acl_specs[row["acl_recipe"]]
+            handle=file_open(str(p),0x40000000|META_READ,1,c.byref(descriptor),1,FILE_FLAGS,None)
+            win(handle not in (None,INVALID),step)
+            item={"relative":str(rel),"phase":"CREATED"}
+            ledger["created_files"].append(item)
+            with owned(handle):
+                start=identity(handle,p,False)
+                must(start["bytes"]==0 and start["volume_serial"]==seen_parent["volume_serial"],
+                     f"new file state for {p}")
+                item.update(identity=start,creation_acl=confirm_dacl(handle,row["acl_recipe"],expected))
+                size=len(raw)
+                must(ledger["content_write_requested"]+size<=budget["content_write_cap"],"write envelope exhausted")
+                ledger["content_write_requested"]+=size
+                array=c.create_string_buffer(raw,size)
+                returned=D()
+                step=f"file write: {rel}"
+                win(write(handle,array,size,c.byref(returned),None),step)
+                ledger["content_write_returned"]+=int(returned.value)
+                item["write_returned"]=int(returned.value)
+                must(returned.value==size,f"short write: {p}")
+                step=f"file flush: {rel}"
+                win(flush(handle),step)
+                ledger["files_flushed"]+=1
+                after=identity(handle,p,False)
+                must(after["file_id"]==start["file_id"] and after["bytes"]==size,f"write identity drift: {p}")
+                known[p]=after
+                item.update(phase="FLUSHED",identity=after)
+            item["writer_close_confirmed"]=True
+        step="validate exact directory entries"
+        for rel,_ in dir_specs:
+            p=target/rel
+            expected_entries={q.name for q in known if q.parent==p}
+            actual_entries={q.name for q in p.iterdir()}
+            must(expected_entries==actual_entries,f"directory membership differs: {p}")
+        file_items={row["relative"]:row for row in ledger["created_files"]}
+        for rel,row in sorted(file_specs,key=lambda x:(-len(x[0].parts),str(x[0]).casefold())):
+            step=f"independent readback: {rel}"
+            p=target/rel
+            with owned(open_existing(p,0x80000000|META_READ,1,False)) as h:
+                must(identity(h,p,False)==known[p],f"target file identity changed: {p}")
+                recipe=row["acl_recipe"]
+                acl=confirm_dacl(h,recipe,acl_specs[recipe][1])
+                actual=bounded_read(h,row["bytes"],"target",p)
+                must(digest(actual)==row["sha256"] and identity(h,p,False)==known[p],
+                    f"target content or File ID differs: {p}")
+            ledger["acl_confirmed_files"]+=1
+            file_items[str(rel)].update(phase="VERIFIED",final_acl=acl,sha256=row["sha256"])
+        dir_items={row["relative"]:row for row in ledger["created_directories"]}
+        for rel,recipe in reversed(dir_specs):
+            step=f"bottom-up directory DACL readback: {rel}"
+            p=target/rel
+            with owned(open_existing(p,META_READ,3,True)) as h:
+                actual=identity(h,p,True)
+                must(actual["volume_serial"]==known[p]["volume_serial"] and actual["file_id"]==known[p]["file_id"],
+                    f"target directory identity changed: {p}")
+                acl=confirm_dacl(h,recipe,acl_specs[recipe][1])
+            ledger["acl_confirmed_directories"]+=1
+            dir_items[str(rel)].update(phase="VERIFIED",identity=actual,final_acl=acl)
+        keys={(x["volume_serial"],x["file_id"]) for x in known.values()}
+        must(len(keys)==200,"non-unique destination physical objects")
+        must((ledger["source_reads"],ledger["target_reads"],ledger["files_flushed"])==(186,187,187),"attempt counts")
+        must((ledger["source_bytes"],ledger["target_bytes"])==(10306962,10306973),"read counts")
+        must(ledger["content_read_requested"]==20614308,"sentinel accounting")
+        must(ledger["content_write_requested"]==ledger["content_write_returned"]==10306973,"write accounting")
+        must((ledger["acl_confirmed_files"],ledger["acl_confirmed_directories"])==(187,13),"final protection accounting")
+        result["prepared_root_identity"]=dir_items["."]["identity"]
+        step="close held directory and ancestor handles"
+    result["status"]="CC02_EARLY_PREPARATION_VERIFIED"
+    result["all_owned_handles_closed"]=True
+except BaseException as error:
+    result.update(status="CC02_EARLY_PREPARATION_STOPPED",
+                  failed_step=step,error_type=type(error).__name__,error=str(error),
+                  traceback=traceback.format_exc(),no_automatic_retry=True)
+result["finished_at"]=now()
+record=exclusive_json(result_file,result)
+print(json.dumps({"status":result["status"],"record":record,"decision":decision_pin,
+                  "counts":{k:v for k,v in ledger.items() if not isinstance(v,list)},
+                  "fail":result.get("error"),"step":result.get("failed_step")}))
+if result["status"]!="CC02_EARLY_PREPARATION_VERIFIED":
+    sys.exit(1)
+'@ | & $py -I -S -B -X utf8 -
+exit $LASTEXITCODE

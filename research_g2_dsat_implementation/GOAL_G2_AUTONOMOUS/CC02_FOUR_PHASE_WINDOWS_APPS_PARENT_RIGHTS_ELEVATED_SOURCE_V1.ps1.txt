@@ -1,0 +1,128 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+if($root -cne 'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS'){throw 'One directory source boundary'}
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02RuntimeRights
+{
+    const uint Mutation=0x000d0156;
+    const uint Full=0x1f01ff,Read=0x120089,Write=0x120116,Execute=0x1200a0;
+    [StructLayout(LayoutKind.Sequential)]
+    struct Mapping {internal uint Read,Write,Execute,All;}
+
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string name,uint access,uint share,IntPtr security,uint mode,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,StringBuilder output,uint size,uint flags);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int query,[Out]byte[] bytes,int length);
+    [DllImport("advapi32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetKernelObjectSecurity(SafeFileHandle h,uint request,[Out]byte[] sd,int capacity,out int used);
+    [DllImport("advapi32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool DuplicateToken(SafeAccessTokenHandle original,int level,out SafeAccessTokenHandle duplicate);
+    [DllImport("advapi32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool AccessCheck(byte[] sd,SafeAccessTokenHandle token,uint access,ref Mapping map,[Out]byte[] privileges,
+        ref int length,out uint granted,[MarshalAs(UnmanagedType.Bool)] out bool allowed);
+
+    static void Win(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static string Hex(byte[] bytes)=>Convert.ToHexString(bytes).ToLowerInvariant();
+    public static SafeAccessTokenHandle QueryToken(SafeAccessTokenHandle original)
+    {
+        Win(DuplicateToken(original,2,out var duplicate));return duplicate;
+    }
+    public static SafeFileHandle Open(string path,bool directory)
+    {
+        var h=CreateFileW(path,0x20080,directory?3u:1u,IntPtr.Zero,3,
+            directory?0x02200000u:0x00200000u,IntPtr.Zero);
+        if(h.IsInvalid){int err=Marshal.GetLastWin32Error();h.Dispose();throw new Win32Exception(err);}
+        return h;
+    }
+    static uint Expand(uint mask)
+    {
+        uint result=mask&0x0fffffff;
+        if((mask&0x80000000)!=0)result|=Read;
+        if((mask&0x40000000)!=0)result|=Write;
+        if((mask&0x20000000)!=0)result|=Execute;
+        if((mask&0x10000000)!=0)result|=Full;
+        return result;
+    }
+    public sealed record Grant(string Sid,string Mask);
+    public sealed record Result(string FileId,string Owner,int DescriptorBytes,string DescriptorSha,
+        int Links,bool DeletePending,string GrantedMask,bool Mutates,Grant[] MutationAllowAces,int UnclassifiedAces);
+
+    public static Result Facts(SafeFileHandle original,string path,bool directory,SafeAccessTokenHandle token)
+    {
+        var shape=new byte[8];Win(GetFileInformationByHandleEx(original,9,shape,shape.Length));
+        if((BitConverter.ToUInt32(shape,0)&0x410)!=(directory?0x10u:0u))
+            throw new InvalidOperationException("ACLSourceKind");
+        var name=new StringBuilder(512);
+        uint n=GetFinalPathNameByHandleW(original,name,512,0);
+        if(n==0)throw new Win32Exception(Marshal.GetLastWin32Error());
+        if(n>=512||!String.Equals(name.ToString(),@"\\?\"+path,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("ACLSourcePath");
+        var id=new byte[24];Win(GetFileInformationByHandleEx(original,18,id,id.Length));
+        var standard=new byte[24];Win(GetFileInformationByHandleEx(original,1,standard,standard.Length));
+        var sd=new byte[16384];
+        Win(GetKernelObjectSecurity(original,7,sd,sd.Length,out int used));
+        if(used<20||used>sd.Length)throw new InvalidOperationException("ACLSourceWidth");
+        Array.Resize(ref sd,used);
+        var acl=new RawSecurityDescriptor(sd,0);
+        if(acl.Owner==null||acl.DiscretionaryAcl==null)throw new InvalidOperationException("ACLSourceNullAuthority");
+        var allow=new List<Grant>();
+        int unknown=0;
+        foreach(var ace in acl.DiscretionaryAcl){
+            if((ace.AceFlags&AceFlags.InheritOnly)!=0)continue;
+            if(ace is QualifiedAce q){
+                uint flags=Expand(unchecked((uint)q.AccessMask))&Mutation;
+                if(q.AceQualifier==AceQualifier.AccessAllowed&&flags!=0)
+                    allow.Add(new Grant(q.SecurityIdentifier.Value,"0x"+flags.ToString("x8")));
+            }else unknown++;
+        }
+        var mapping=new Mapping{Read=Read,Write=Write,Execute=Execute,All=Full};
+        byte[] privileges=new byte[1024];int privilegeLength=privileges.Length;
+        Win(AccessCheck(sd,token,0x02000000,ref mapping,privileges,ref privilegeLength,out uint granted,out bool access));
+        int links=BitConverter.ToInt32(standard,16);
+        return new Result(Hex(id),acl.Owner.Value,sd.Length,Hex(SHA256.HashData(sd)),links,standard[20]!=0,
+            "0x"+granted.ToString("x8"),access&&(granted&Mutation)!=0,allow.ToArray(),unknown);
+    }
+}
+'@ -ErrorAction Stop
+$who=[Security.Principal.WindowsIdentity]::GetCurrent([Security.Principal.TokenAccessLevels]::Query -bor [Security.Principal.TokenAccessLevels]::Duplicate)
+$token=$null;$h=$null
+try{
+    $admin=[Security.Principal.WindowsPrincipal]::new($who).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if(!$admin -or $who.User.Value -cne 'S-1-5-21-3999791725-3004789629-844009965-1001'){
+        throw 'Exact elevated diagnostic account'
+    }
+    $token=[CC02RuntimeRights]::QueryToken($who.AccessToken)
+    $target='C:\Program Files\WindowsApps'
+    $facts=$null;$issue=$null
+    try{
+        $h=[CC02RuntimeRights]::Open($target,$true)
+        $facts=[CC02RuntimeRights]::Facts($h,$target,$true,$token)
+    }catch{
+        $why=$_.Exception.GetBaseException()
+        $issue=if($why -is [ComponentModel.Win32Exception]){'win32-'+$why.NativeErrorCode}else{$why.Message}
+    }
+    $row=[ordered]@{schema='cc02-windowsapps-parent-one-elevated-read-v1';pid=$PID;recordedAt=(Get-Date).ToString('o');
+        created=(Get-Process -Id $PID).StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture);
+        sid=$who.User.Value;administrator=$admin;path=$target;
+        state=if($null -ne $facts){'OBSERVED'}else{'UNKNOWN'};facts=$facts;issue=$issue;
+        formalStarts=0;protectedWrites=0}
+}finally{
+    if($h){$h.Dispose()}
+    if($token){$token.Dispose()}
+    $who.Dispose()
+}
+$f=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_WINDOWS_APPS_PARENT_RIGHTS_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$data=$enc.GetBytes(($row|ConvertTo-Json -Depth 10 -Compress)+[char]10);$f.Write($data);$f.Flush($true)}finally{$f.Dispose()}

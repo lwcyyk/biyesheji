@@ -1,0 +1,254 @@
+"""Build one successor using the exact preserved supervisor predecessor."""
+from pathlib import Path
+from _sha2 import sha256
+import ast
+import json
+
+BASE = Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+OLD = Path(r'D:\毕业设计\auth-lifecycle\scripts\run_g2_native_platform_qualification.py')
+NEW = OLD.with_name('run_g2_native_platform_qualification_single_sink.py')
+RAW = OLD.read_bytes()
+EXPECTED = '15b766906d7186c2b0a8ef71ca765277f102c0aa785bb7eee51205b97c8cc1be'
+assert sha256(RAW).hexdigest() == EXPECTED
+text = RAW.decode('utf-8').replace('\r\n', '\n')
+text = text.replace('run_g2_native_platform_qualification_v1.py', 'run_g2_native_platform_qualification_single_sink_v1.py')
+
+CLASS = r'''
+class RawFileSink:
+    """One original append object; finalize only after every writer is terminal.
+
+    Management handles belong to trusted elevated S. Ordinary pathname access
+    is read-only. The cap applies to accepted append bytes while the guard is
+    held, under the independently required writer/authority/lifetime proof.
+    """
+    def __init__(self, module, api, path, maximum, sddl):
+        self.module, self.api, self.path, self.maximum = module, api, Path(path), maximum
+        self.guard = self.writer = None
+        self.locked = False
+        self.final = None
+        self.overlapped = ctypes.create_string_buffer(32)
+        self.overlapped[16:20] = (maximum & 0xffffffff).to_bytes(4, 'little')
+        self.overlapped[20:24] = (maximum >> 32).to_bytes(4, 'little')
+        need(type(maximum) is int and 0 <= maximum <= 2097152, 'RAW_SINK_BOUND')
+        kernel = ctypes.WinDLL(r'C:\Windows\System32\kernel32.dll', use_last_error=True)
+        self.lock = kernel.LockFileEx
+        self.unlock = kernel.UnlockFileEx
+        self.information = kernel.GetHandleInformation
+        signature = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                     ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        self.lock.argtypes, self.lock.restype = signature, ctypes.c_int32
+        self.unlock.argtypes, self.unlock.restype = [ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p], ctypes.c_int32
+        self.information.argtypes, self.information.restype = [ctypes.c_void_p,ctypes.c_void_p],ctypes.c_int32
+        try:
+            self.guard = api.open(self.path, 0xc0020080, create=True, sddl=sddl, share=3)
+            self.initial = api.identity(self.guard, self.path)
+            need(self.initial['bytes'] == 0, 'RAW_SINK_NEW_EMPTY')
+            descriptor = api.descriptor(self.guard)
+            need(descriptor['protected'] and descriptor['owner'] == 'S-1-5-32-544', 'RAW_SINK_OWNER')
+            ordinary = api.linked_ordinary_token()
+            try:
+                access = api.allowed_mask(descriptor['raw'], ordinary)
+                need(access & 0xd0156 == 0 and access & 1, 'RAW_SINK_PATH_WRITE_EXCLUSION')
+            finally:
+                ordinary.close()
+            self.authority = {'owner':descriptor['owner'], 'protected':True,
+                'descriptor_sha256':descriptor['sha256'], 'descriptor_raw_hex':descriptor['raw'].hex(),
+                'ordinary_path_access_mask':access,
+                'trusted_management_writers':'SYSTEM and elevated Administrators; no peer-admin isolation claim'}
+            api.budget.charge('LockFileEx_raw_cap')
+            api.win(self.lock(self.guard.value, 3, 0, 1, 0, self.overlapped), 'raw append boundary')
+            self.locked = True
+            # Only FILE_APPEND_DATA, SYNCHRONIZE, READ_CONTROL and READ_ATTRIBUTES.
+            self.writer = api.open(self.path, 0x120084, sddl=sddl, inherit=True, share=3)
+            need(api.identity(self.writer, self.path) == self.initial, 'RAW_SINK_SAME_WRITER_OBJECT')
+            flags = ctypes.c_uint32()
+            api.budget.charge('GetHandleInformation_raw_append', read=4)
+            api.win(self.information(self.writer.value, ctypes.byref(flags)), 'raw inherit flag')
+            need(flags.value & 1, 'RAW_SINK_INHERIT_FLAG')
+            self.writer_access = 0x120084
+            # A conservative payload reservation, separately identified from
+            # actual native calls and from terminal accepted-byte observations.
+            api.budget.charge('accounting_control:reserve_raw_accepted_bytes', write=maximum)
+        except BaseException:
+            # No child has received this instance yet. Partial objects remain
+            # recorded by the caller's pre-registered sink instance.
+            raise
+
+    def parent_writer_close(self):
+        if self.writer is not None and not self.writer.closed:
+            self.writer.close(tail=self.api.budget.cleanup)
+
+    def finalize(self, all_writers_terminal):
+        need(all_writers_terminal is True, 'RAW_SINK_WRITER_TERMINAL_UNKNOWN')
+        self.parent_writer_close()
+        if self.guard is None:
+            return {'state':'NO_OBJECT_CREATED'}
+        need(self.locked and not self.guard.closed, 'RAW_SINK_GUARD_UNKNOWN')
+        final_locked = self.api.identity(self.guard, self.path)
+        need(final_locked['identity'] == self.initial['identity'] and
+             0 <= final_locked['bytes'] <= self.maximum, 'RAW_SINK_ID_OR_ACCEPTANCE_UNKNOWN')
+        self.api.budget.charge('UnlockFileEx_after_all_writers_terminal', tail=True)
+        self.api.win(self.unlock(self.guard.value, 0, 1, 0, self.overlapped), 'raw unlock after writers')
+        self.locked = False
+        self.api.flush(self.guard)
+        self.guard.close(tail=True)
+        # The new reader denies sharing with every future write open. The
+        # protected ACL excludes ordinary writers throughout the transition.
+        with self.api.open(self.path, 0x80020080, share=1) as reader:
+            observed = self.api.identity(reader, self.path)
+            need(observed == final_locked, 'RAW_SINK_INDEPENDENT_SAME_OBJECT')
+            digest = hashlib.sha256()
+            remaining = observed['bytes']
+            while remaining:
+                size = min(8192, remaining)
+                raw = self.api.read(reader, size, tail=True)
+                need(len(raw) == size, 'RAW_SINK_SHORT_READ')
+                digest.update(raw)
+                remaining -= size
+            need(self.api.read(reader, 1, tail=True) == b'', 'RAW_SINK_FILE_EOF_UNKNOWN')
+            self.api.source_end_identity(reader, observed)
+        self.final = {'path':str(self.path), 'bytes':observed['bytes'], 'sha256':digest.hexdigest(),
+            'identity':observed['identity'], 'initial':self.initial, 'authority':self.authority,
+            'writer_access':self.writer_access, 'reserved_accepted_bytes':self.maximum,
+            'actual_accepted_bytes':observed['bytes'], 'physical_raw_objects':1,
+            'terminal_writers_confirmed':True, 'stream_kind':'REGULAR_FILE',
+            'eof_basis':'REGULAR_FILE_EOF_AFTER_WRITER_TERMINAL', 'eof':True,
+            'guard_release_after_writers':True, 'management_flush_returned':True,
+            'same_object_readback':True, 'guard_and_reader_close_returned':True,
+            'complete_payload_demand':'REQUIRES_SOURCE_BOUND_NORMAL_AND_FAILURE_PROOF'}
+        return self.final
+
+    def retain(self, reason):
+        handles = [h for h in (self.writer,self.guard) if h is not None and not h.closed]
+        for handle in handles:
+            if handle not in self.api.budget.retained:
+                self.api.budget.retained.append(handle)
+        return {'path':str(self.path), 'state':'UNKNOWN', 'reason':reason,
+            'locked_in_current_process':self.locked, 'retained_handles':[h.name for h in handles],
+            'post_supervisor_exit_custody':'UNKNOWN_REQUIRES_EXTERNAL_CUSTODIAN',
+            'complete_payload':False}
+
+
+def new_raw_sink(sinks, module, api, path, maximum, sd):
+    # Register partial construction before the first native effect.
+    sink = RawFileSink.__new__(RawFileSink)
+    sinks.append(sink)
+    RawFileSink.__init__(sink,module,api,path,maximum,sd)
+    return sink
+
+
+'''
+text = text.replace('def run(bundle, api, module, inputs, proof, template):', CLASS+'def run(bundle, api, module, inputs, proof, template):')
+needle = '    budget = bundle["external_limits"]\n'
+text = text.replace(needle, '''    streams = proof.get("outer_streams", {})
+    need(streams.get("layout") == "DIRECT_APPEND_SINGLE_RAW_OBJECT_V1"
+         and streams.get("complete_normal_failure_implicit_output_demand_proved") is True
+         and streams.get("single_object_authority_and_writer_lifetime_proved") is True
+         and streams.get("accepted_bytes_are_R6_unit") is True, "RAW_STREAM_FULL_DEMAND_PROOF")
+    need(streams.get("stdout_cap") == bundle["outer_stdout_cap"]
+         and streams.get("stderr_cap") == bundle["outer_stderr_cap"], "RAW_STREAM_BOUND_BINDING")
+'''+needle)
+text = text.replace('anchors, owned, captures, issues = [], [], [], []','anchors, owned, sinks, issues = [], [], [], []')
+text = text.replace('    watcher = None\n    state =', '''    watcher = None
+    stop_lock = threading.Lock()
+    stop_issued = False
+    def stop_guardian():
+        nonlocal stop_issued
+        with stop_lock:
+            if stop_issued or guardian is None:
+                return
+            stop_issued = True
+        kernel = ctypes.WinDLL(r"C:\\Windows\\System32\\kernel32.dll", use_last_error=True)
+        stop = kernel.TerminateJobObject
+        stop.argtypes, stop.restype = [ctypes.c_void_p,ctypes.c_uint32],ctypes.c_int32
+        api.budget.charge("TerminateJobObject_exact_external_G_once",tail=True)
+        state["G_stop_returned"] = bool(stop(guardian.value,125))
+        state["G_stop_last_error"] = ctypes.get_last_error()
+    state =''')
+text = text.replace('''        stdout_r,stdout_w=api.pipe(child_reads=False)
+        stderr_r,stderr_w=api.pipe(child_reads=False)
+        owned += [stdin_r,stdin_w,stdout_r,stdout_w,stderr_r,stderr_w]''','''        owned += [stdin_r,stdin_w]
+        stdout_sink = new_raw_sink(sinks,module,api,root/"outer_stdout.raw",bundle["outer_stdout_cap"],sd)
+        stderr_sink = new_raw_sink(sinks,module,api,root/"outer_stderr.raw",bundle["outer_stderr_cap"],sd)
+        stdout_w,stderr_w = stdout_sink.writer,stderr_sink.writer''')
+text = text.replace('''        for handle in (stdin_r,stdin_w,stdout_w,stderr_w):handle.close()
+        captures=[module.PipeCapture(api,stdout_r,bundle["outer_stdout_cap"]),
+                  module.PipeCapture(api,stderr_r,bundle["outer_stderr_cap"])]
+        for capture in captures:capture.start()''','''        for handle in (stdin_r,stdin_w):handle.close()
+        for sink in sinks:sink.parent_writer_close()''')
+text = text.replace('''                api.budget.charge("TerminateProcess_original_P_hard_deadline",tail=True)
+                api.win(api.TerminateProcess(process.value,124),"original P hard stop")''','''                try:stop_guardian()
+                except BaseException as error:
+                    state["outer_hard_stop_issue"] = type(error).__name__''')
+text = text.replace('            need(all(capture.issue is None for capture in captures),"OUTER_STREAM_CAPACITY")\n','')
+text = text.replace('''        stdout,stderr=captures[0].confirmed(2),captures[1].confirmed(2)
+        state.update(stdout_eof=True,stderr_eof=True,stdout_bytes=len(stdout),stderr_bytes=len(stderr))
+''','')
+start = text.index('    finally:\n        api.budget.cleanup=True\n', text.index('def run('))
+end = text.index('    state["issues"]=issues;', start)
+text = text[:start]+'''    finally:
+        api.budget.cleanup=True
+        deadline_stop.set()
+        if watcher is not None:
+            watcher.join(1)
+            if watcher.is_alive():issues.append({"type":"UNKNOWN","message":"OUTER_WATCHDOG_UNKNOWN"})
+        terminal_safe = process is None and not state["formal_P_create_issued"]
+        if process is not None:
+            try:
+                if not api.wait(process,0,tail=True):
+                    stop_guardian()
+                    need(api.wait(process,5000,tail=True),"ORIGINAL_P_TERMINAL_UNKNOWN")
+                state["final_P_exit"] = api.exit_code(process)
+                state["final_P_terminal"] = api.terminal_fingerprint(process,state["P_identity"])
+                # On failures the guarded descendants must also be observed
+                # empty before an inherited raw-file lock is released.
+                snap = guardian_snapshot(api,guardian)
+                if snap["active"]:
+                    stop_guardian()
+                    until = time.monotonic()+5
+                    while snap["active"] and time.monotonic()<until:
+                        time.sleep(0.025)
+                        snap = guardian_snapshot(api,guardian)
+                state["G_before_sink_finalize"] = snap
+                need(snap["active"] == 0,"GUARDIAN_WRITERS_TERMINAL_UNKNOWN")
+                terminal_safe = True
+            except BaseException as error:
+                issues.append({"type":type(error).__name__,"message":str(error)})
+        state["outer_streams"] = []
+        for sink in sinks:
+            try:
+                state["outer_streams"].append(sink.finalize(terminal_safe))
+            except BaseException as error:
+                issues.append({"type":type(error).__name__,"message":str(error)})
+                state["outer_streams"].append(sink.retain("TERMINAL_OR_FILE_FINALIZATION_UNKNOWN"))
+        for handle in (thread,process,guardian):
+            if handle is not None and not handle.closed:
+                try:handle.close(tail=True)
+                except BaseException as error:issues.append({"type":type(error).__name__,"message":str(error)})
+        for handle in reversed(owned+anchors):
+            if not handle.closed:
+                try:handle.close(tail=True)
+                except BaseException as error:issues.append({"type":type(error).__name__,"message":str(error)})
+        inputs.close()
+    if issues:state["execution"] = "INCOMPLETE"
+'''+text[end:]
+out = text.encode('utf-8')
+ast.parse(out)
+assert b'captures' not in out and b'PipeCapture(' not in out
+assert OLD.read_bytes() == RAW
+with NEW.open('xb') as file:file.write(out)
+oldtree,newtree=ast.parse(RAW),ast.parse(out)
+names = ('runtime','load_sdk','publish','create_guardian','guardian_snapshot','create_ordinary','main')
+unchanged = {n:ast.dump(next(x for x in oldtree.body if getattr(x,'name',None)==n),include_attributes=False)==
+    ast.dump(next(x for x in newtree.body if getattr(x,'name',None)==n),include_attributes=False) for n in names}
+assert all(unchanged.values())
+result={'schema':'g2-single-raw-object-successor-static/1','predecessor_sha256':EXPECTED,
+    'source':{'path':str(NEW),'bytes':len(out),'sha256':sha256(out).hexdigest()},
+    'preserved_functions_AST':unchanged,'syntax':'PASS','old_bytes_preserved':OLD.read_bytes()==RAW,
+    'Native_adapter_unchanged':True,'raw_layout':'DIRECT_APPEND_SINGLE_RAW_OBJECT_V1',
+    'added_proof_gate':'complete demand and actual single-object writer authority/lifetime',
+    'formal_Native_runs':0,'full_joint_proof':False}
+with (BASE/'G2_SINGLE_RAW_SINK_SOURCE_STATIC_V1.json').open('xb') as f:
+    f.write(json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(result,ensure_ascii=False))

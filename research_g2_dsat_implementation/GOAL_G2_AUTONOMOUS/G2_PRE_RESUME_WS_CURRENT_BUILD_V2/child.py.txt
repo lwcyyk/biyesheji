@@ -1,0 +1,56 @@
+import _sha2, json, msvcrt, os, sys, time
+
+case, root, name, size_text, expected_hash = sys.argv[1:]
+size = int(size_text)
+with open(os.path.join(root, name), "rb", buffering=0) as source:
+    raw = source.read(size + 1)
+assert len(raw) == size and _sha2.sha256(raw).hexdigest() == expected_hash
+del raw
+sys.path.insert(0, root)
+import g2_platform_abi as abi
+
+def invoke(operation, *args):
+    frame = abi.Frame()
+    abi.invoke(frame, operation, args)
+    result = frame.snapshot()
+    frame.ack()
+    return result["raw_return"]
+
+def working_set(handle):
+    buffers = (bytearray(8), bytearray(8), bytearray(4))
+    assert invoke(33, handle, *buffers) == 1
+    return dict(zip(("minimum", "maximum", "flags"),
+                    (int.from_bytes(value, "little") for value in buffers)))
+
+handle = invoke(11)
+initial = working_set(handle)
+assert initial["minimum"] == 204800 and initial["maximum"] == 33554432
+assert initial["flags"] & 4 and not initial["flags"] & 8
+allocation = bytearray(50331648)
+for offset in range(0, len(allocation), 4096):
+    allocation[offset] = 65
+memory = bytearray(80)
+memory[:4] = (80).to_bytes(4, "little")
+assert invoke(32, handle, memory, 80) == 1
+after_touch = working_set(handle)
+origins = sorted({module.__file__ for module in tuple(sys.modules.values())
+                  if getattr(module, "__file__", None) and not module.__file__.startswith("<")})
+code = sys.orig_argv[sys.orig_argv.index("-c") + 1]
+report = {
+    "case": case, "pid": os.getpid(), "allocation": len(allocation),
+    "initial": initial, "after_touch": after_touch,
+    "memory": {key: int.from_bytes(memory[pos:pos+8], "little")
+               for key, pos in (("peak_working", 8), ("working", 16),
+                                ("peak_pagefile", 64), ("private", 72))},
+    "abi_explicit_read": {"calls": 1, "requested": size + 1, "returned": size},
+    "code_sha256": _sha2.sha256(code.encode()).hexdigest(),
+    "origins": origins,
+}
+msvcrt.setmode(1, os.O_BINARY)
+msvcrt.setmode(2, os.O_BINARY)
+marker = ("fixed-working-set:" + case + "\n").encode()
+assert os.write(2, marker) == len(marker)
+payload = (json.dumps(report, separators=(",", ":")) + "\n").encode()
+assert len(payload) <= 8192 and os.write(1, payload) == len(payload)
+if case == "PLANNED_STOP":
+    time.sleep(30)

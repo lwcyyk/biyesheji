@@ -1,0 +1,117 @@
+"""Two fixed owned-pipe observations of return versus received prefix.
+
+Standard Win32 measurement only: one write per case, no project/Job/process.
+No production mechanism, format, source or ACL is changed.
+"""
+from pathlib import Path
+from hashlib import sha256
+import ctypes as c
+from ctypes import wintypes as wt
+import datetime,json,threading,time,os
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+OUT=R/'G2_OWNED_PIPE_COMPLETION_ACCOUNT_ACTUAL_V1.json';assert not OUT.exists()
+K=c.WinDLL('kernel32',use_last_error=True);api_counts={}
+def bind(name,result,args):
+    f=getattr(K,name);f.restype=result;f.argtypes=args
+    def invoke(*values):
+        api_counts[name]=api_counts.get(name,0)+1
+        return f(*values)
+    return invoke
+CreatePipe=bind('CreatePipe',wt.BOOL,[c.POINTER(wt.HANDLE),c.POINTER(wt.HANDLE),c.c_void_p,wt.DWORD])
+GetInfo=bind('GetNamedPipeInfo',wt.BOOL,[wt.HANDLE]+[c.POINTER(wt.DWORD)]*4)
+Peek=bind('PeekNamedPipe',wt.BOOL,[wt.HANDLE,c.c_void_p,wt.DWORD,c.POINTER(wt.DWORD),c.POINTER(wt.DWORD),c.POINTER(wt.DWORD)])
+Read=bind('ReadFile',wt.BOOL,[wt.HANDLE,c.c_void_p,wt.DWORD,c.POINTER(wt.DWORD),c.c_void_p])
+Write=bind('WriteFile',wt.BOOL,[wt.HANDLE,c.c_void_p,wt.DWORD,c.POINTER(wt.DWORD),c.c_void_p])
+Close=bind('CloseHandle',wt.BOOL,[wt.HANDLE]);Tid=bind('GetCurrentThreadId',wt.DWORD,[])
+def need(v,n):
+    if not v:raise RuntimeError(n)
+def fresh(p,b):
+    with p.open('xb')as f:need(f.write(b)==len(b),'SHORT_WRITE')
+def fref(p):
+    b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+payload=bytes(range(256))*128
+rows=[]
+for name in ('SUCCESS_BOUNDARY','READ_END_CLOSED_AFTER10000'):
+    rh,wh=wt.HANDLE(),wt.HANDLE();need(CreatePipe(c.byref(rh),c.byref(wh),None,4096),'OWN_PIPE_CREATE')
+    flags,outbuf,inbuf,maxinst=[wt.DWORD()for _ in range(4)]
+    need(GetInfo(rh,c.byref(flags),c.byref(outbuf),c.byref(inbuf),c.byref(maxinst)),'OWN_PIPE_INFO')
+    info=dict(flags=flags.value,out_buffer=outbuf.value,in_buffer=inbuf.value,max_instances=maxinst.value)
+    quota=max(outbuf.value,inbuf.value);need(quota==4096,'THIS_FIXED_OBSERVATION_QUOTA')
+    def available():
+        count=wt.DWORD();need(Peek(rh,None,0,None,c.byref(count),None),'OWN_PIPE_PEEK');return count.value
+    need(available()==0,'INITIAL_EMPTY')
+    buf=c.create_string_buffer(payload,len(payload));entered=threading.Event();done=threading.Event();status={}
+    def writer():
+        n=wt.DWORD();status['native_tid']=Tid();status['before_native_at_ns']=time.perf_counter_ns();entered.set()
+        ok=bool(Write(wh,buf,len(payload),c.byref(n),None));error=c.get_last_error()if not ok else 0
+        status.update(returned_at_ns=time.perf_counter_ns(),returned=ok,last_error=error,raw_output_DWORD=n.value,
+                      returned_bytes=n.value if ok else 'UNKNOWN',failed_outparam_not_promoted=not ok)
+        done.set()
+    th=threading.Thread(target=writer,name='G2-'+name,daemon=False);th.start();need(entered.wait(5),'WRITER_ENTERED')
+    start=time.monotonic();n=available()
+    while not n and not done.is_set()and time.monotonic()-start<5:
+        time.sleep(0.001);n=available()
+    initial=dict(available=n,writer_return_observed=done.is_set(),at_ns=time.perf_counter_ns())
+    received=bytearray();reads=[];points=[];reader_closed=False;timed_out=False
+    def read_to(total):
+        deadline=time.monotonic()+10
+        while len(received)<total:
+            n=available()
+            if n:
+                request=min(4096,n,total-len(received));b=c.create_string_buffer(request);got=wt.DWORD()
+                ok=bool(Read(rh,b,request,c.byref(got),None));error=c.get_last_error()if not ok else 0
+                reads.append(dict(requested=request,returned=ok,raw_DWORD=got.value,last_error=error))
+                need(ok and 0<got.value<=request,'READ_AVAILABLE_PREFIX');received.extend(b.raw[:got.value])
+            elif done.is_set():raise RuntimeError('WRITER_RETURNED_WITH_MISSING_FIXED_BYTES')
+            elif time.monotonic()>deadline:
+                fresh(R/(name+'_PIPE_UNKNOWN_V1.json'),json.dumps(dict(state='UNKNOWN_WRITER_RETAINED_NO_RESTART',pid=os.getpid(),native_tid=status.get('native_tid'),received=len(received)),indent=2).encode()+b'\n')
+                print('UNKNOWN_WRITER_RETAINED_NO_RESTART',flush=True)
+                while not available()and not done.wait(1):pass
+            else:time.sleep(0.001)
+    if name=='SUCCESS_BOUNDARY':
+        # One byte before the data-consumption threshold, then precisely at it.
+        read_to(len(payload)-quota-1)
+        return_observed=done.wait(0.1)
+        points.append(dict(read=len(received),available=available(),writer_return_observed=return_observed,observation_window_ms=100,at_ns=time.perf_counter_ns()))
+        read_to(len(payload)-quota)
+        return_observed=done.wait(1)
+        points.append(dict(read=len(received),available=available(),writer_return_observed=return_observed,observation_window_ms=1000,at_ns=time.perf_counter_ns()))
+        read_to(len(payload))
+    else:
+        read_to(10000)
+        points.append(dict(read=len(received),available=available(),writer_return_observed=done.is_set(),at_ns=time.perf_counter_ns()))
+        reader_closed=bool(Close(rh));need(reader_closed,'READ_ENDPOINT_CLOSE_ONCE')
+    if not done.wait(5):
+        timed_out=True;fresh(R/(name+'_PIPE_RETURN_UNKNOWN_V1.json'),json.dumps(dict(state='UNKNOWN_NATIVE_RETURN_RETAINED_NO_RESTART',pid=os.getpid(),native_tid=status.get('native_tid'),received=len(received)),indent=2).encode()+b'\n')
+        print('UNKNOWN_NATIVE_RETURN_RETAINED_NO_RESTART',flush=True)
+        while not done.wait(1):pass
+    th.join();need(not th.is_alive(),'ORIGINAL_WRITER_JOINED')
+    writer_closed=bool(Close(wh));need(writer_closed,'WRITE_ENDPOINT_CLOSE_ONCE')
+    eof=None
+    if not reader_closed:
+        b=c.create_string_buffer(1);got=wt.DWORD();ok=bool(Read(rh,b,1,c.byref(got),None));error=c.get_last_error()if not ok else 0
+        eof=dict(requested=1,returned=ok,last_error=error,raw_DWORD=got.value)
+        reader_closed=bool(Close(rh));need(reader_closed,'READ_ENDPOINT_CLOSE_AFTER_EOF')
+    raw=R/('G2_OWNED_PIPE_'+name+'_V1.received.raw');fresh(raw,bytes(received))
+    expected=(status['returned']and status['returned_bytes']==32768 and bytes(received)==payload and eof and eof['last_error']==109)if name=='SUCCESS_BOUNDARY'else(not status['returned']and bytes(received)==payload[:10000])
+    row=dict(case=name,state='PASS_FIXED_CASE'if expected and not timed_out else'INCOMPLETE',pipe_info=info,initial=initial,points=points,
+      writer=status,read_events=reads,known_received_prefix=fref(raw),known_prefix_matches=True,
+      eof=eof,reader_closed=reader_closed,writer_closed=writer_closed,writer_thread_joined=True,
+      false_WriteFile_success_bytes_not_assumed=not status['returned'],
+      snapshot_negative_return_flags_are_observation_only=True)
+    rows.append(row);print(json.dumps(dict(case=name,state=row['state'],points=points,writer=status,received=len(received)),ensure_ascii=True),flush=True)
+    need(row['state']=='PASS_FIXED_CASE','OWN_PIPE_CASE_INCOMPLETE')
+record=dict(schema='g2-owned-pipe-completion-versus-consumption-fixed-cases/1',state='PASS_TWO_FIXED_CASES',at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+ payload=dict(bytes=len(payload),sha256=sha256(payload).hexdigest(),definition='bytes(range(256))*128'),rows=rows,API_counts=api_counts,
+ interpretive_limits=['A negative observed return flag does not prove the instruction pointer is still inside the native function.',
+  'The positive writer return and received prefix are independent facts. A failed write can have a known received prefix while its returned byte count remains UNKNOWN.',
+  'A finite threshold observation is not a universal proof over Windows versions, quota changes or multiple writers.',
+  'H/L/W require separately bound endpoints, real source field demand, pending outcomes and sole-reader/writer authority.'],
+ source_documents=['https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-createpipe',
+ 'https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-createnamedpipew',
+ 'https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile'],
+ new_processes_created=0,new_Jobs_created=0,project_sources_or_protected_objects_changed=False,credentials_read=0,
+ formal_Native_starts=0,R56_14_20_runs=0,original28_54_runs=0,formal_quota_consumed=0,new_research_mechanisms=0,
+ full_G4=False,full_B_H=False,full_R1_R8=False,G2_GOAL_COMPLETED=False)
+fresh(OUT,json.dumps(record,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(dict(state=record['state'],cases=len(rows),all_handles_closed=all(x['reader_closed']and x['writer_closed']for x in rows),formal_Native_starts=0)))

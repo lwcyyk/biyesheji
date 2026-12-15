@@ -1,0 +1,211 @@
+
+    def backend(self):
+        if self.lab is None:
+            if not self.temp:self.temp=tempfile.TemporaryDirectory(prefix="lc-session-")
+            self.lab=wb.Laboratory(Path(self.temp.name)/('agents-'+uid()))
+            try:self.lab.start_all()
+            except Exception:
+                self.lab.close();self.lab=None;raise
+        return self.lab
+    def grant(self,x,role,budget):
+        old=x['assign'].get(role)
+        need(not old or not self.active(old),'同一角色已有授权，请先撤回。')
+        n=len(x['versions'])
+        if role=='A':need(n==x['pub'],'请先处理已保存的待发布版本。')
+        if role=='B':need(n>0,'条目没有可用版本。')
+        need(type(budget)==int and 1<=budget<=8,'次数限额为 1 至 8。')
+        token=uid()
+        ops=['stage','publish','observe'] if role=='A' else ['publish','consume']
+        v=n+1 if role=='A' else n
+        payload=dict(approval_op='approve_'+token,caller='agent'+role,task=role+token,account=x['id'],audience='local_project',generation='v'+str(v),
+            operations=ops,budget=budget,material='synthetic_ref_'+x['id']+'_'+token)
+        res=self.backend().client().call('grant',payload)
+        need(res.get('status')=='GRANTED','原控制器没有签发该批准。')
+        self.runtime[token]=res
+        x['assign'][role]=dict(token=token,v=v,role=role,write=None if role=='A' else x['versions'][-1]['write'],base=x['head'],limit=budget,spent=0,stop=False)
+        self.record(x,'批准任务'+('甲' if role=='A' else '乙'),'本人','仅 v%d · %d 次 · 本次解锁有效'%(v,budget))
+    def active(self,g):return not g['stop'] and g['token'] in self.runtime
+    def revoke(self,x,role):
+        g=x['assign'].get(role)
+        need(g and self.active(g),'当前没有有效授权。')
+        res=self.lab.client().call("revoke",dict(grant_id=self.runtime[g['token']]['grant_id'],revoke_op='revoke_'+g['token']))
+        need(res.get('status')=='LOCAL_REVOKE_COMMITTED','撤回结果未确认，请锁定会话并核查。')
+        g['stop']=True
+        self.record(x,'撤回任务'+('甲' if role=='A' else '乙'),'本人','本地撤回已提交 · '+g['token'][:8])
+    def execute(self,x,role,op):
+        g=x['assign'].get(role)
+        need(g and g['token'] in self.runtime,'该任务尚未获批或会话已结束。')
+        actor='智能体甲' if role=='A' else '智能体乙'
+        need(op in (['stage','publish','observe'] if role=='A' else ['publish','consume']),'操作超出授权范围。')
+        if not g['stop']:
+            if op=='stage':
+                need(len(x['versions'])==x['pub']==g['v']-1 and not g['write'] and x['head']==g['base'],'原计划已过期，请重新确认。')
+            if op=='publish':
+                need(g['write'] and x['versions'][-1]['write']==g['write'] and x['head']==g['base'] and x['pub']+1==g['v'],'目标版本或发布前态有变化，请重新确认。')
+            if op=='consume':
+                need(g['v']==x['pub'] and x['versions'][g['v']-1]['write']==g['write'],'乙只获准读取指定的已发布版本，请核对。')
+        rid=role+uid()
+        body=dict(rid=rid,handle=self.runtime[g['token']]['handle'],task=role+g['token'],account=x['id'],audience='local_project',
+            generation='v'+str(g['v']),operation=op,payload={'value':g['v']})
+        lab=self.backend()
+        if op=='observe':
+            fixture=lab.client('fixture','provider')
+            need(fixture.call('hold',{'enabled':True}).get('status')=='CONFIGURED','无法暂扣模拟回执。')
+            try:z=lab.client('agent'+role).call('call',body)
+            finally:
+                if fixture.call('hold',{'enabled':False}).get('status')!='CONFIGURED':
+                    self.lock();raise ValueError('测试状态异常，已锁定。')
+        else:z=lab.client('agent'+role).call('call',body)
+        status=z.get('status')
+        view=lab.client().call('status',{})
+        current=next((k for k in view.get('approvals',[]) if k['task']==body['task']),None)
+        if current:g['spent']=current['spent']
+        self.record(x,'控制器 · '+dict(stage='准备',publish='发布',observe='模拟回执',consume='采用')[op],actor,rid[:9]+' · '+str(status))
+        if status=='UNKNOWN':
+            x['pending'].append({'rid':rid,'role':role,'token':g['token'],'phase':'UNKNOWN','op':op})
+            self.save()
+            return '已登记待核事项，未自动重试'
+        if status!='RESULT_AVAILABLE' or g['stop'] or not current or not current['active']:
+            self.save()
+            return '控制器未放行 · '+str(z.get('reason') or status)
+        self.save()
+        try:
+            if op=='stage':
+                self.stage(x,actor)
+                g['write']=x['versions'][-1]['write']
+            if op=='publish':self.send(x,actor)
+            if op=='consume':self.consume(x,actor)
+        except Exception:
+            self.record(x,'本地操作需核查',actor,'请求 '+rid[:9]+' · 未自动重试')
+            self.save();raise
+        return '操作已完成，记录已更新'
+    def settle(self,x,rid):
+        r=next((t for t in x['pending'] if t['rid']==rid),None)
+        need(r and r['phase']=='UNKNOWN' and r['token'] in self.runtime,'缺少当前会话的原尝试，请保留待核记录。')
+        z=self.lab.client().call('deliver',{'rid':rid})
+        if z['status'] in ('QUARANTINED','RESULT_AVAILABLE'):
+            r['phase']=z['status']
+        self.record(x,'核对原回执','本人',rid[:9]+' · '+z['status'])
+        return '查询完成 · '+r['phase']
+    def project(self,x,mode):
+        # Read-only "what if" uses the old finite B input and both old solvers.
+        need(mode in ('shared','separate','local'),'未知的服务条件。')
+        spec=wb.read(wb.FILES['shared_root_conflict'])
+        for rows in (spec['tasks'],spec['credentials']):
+            for row in rows.values():row['account']=x['id']
+        if mode=='separate':
+            import copy
+            src=spec['revocations']['account_root']
+            spec['revocations']={}
+            for alias in ['a','b']:
+                root=copy.deepcopy(src)
+                root['affects']=['token_bundle_'+alias]
+                root['evidence']='synthetic-fixture:per_'+alias
+                root['revoke']['interface']='revoke_'+alias
+                spec['revocations']['unit_'+alias]=root
+        if mode=='local':
+            spec['scenarios']['stop']={'local':['a'],'remote':[],'preserve':['b']}
+        with tempfile.TemporaryDirectory(prefix='lc-plan-') as tmp:
+            file=Path(tmp)/'model.json'
+            file.write_text(json.dumps(spec,sort_keys=True),encoding='utf-8')
+            results={}
+            for k in ['B','reference']:
+                row=wb.offline('b_cli.py','solve',file,'--engine',k)
+                results[k]=dict(status=row['status'],units=(row.get('metrics')or{}).get('G'))
+        x['study']=dict(mode=mode,write=x['versions'][-1]['write'],v=len(x['versions']),rows=results,at=now())
+        desc={'shared':'整账户撤销','separate':'独立撤销','local':'仅本地停止'}[mode]
+        self.record(x,'配置预检 · '+desc,'本人','v%d · 假设结果 %s'%(len(x['versions']),results['B']['status']))
+    def state(self):
+        if self.data is None:return dict(mode='locked',exists=self.path.is_file())
+        public=[]
+        for x in self.data['items'].values():
+            v={k:x[k] for k in ('id','name','account','kind','site','pub','head','applied','archived','created')}
+            v['versions']=[{k:r[k] for k in ('n','at','by','write')} for r in x['versions']]
+            v['assign']={role:{**{k:g[k] for k in ('v','limit','spent','stop','write')},'active':self.active(g),'present':g['token'] in self.runtime}
+                         for role,g in x['assign'].items()}
+            v['pending']=[dict(rid=r['rid'],role=r['role'],phase=r['phase'],op=r['op'],present=r['token'] in self.runtime) for r in x['pending']]
+            v['study']=x.get('study')
+            public.append(v)
+        return dict(mode=self.mode,items=public,events=self.data['history'][-500:][::-1],version=len(self.data['history']),
+                    session=self.session,online=bool(self.lab),ttl=TTL)
+    def api(self,b):
+        a=b['action']
+        if a=='state':return self.state()
+        if a=='lock':
+            self.lock()
+            return self.state()
+        if a in ('demo','create','open'):
+            self.fresh(a,b.get('password',''))
+            return self.state()
+        need(self.data is not None and b.get('session')==self.session,'会话已锁定，请重新打开。')
+        self.last=time.monotonic()
+        need(b.get('version')==len(self.data['history']),'页面已经过期，请刷新后重试。')
+        msg='已保存';focus=None
+        if a=='generate':return {'generated':make_password(28)}
+        if a=='add':
+            focus=self.add(b)['id']
+        elif a=='backup':
+            need(self.mode=='local','示例库仅作演示，请使用本地库备份。')
+            self.record(None,'导出加密备份','本人')
+            self.save()
+            return {'backup':base64.b64encode((self.place/'vault.bin').read_bytes()).decode(),**self.state()}
+        elif a=='restore':
+            raw=base64.b64decode(b['file'],validate=True)
+            pack,_,_=unseal(raw,b['backupPassword'])
+            # Additive recovery, no restoration of grants or online authority.
+            count=0
+            before=json.dumps(self.data)
+            try:
+                for row in pack['items'].values():
+                    if row['archived']:continue
+                    src=row['versions'][max(0,row['pub']-1)]
+                    self.add(dict(name=row['name'][:55]+' · 副本',kind=row['kind'],site=row['site'],account=row['account'],secret=src['value']))
+                    count+=1
+            except Exception:
+                self.data=json.loads(before);raise ValueError('备份字段不完整。')
+            self.record(None,'从备份创建独立副本','本人',str(count)+' 条')
+            msg='已新增 %d 条副本，尚未发布'%count
+        elif a=='restart':
+            need(self.lab is not None,'请先批准一个任务。')
+            self.lab.restart_controller()
+            confirm=self.lab.client().call('recover',{})
+            need(confirm['status']=='RECOVERED','授权恢复失败。')
+            self.record(None,'重启控制器','本人','已重读权威版本 '+str(confirm['version']))
+            msg='控制器已重新读取授权记录'
+        else:
+            x=self.data['items'].get(b.get('id'))
+            need(x,'未找到条目。')
+            role=b.get('role')
+            if a in ('grant','revoke','execute'):need(role in ('A','B'),'未知任务。')
+            need(not x['archived'] or a in ['restoreItem','delete','revoke','settle'],'请先恢复已归档条目。')
+            if a=='reveal':
+                v=next((v for v in x['versions'] if v['write']==b.get('write')),None)
+                need(v,'无法找到对应版本。')
+                self.record(x,'本人查看','本人','v'+str(v['n']))
+                self.save()
+                return {**self.state(),'value':v['value']}
+            elif a=='stage':
+                secret=b.get('secret','')
+                need(isinstance(secret,str) and len(secret)<=1024,'长度超限。')
+                self.stage(x,'本人',secret)
+            elif a=='send':self.send(x,'本人');msg='引用已提交到本地 Git'
+            elif a=='adopt':self.consume(x,'本人');msg='本机测试进程已读取本版本'
+            elif a=='check':msg=self.check_head(x)
+            elif a=='project':self.project(x,b['mode']);msg='已完成条件预检，未更改任何批准'
+            elif a=='grant':self.grant(x,role,b.get('budget'));msg='任务已批准'
+            elif a=='revoke':self.revoke(x,role);msg='本地授权已撤回'
+            elif a=='execute':msg=self.execute(x,role,b['op'])
+            elif a=='settle':msg=self.settle(x,b['rid'])
+            elif a=='archive':
+                need(not any(self.active(g) for g in x['assign'].values()),'请先撤回仍有效的任务。')
+                x['archived']=True;self.record(x,'归档条目','本人')
+            elif a=='restoreItem':
+                x['archived']=False;self.record(x,'移出归档','本人')
+            elif a=='delete':
+                need(x['archived'] and x['name']==b.get('confirm'),'须先归档并完整填写条目名称。')
+                need(not any(r['phase']=='UNKNOWN'for r in x['pending']),'仍有未核结果，请保留归档。')
+                self.record(x,'删除库内条目','本人','仅逻辑删除，备份和 Git 历史独立保留')
+                del self.data['items'][x['id']]
+            else:raise ValueError('未支持的操作。')
+        self.save()
+        return {**self.state(),'message':msg,'focus':focus}

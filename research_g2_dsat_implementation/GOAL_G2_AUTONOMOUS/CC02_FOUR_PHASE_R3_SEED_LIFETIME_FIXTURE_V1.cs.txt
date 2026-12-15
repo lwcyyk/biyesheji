@@ -1,0 +1,103 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02LaunchSeedLifetimeFixture
+{
+    const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic;
+    const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+    sealed record Observation(object Plan, WeakReference Seed, WeakReference Scope, WeakReference Evidence,
+        byte[] BoundScope, byte[] BoundProof, byte[] BoundScopeSha, byte[] BoundProofSha, string Duplicate);
+
+    static void Require(bool valid, string issue)
+    {
+        if (!valid) throw new InvalidOperationException(issue);
+    }
+
+    static object New(Type type, params object[] args) => Activator.CreateInstance(type, Instance, null, args, null);
+    static object Get(object owner, string name) => owner.GetType().GetField(name, Instance).GetValue(owner);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static Observation BindPlan(Assembly assembly, SafeFileHandle original, int pid, long created,
+        long start, long frequency, byte[] raw)
+    {
+        var window = New(assembly.GetType("CC02FourPhaseRunWindowV1", true), start, frequency);
+        var meter = New(assembly.GetType("CC02ArmedSourceEnvelopeV4+Meter", true), start + 10 * frequency);
+        var target = assembly.GetType("CC02OuterMasterTransferV4+Target", true).GetMethod("Bind", Static)
+            .Invoke(null, new object[] { meter, original, pid });
+        Require((long)Get(target, "Created") == created, "ORIGINAL_PROCESS_EPOCH");
+        var plan = assembly.GetType("CC02OuterFormalEntryV1", true).GetMethod("ParsePackage", Static)
+            .Invoke(null, new object[] { raw, SHA256.HashData(raw) });
+        var seed = Get(plan, "seed");
+        var seedRef = new WeakReference(seed);
+        var scope = new WeakReference(Get(seed, "scopeTemplate"));
+        var evidence = new WeakReference(Get(seed, "evidenceTemplate"));
+        var bind = plan.GetType().GetMethod("Bind", Instance);
+        var material = bind.Invoke(plan, new[] { target, window });
+        Require((int)Get(material, "Pid") == pid && (long)Get(material, "Created") == created,
+            "BOUND_ORIGINAL_PROCESS_EPOCH");
+        string duplicate = null;
+        try { bind.Invoke(plan, new[] { target, window }); }
+        catch (TargetInvocationException error) { duplicate = error.InnerException.Message; }
+        Require(duplicate == "OUTER_LATE_BINDING_REUSED", "DUPLICATE_BIND_ACCEPTED");
+        return new Observation(plan, seedRef, scope, evidence, (byte[])Get(material, "Scope"), (byte[])Get(material, "Proof"),
+            (byte[])Get(material, "ScopeSha"), (byte[])Get(material, "ProofSha"), duplicate);
+    }
+
+    static Assembly Load(string path, string expected)
+    {
+        byte[] raw = File.ReadAllBytes(path);
+        Require(Convert.ToHexStringLower(SHA256.HashData(raw)) == expected, "CANDIDATE_SOURCE_SHA");
+        return Assembly.Load(raw);
+    }
+
+    static bool[] Alive(Observation observation) => new[] { observation.Seed.IsAlive, observation.Scope.IsAlive, observation.Evidence.IsAlive };
+
+    public static string Run(string oldPath, string oldSha, string nextPath, string nextSha, string shell, byte[] package)
+    {
+        var old = Load(oldPath, oldSha);
+        var next = Load(nextPath, nextSha);
+        var info = new ProcessStartInfo(shell) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+            RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (string arg in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "if ([Console]::ReadLine() -eq 'exit') { exit 0 }; exit 24" }) info.ArgumentList.Add(arg);
+        using var child = Process.Start(info);
+        using var original = new SafeFileHandle(child.SafeHandle.DangerousGetHandle(), false);
+        var stdout = child.StandardOutput.ReadToEndAsync();
+        var stderr = child.StandardError.ReadToEndAsync();
+        long created = child.StartTime.ToFileTimeUtc();
+        long start = Stopwatch.GetTimestamp();
+        Observation prior, candidate;
+        try {
+            prior = BindPlan(old, original, child.Id, created, start, Stopwatch.Frequency, package);
+            candidate = BindPlan(next, original, child.Id, created, start, Stopwatch.Frequency, package);
+        } finally {
+            child.StandardInput.WriteLine("exit");
+            child.StandardInput.Close();
+            Require(child.WaitForExit(5000) && child.ExitCode == 0 && Task.WhenAll(stdout, stderr).Wait(5000), "PUBLIC_ORIGINAL_TERMINAL");
+        }
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        bool[] before = Alive(prior), after = Alive(candidate);
+        Require(before[0] && before[1] && before[2] && !after[0] && !after[1] && !after[2], "SEED_LIFETIME");
+        Require(prior.BoundScope.AsSpan().SequenceEqual(candidate.BoundScope)
+            && prior.BoundProof.AsSpan().SequenceEqual(candidate.BoundProof)
+            && prior.BoundScopeSha.AsSpan().SequenceEqual(candidate.BoundScopeSha)
+            && prior.BoundProofSha.AsSpan().SequenceEqual(candidate.BoundProofSha), "BOUND_MATERIAL_DRIFT");
+        GC.KeepAlive(prior.Plan);
+        GC.KeepAlive(candidate.Plan);
+        return JsonSerializer.Serialize(new { schema = "cc02-r3-outer-seed-lifetime-actual-v1", before, after,
+            dimensions = new[] { "seed", "scopeTemplate", "evidenceTemplate" }, sameBoundBytes = true, sameBoundHashes = true,
+            scopeBytes = prior.BoundScope.Length, proofBytes = prior.BoundProof.Length, duplicateBind = candidate.Duplicate,
+            pid = child.Id, creationFiletime = created.ToString(), exit = child.ExitCode, stdoutEof = true, stderrEof = true,
+            productionMainInvoked = false, publicPackageShapeOnly = true, formalFourPhaseStarts = 0, remainingFormalFourPhaseRuns = 1 });
+    }
+}

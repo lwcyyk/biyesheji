@@ -1,0 +1,93 @@
+--- frozen/test_dsat_runner_poison_classification.py
++++ candidate/direct_driver.py
+@@ -39,6 +39,10 @@
+ )
+ 
+ 
++# Set only by a separately qualified direct component loader.
++_DIRECT_BACKEND = None
++
++
+ class FaultSchedule:
+     """Independent observer and one-shot boundary fault plan, never a classifier."""
+ 
+@@ -64,31 +68,46 @@
+             self.measure_rss()
+ 
+     def measure_rss(self):
+-        """Read OS lifetime peak working set; detection is not a hard memory cap."""
++        """Read the OS lifetime peak through the retained direct ABI slot."""
+         if os.name != "nt":
+             raise RuntimeError("WINDOWS_MEMORY_MONITOR_REQUIRED")
+         native_count = sum(v for k, v in self.counts.items() if "/NATIVE/" in k)
+         if native_count + 2 > self.limits["native_api_calls"]:
+             raise RuntimeError("MEMORY_QUERY_API_BUDGET")
+         if self._memory_query is None:
+-            class MemoryCounters(ctypes.Structure):
+-                _fields_ = [("cb", ctypes.c_ulong), ("faults", ctypes.c_ulong)] + [
+-                    (name, ctypes.c_size_t) for name in ("peak_working_set", "working_set",
+-                        "peak_paged", "paged", "peak_nonpaged", "nonpaged", "pagefile", "peak_pagefile", "private")]
+-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+-            kernel.GetCurrentProcess.restype = ctypes.c_void_p
+-            kernel.K32GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(MemoryCounters), ctypes.c_ulong]
+-            self._memory_query = kernel, MemoryCounters
+-        kernel, counter_type = self._memory_query
+-        value = counter_type()
+-        value.cb = ctypes.sizeof(value)
++            if _DIRECT_BACKEND is None:
++                raise RuntimeError("DIRECT_DRIVER_BACKEND_UNQUALIFIED")
++            self._memory_query = {"backend": _DIRECT_BACKEND, "pending": []}
++        pending = self._memory_query["pending"]
++        if pending:
++            raise RuntimeError("MEMORY_QUERY_PENDING_UNKNOWN")
++        backend = self._memory_query["backend"]
+         for operation in ("GetCurrentProcess", "K32GetProcessMemoryInfo"):
+             key = "HARNESS_IO/NATIVE/" + self.phase + "/" + operation
+             self.counts[key] = self.counts.get(key, 0) + 1
+-        handle = kernel.GetCurrentProcess()  # pseudo-handle; no OpenProcess handle allocation
+-        if not kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(value), value.cb):
+-            raise OSError(ctypes.get_last_error(), "PROCESS_MEMORY_QUERY_FAILED")
+-        self.rss_peak = max(self.rss_peak or 0, int(value.peak_working_set))
++
++        def query(op, args):
++            frame = backend.Frame()
++            record = {"opcode": op, "state": "CALL_DISPATCHING", "frame": frame}
++            pending.append(record)
++            backend.invoke(frame, op, args)
++            saved = frame.snapshot()
++            record["saved"], record["state"] = saved, "RETURNED"
++            if saved["stage"] != 2:
++                raise RuntimeError("MEMORY_QUERY_PENDING_UNKNOWN")
++            if not saved["raw_return"]:
++                raise OSError(saved["last_error"], "PROCESS_MEMORY_QUERY_FAILED")
++            frame.ack()
++            record["state"] = "ACKNOWLEDGED"
++            pending.remove(record)
++            return saved
++
++        current = query(11, ())["raw_return"]
++        value = bytearray(80)
++        value[:4] = (80).to_bytes(4, "little")
++        query(32, (current, value, 80))
++        peak = int.from_bytes(value[8:16], "little")
++        self.rss_peak = max(self.rss_peak or 0, peak)
+         if self.rss_peak > self.limits["whole_process_rss_bytes"]:
+             raise RuntimeError("WHOLE_PROCESS_PEAK_BUDGET_EXCEEDED")
+ 
+@@ -1034,12 +1053,14 @@
+ 
+ def main():
+     global json, hashlib, time, types, datetime, binascii, zlib, base64, threading
+-    global importlib, sys, os, traceback, ctypes, Path, PureWindowsPath
++    global importlib, sys, os, traceback, Path, PureWindowsPath
+     import argparse
+     import json, hashlib, time, types, datetime, binascii, zlib, base64, threading
+     import importlib.util, importlib.machinery
+-    import sys, os, traceback, ctypes
++    import sys, os, traceback
+     from pathlib import Path, PureWindowsPath
++    if _DIRECT_BACKEND is None:
++        raise RuntimeError("DIRECT_DRIVER_BACKEND_UNQUALIFIED")
+     parser = argparse.ArgumentParser(add_help=False)
+     parser.add_argument("--execution-lock", required=True)
+     args = parser.parse_args()

@@ -1,0 +1,1523 @@
+using System;
+using System.Collections.Generic;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Buffers.Text;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+namespace CC02SyntheticRunner {
+    public sealed class Budget {
+        readonly object gate = new object();
+        readonly int readCap;
+        readonly bool admission;
+        internal bool AdmissionOnly => admission;
+        bool workAborted;
+        bool preResumeCleanup;
+        public long Deadline;
+        public long TailDeadline;
+        public int Calls, Reads, Writes, TailCalls, TailReads, TailWrites;
+        public int Starts, DaclCalls;
+        public long CredentialObservedPersistence { get; internal set; } = -1;
+        public const string CredentialPersistencePolicy = "SESSION_OR_LOCAL_MACHINE_SAME_WORKER";
+        public Budget(int probeLength,bool admissionOnly=false) {
+            // V2 byte ceiling 2,698,313 at 40,427 source bytes; V3 keeps
+            // every file byte, avoids 134 x 1024 AccessCheck buffers and
+            // charges four 512-byte current identity queries.
+            admission=admissionOnly;
+            // Four-phase probes use 43 narrow descriptor requests and 37 combined file queries.
+            int probeReads=2563145 + 4 * (probeLength - 40427) + 4 * 1080 - 43 * (4096 - 320) + 37 * (400 - 32) - 23 * 896 - 14 * 632 + 16 - 4 * 495616;
+            readCap = admission?131072:3670016 - probeReads - 4096;
+            Deadline = TailDeadline = long.MaxValue;
+        }
+        public void StartWork(long start) {
+            if (Deadline!=long.MaxValue) throw new InvalidOperationException("CLOCK_ALREADY_ADMITTED");
+            Deadline=start+(admission?30:60)*Stopwatch.Frequency;
+            TailDeadline=start+(admission?45:150)*Stopwatch.Frequency;
+        }
+        internal const int ControlFrameBytes = 48;
+        const int AdmissionWorkControlBytes = 5 * ControlFrameBytes;
+
+        public void Charge(int calls=1, int read=0, int write=0, bool tail=false) =>
+            ChargeCore(calls,read,write,tail,false);
+
+        // Evidence.Note is the sole caller with access to the reserved
+        // fixed-size control-frame writer. Ordinary admission writes stay zero.
+        internal void ChargeControlFrame(bool tail) =>
+            ChargeCore(1,0,ControlFrameBytes,tail,true);
+
+        void ChargeCore(int calls,int read,int write,bool tail,bool controlFrame) {
+            lock (gate) {
+                if (!tail && workAborted) throw new InvalidOperationException("WORK_PREFIX_STOPPED");
+                if (Stopwatch.GetTimestamp() >= (tail ? TailDeadline : Deadline))
+                    throw new TimeoutException("ADMISSION_DEADLINE");
+                if (tail) {
+                    // Admission has one final 48-byte ACK and at most two
+                    // independent control writes, in addition to its report.
+                    if (TailCalls+calls>(admission?32:preResumeCleanup?34:29) || TailReads+read>(admission?48:131072) ||
+                        TailWrites+write>(admission?16480:131072))
+                        throw new InvalidOperationException("OUTER_TAIL_BUDGET");
+                    TailCalls+=calls; TailReads+=read; TailWrites+=write;
+                } else {
+                    // Explicit run-wide normal cap; reserve 64 KiB for probe
+                    // writers outside this supervisor's 320 KiB write cap.
+                    int workWriteCap=admission?(controlFrame?AdmissionWorkControlBytes:0):327680;
+                    if (Calls+calls>(admission?111:310) || Reads+read>readCap ||
+                        (write>0 && Writes+write>workWriteCap))
+                        throw new InvalidOperationException("OUTER_WORK_BUDGET");
+                    Calls+=calls; Reads+=read; Writes+=write;
+                }
+            }
+        }
+        public void AbortWork() { lock(gate) {workAborted=true;} }
+        internal void EnterPreResumeCleanup() {
+            lock(gate) {
+                if(admission || !workAborted) throw new InvalidOperationException("PRE_RESUME_CLEANUP_SCOPE");
+                preResumeCleanup=true;
+            }
+        }
+        internal uint PreResumeWait() {
+            long ticks=TailDeadline-Stopwatch.GetTimestamp();
+            if(ticks<=0) throw new TimeoutException("PRE_RESUME_CLEANUP_LATE");
+            return (uint)Math.Min(3000,Math.Max(1,ticks*1000/Stopwatch.Frequency));
+        }
+        public uint Remaining() {
+            long ticks=Deadline-Stopwatch.GetTimestamp();
+            if (ticks<=0) throw new TimeoutException("WORK_TIMEOUT");
+            return (uint)Math.Min(120000,Math.Max(1,ticks*1000/Stopwatch.Frequency));
+        }
+    }
+
+    public static class Native {
+        public const string Root = @"C:\ProgramData\G2-CC02-SlotQualification-V1";
+        public const string Published = Root + @"\published\SYN_A.raw";
+        const string DesktopImage=@"C:\Windows\explorer.exe";
+        const string OrdinarySid="S-1-5-21-3999791725-3004789629-844009965-1001";
+        const string CustodianSid="S-1-5-21-3999791725-3004789629-844009965-1008";
+        const uint FileReadAttributes=0x80, ReadControl=0x20000;
+        const uint NoReparse=0x00200000, BackupSemantics=0x02000000;
+        const uint GenericWrite=0x40000000;
+        [StructLayout(LayoutKind.Sequential)]
+        struct SA { public int Length; public IntPtr Descriptor; public int Inherit; }
+        [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+        struct Startup {
+            public int Size;
+            public string Reserved, Desktop, Title;
+            public uint X,Y,XSize,YSize,XChars,YChars,Fill,Flags;
+            public ushort Show,Reserved2Size;
+            public IntPtr Reserved2,StdIn,StdOut,StdErr;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct StartupEx { public Startup Base; public IntPtr Attributes; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct ProcessInfo { public IntPtr Process,Thread; public int Pid,Tid; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Mapping { public uint Read,Write,Execute,All; }
+
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+        static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr security,uint mode,uint flags,IntPtr template);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool CreatePipe(out SafeFileHandle read,out SafeFileHandle write,IntPtr sa,uint size);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+        static extern SafePipeHandle CreateNamedPipeW(string name,uint openMode,uint pipeMode,uint maxInstances,
+            uint outputBytes,uint inputBytes,uint timeout,ref SA attributes);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true,EntryPoint="CreateFileW")]
+        static extern SafeFileHandle OpenPipeWriter(string name,uint desired,uint shared,ref SA attributes,
+            uint disposition,uint flags,IntPtr template);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetHandleInformation(SafeFileHandle h,uint mask,uint value);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool ReadFile(SafeFileHandle h,IntPtr buffer,uint count,out int received,IntPtr overlapped);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern SafeFileHandle OpenProcess(uint access,bool inherit,int pid);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(SafeFileHandle h,out long created,out long exited,out long kernel,out long user);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+        static extern bool QueryFullProcessImageNameW(SafeFileHandle h,uint flags,StringBuilder name,ref int size);
+        [DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int kind,[Out]byte[] info,uint size);
+        [StructLayout(LayoutKind.Sequential)]
+        struct IoStatusBlock { public IntPtr StatusOrPointer; public UIntPtr Information; }
+        [DllImport("ntdll.dll",ExactSpelling=true)]
+        static extern int NtQueryInformationFile(SafeFileHandle h,out IoStatusBlock io,[Out]byte[] info,uint size,int kind);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+        static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,[Out]StringBuilder name,uint size,uint flags);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern uint ResumeThread(SafeFileHandle thread);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool TerminateProcess(SafeFileHandle process,uint code);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern uint WaitForSingleObject(SafeFileHandle h,uint ms);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(SafeFileHandle h,out uint code);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool FlushFileBuffers(SafeFileHandle file);
+        [DllImport("advapi32.dll",SetLastError=true)]
+        static extern bool OpenProcessToken(SafeFileHandle process,uint access,out SafeFileHandle token);
+        [DllImport("advapi32.dll",SetLastError=true)]
+        static extern bool DuplicateTokenEx(SafeFileHandle token,uint access,IntPtr sa,int level,int type,out SafeFileHandle duplicate);
+        [DllImport("advapi32.dll",SetLastError=true)]
+        static extern bool GetTokenInformation(SafeFileHandle token,int kind,out int value,int size,out int used);
+        [DllImport("advapi32.dll",SetLastError=true)]
+        static extern bool GetKernelObjectSecurity(SafeFileHandle file,uint requested,[Out]byte[] info,uint size,out uint used);
+        [DllImport("advapi32.dll",SetLastError=true)]
+        static extern uint SetSecurityInfo(SafeFileHandle handle,int objectType,uint info,IntPtr owner,IntPtr group,IntPtr dacl,IntPtr sacl);
+        [DllImport("advapi32.dll",SetLastError=true)]
+        static extern bool AccessCheck(byte[] descriptor,SafeFileHandle token,uint rights,ref Mapping mapping,
+            [Out]byte[] privileges,ref uint size,out uint granted,out int allowed);
+        [DllImport("advapi32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+        static extern bool CreateProcessWithLogonW(string user,string domain,IntPtr password,uint logonFlags,
+            string image,StringBuilder cmd,uint flags,IntPtr environment,string directory,ref Startup si,out ProcessInfo pi);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+        static extern bool CreateProcessW(string image,StringBuilder cmd,IntPtr processAttributes,IntPtr threadAttributes,
+            bool inherit,uint flags,IntPtr environment,string directory,ref StartupEx si,out ProcessInfo pi);
+        [DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool InitializeProcThreadAttributeList(IntPtr list,int count,int flags,ref UIntPtr size);
+        [DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool UpdateProcThreadAttribute(IntPtr list,int flags,UIntPtr key,IntPtr value,UIntPtr size,IntPtr previous,IntPtr returned);
+        [DllImport("kernel32.dll")]
+        static extern void DeleteProcThreadAttributeList(IntPtr list);
+        [DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool IsProcessInJob(SafeFileHandle process,IntPtr job,out bool member);
+        [DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe,out uint pid);
+        [StructLayout(LayoutKind.Sequential)] struct Luid {public uint Low;public int High;}
+        [StructLayout(LayoutKind.Sequential)] struct PrivSet {public uint Count,Control;public Luid Privilege;public uint Attributes;}
+        [DllImport("advapi32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+        static extern bool LookupPrivilegeValueW(string system,string name,out Luid value);
+        [DllImport("advapi32.dll",SetLastError=true)]
+        static extern bool PrivilegeCheck(IntPtr token,ref PrivSet requested,out int result);
+        public static void RequireImpersonate(Budget b,IntPtr token) {
+            Luid value;b.Charge(read:8);
+            Win(LookupPrivilegeValueW(null,"SeImpersonatePrivilege",out value));
+            int result;var set=new PrivSet {Count=1,Control=1,Privilege=value,Attributes=2};
+            b.Charge(read:20);
+            Win(PrivilegeCheck(token,ref set,out result));
+            Need(result!=0,"IMPERSONATE_PRIVILEGE_DISABLED");
+        }
+        static void Need(bool value,string reason) { if (!value) throw new InvalidOperationException(reason); }
+        static void Win(bool ok) { if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        public static string Sha(byte[] b) { return Convert.ToHexString(SHA256.HashData(b)).ToLowerInvariant(); }
+
+        public sealed class ObjectFacts {
+            public string Id, Sd;
+            public byte[] Descriptor;
+            public long Length;
+        }
+        static SafeFileHandle Open(Budget b,string path,uint access,uint share,bool directory,
+                                  uint mode=3,byte[] descriptor=null) {
+            IntPtr ps=IntPtr.Zero;
+            GCHandle pin=default(GCHandle);
+            try {
+                if (descriptor!=null) {
+                    pin=GCHandle.Alloc(descriptor,GCHandleType.Pinned);
+                    var sa=new SA {Length=Marshal.SizeOf<SA>(),Descriptor=pin.AddrOfPinnedObject()};
+                    ps=Marshal.AllocHGlobal(sa.Length);
+                    Marshal.StructureToPtr(sa,ps,false);
+                }
+                b.Charge();
+                var h=CreateFileW(path,access,share,ps,mode,NoReparse|(directory?BackupSemantics:0),IntPtr.Zero);
+                int e=Marshal.GetLastWin32Error();
+                if (h.IsInvalid) { h.Dispose(); throw new Win32Exception(e); }
+                return h;
+            } finally {
+                if (ps!=IntPtr.Zero) Marshal.FreeHGlobal(ps);
+                if (pin.IsAllocated) pin.Free();
+            }
+        }
+        public static void Close(Budget b,IDisposable value,bool tail=false) {
+            if(value==null)return;
+            try {
+                if(value is SafeFileHandle h) {
+                    if(h.IsInvalid||h.IsClosed){h.Dispose();return;}
+                    b.Charge(tail:tail);
+                    var raw=h.DangerousGetHandle();
+                    h.SetHandleAsInvalid();
+                    if(!CloseHandle(raw)) {
+                        int error=Marshal.GetLastWin32Error();
+                        lock(pendingOwnershipGate){unknownCloseEffect=true;}
+                        throw new Win32Exception(error);
+                    }
+                } else {b.Charge(tail:tail);value.Dispose();}
+            } catch {RetainOwned(value);throw;}
+        }
+        static uint Attr(Budget b,SafeFileHandle h) {
+            var tag=new byte[8];
+            b.Charge(read:tag.Length);
+            Win(GetFileInformationByHandleEx(h,9,tag,8));
+            return BitConverter.ToUInt32(tag,0);
+        }
+        static void CheckName(Budget b,SafeFileHandle h,string path) {
+            var resolved=new StringBuilder(512);
+            b.Charge(read:1024);
+            uint count=GetFinalPathNameByHandleW(h,resolved,512,0);
+            Need(count>0 && count<512 && String.Equals(resolved.ToString(),@"\\?\"+path,StringComparison.OrdinalIgnoreCase),"HANDLE_PATH");
+        }
+        static byte[] Descriptor(Budget b,SafeFileHandle h) {
+            byte[] sd=new byte[b.AdmissionOnly?4096:320]; uint used;
+            b.Charge(read:sd.Length);
+            Win(GetKernelObjectSecurity(h,7,sd,(uint)sd.Length,out used));
+            Need(used>0 && used<=sd.Length,"DESCRIPTOR_BOUND");
+            Array.Resize(ref sd,(int)used);
+            return sd;
+        }
+        static string FileId(Budget b,SafeFileHandle h) {
+            var id=new byte[24];
+            b.Charge(read:id.Length);
+            Win(GetFileInformationByHandleEx(h,18,id,24));
+            return Convert.ToHexString(id).ToLowerInvariant();
+        }
+        static byte[] FileAll(Budget b,SafeFileHandle h,bool directory=false) {
+            var data=new byte[384];
+            b.Charge(read:data.Length + 16); // Includes the 64-bit IO_STATUS_BLOCK.
+            int status=NtQueryInformationFile(h,out var io,data,(uint)data.Length,18);
+            ulong used=io.Information.ToUInt64();
+            Need(status==0 && used>=100 && used<=(ulong)data.Length,"FILE_ALL_INFORMATION_UNKNOWN");
+            uint nameBytes=BitConverter.ToUInt32(data,96);
+            Need(nameBytes>0 && (nameBytes&1)==0 && nameBytes<=used-100 && data[61]==(directory?1:0),
+                "FILE_ALL_INFORMATION_UNUSABLE");
+            return data;
+        }
+        public static ObjectFacts Facts(Budget b,SafeFileHandle h,string path,bool directory,bool security=true,
+                                        bool singleLink=true,bool verifyNameAndType=true) {
+            byte[] standard=null;
+            int standardOffset=0;
+            if (verifyNameAndType) {
+                uint attributes;
+                if (directory || b.AdmissionOnly) {
+                    attributes=Attr(b,h);
+                } else {
+                    standard=FileAll(b,h);
+                    standardOffset=40;
+                    attributes=BitConverter.ToUInt32(standard,32);
+                }
+                Need((attributes&0x410)==(directory?0x10u:0u),"OBJECT_KIND_OR_REPARSE");
+                CheckName(b,h,path);
+            }
+            var f=new ObjectFacts {Id=FileId(b,h)};
+            if (!directory) {
+                if (standard==null) {
+                    standard=new byte[24]; b.Charge(read:standard.Length);
+                    Win(GetFileInformationByHandleEx(h,1,standard,24));
+                }
+                Need(standard[standardOffset+20]==0 &&
+                    (!singleLink || BitConverter.ToUInt32(standard,standardOffset+16)==1),"FILE_LINK_OR_DELETE_PENDING");
+                f.Length=BitConverter.ToInt64(standard,standardOffset+8);
+            }
+            if (security) {f.Descriptor=Descriptor(b,h); f.Sd=Sha(f.Descriptor);}
+            return f;
+        }
+        sealed class FolderIdentity {
+            internal readonly Budget Owner;
+            internal readonly string Id;
+            internal FolderIdentity(Budget owner,string id) { Owner=owner; Id=id; }
+        }
+        static readonly ConditionalWeakTable<SafeFileHandle,FolderIdentity> syncFolderIdentities=
+            new ConditionalWeakTable<SafeFileHandle,FolderIdentity>();
+
+        // Sole process-owned, non-inherited read pins. The receiver observes the
+        // original Runner's real termination before accepting terminal evidence.
+        static readonly IDisposable[] readPinsUntilExit=new IDisposable[7];
+        static int readPinSlots;
+
+        static int ReserveProcessReadPin(Budget b) {
+            Need(!b.AdmissionOnly,"EXIT_PIN_RUN_SCOPE");
+            int slot=Interlocked.Increment(ref readPinSlots)-1;
+            Need(slot<readPinsUntilExit.Length,"EXIT_PIN_LIMIT");
+            return slot;
+        }
+
+        public static void PinReadOnlyFolderForProcess(Budget b,string path,string id,string sd) {
+            int slot=ReserveProcessReadPin(b);
+            readPinsUntilExit[slot]=PinFolder(b,path,id,sd,false);
+        }
+
+        public static void PinReadOnlyFileForProcess(Budget b,string path,int length,string sha,bool image,
+                string expectedId,out string id) {
+            int slot=ReserveProcessReadPin(b);
+            readPinsUntilExit[slot]=PinFile(b,path,length,sha,image,expectedId,out id);
+        }
+
+        public static SafeFileHandle PinFolder(Budget b,string path,string id,string sd,bool maySync) {
+            var h=Open(b,path,ReadControl|FileReadAttributes|(maySync?GenericWrite:0),3,true);
+            try {
+                if(b.AdmissionOnly) {
+                    var f=Facts(b,h,path,true);
+                    Need(f.Id==id&&f.Sd==sd,"FOLDER_ID_OR_DACL");
+                } else {
+                    var all=FileAll(b,h,true);
+                    Need((BitConverter.ToUInt32(all,32)&0x410)==0x10&&all[60]==0&&
+                        path.StartsWith(@"C:\",StringComparison.OrdinalIgnoreCase),"DIRECTORY_VOLUME_NAME_SCOPE");
+                    int count=(int)BitConverter.ToUInt32(all,96);
+                    string name=Encoding.Unicode.GetString(all,100,count);
+                    Need(String.Equals(name,path.Substring(2),StringComparison.OrdinalIgnoreCase)&&
+                        FileId(b,h)==id&&Sha(Descriptor(b,h))==sd,"FOLDER_VOLUME_NAME_ID_OR_DACL");
+                }
+                if(maySync)syncFolderIdentities.Add(h,new FolderIdentity(b,id));
+                return h;
+            } catch {Close(b,h,tail:true);throw;}
+        }
+        static FileStream OpenAsStream(SafeFileHandle h,FileAccess mode) {
+            return new FileStream(h,mode,1,false);
+        }
+        static string HashBody(Budget b,FileStream stream,int length) {
+            var data=new byte[Math.Min(65536,Math.Max(1,length))];
+            using var sha=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            int total=0;
+            while(total<length) {
+                int ask=Math.Min(data.Length,length-total);
+                b.Charge(read:ask);
+                int got=stream.Read(data,0,ask);
+                Need(got==ask,"SHORT_READ");
+                sha.AppendData(data,0,got); total+=got;
+            }
+            return Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
+        }
+        public static FileStream PinFile(Budget b,string path,int length,string sha,bool image) =>
+            PinFile(b,path,length,sha,image,out _);
+        public static FileStream PinFile(Budget b,string path,int length,string sha,bool image,out string id) =>
+            PinFile(b,path,length,sha,image,null,out id);
+        public static FileStream PinFile(Budget b,string path,int length,string sha,bool image,string expectedId,out string id) {
+            var h=Open(b,path,ReadControl|FileReadAttributes|1,1,false);
+            FileStream stream=null;
+            try {
+                var facts=Facts(b,h,path,false,false,!image);
+                Need(facts.Length==length,"PINNED_LENGTH");
+                Need(expectedId==null||facts.Id==expectedId,"PINNED_FILE_ID_SCOPE");
+                id=facts.Id;
+                stream=OpenAsStream(h,FileAccess.Read);
+                Need(HashBody(b,stream,length)==sha,"PINNED_DIGEST");
+                return stream;
+            } catch {if(stream!=null) Close(b,stream,tail:true); else Close(b,h,tail:true);throw;}
+        }
+        public static void RequireMissing(Budget b,string path) {
+            b.Charge();
+            var h=CreateFileW(path,0,7,IntPtr.Zero,3,NoReparse|BackupSemantics,IntPtr.Zero);
+            int e=Marshal.GetLastWin32Error();
+            if (!h.IsInvalid) {Close(b,h,tail:true);throw new InvalidOperationException("PREPARED_NAME_IN_USE");}
+            h.Dispose();
+            if (e!=2) throw new Win32Exception(e);
+        }
+        static byte[] Sddl(string text) {
+            var sd=new RawSecurityDescriptor(text);
+            byte[] actual=new byte[sd.BinaryLength]; sd.GetBinaryForm(actual,0); return actual;
+        }
+        public static FileStream NewRecord(Budget b,string path,string sddl,bool supervisorRead=false) {
+            uint share=supervisorRead?1u:0u;
+            var h=Open(b,path,GenericWrite|ReadControl|FileReadAttributes,share,false,1,Sddl(sddl));
+            try { return OpenAsStream(h,FileAccess.Write); }
+            catch { Close(b,h,tail:true); throw; }
+        }
+        public static void WriteRecordPrefix(Budget b,FileStream stream,byte[] bytes,int count,bool tail=false) {
+            Need(count>=0 && count<=bytes.Length,"RECORD_PREFIX_LENGTH");
+            b.Charge(write:count,tail:tail); stream.Write(bytes,0,count);
+            b.Charge(tail:tail); stream.Flush(true);
+            if (Stopwatch.GetTimestamp()>=(tail?b.TailDeadline:b.Deadline))
+                throw new TimeoutException("RECORD_FLUSH_LATE");
+        }
+        public static void WriteRecord(Budget b,FileStream stream,byte[] bytes,bool tail=false) {
+            WriteRecordPrefix(b,stream,bytes,bytes.Length,tail);
+        }
+        public static string ShaPrefix(byte[] bytes,int count) {
+            return Convert.ToHexString(SHA256.HashData(bytes.AsSpan(0,count))).ToLowerInvariant();
+        }
+        static int TokenInt(Budget b,SafeFileHandle h,int kind) {
+            int x,used; b.Charge(read:4); Win(GetTokenInformation(h,kind,out x,4,out used)); return x;
+        }
+        static readonly object pendingOwnershipGate=new object();
+        static readonly IDisposable[] pendingOwned=new IDisposable[96];
+        static int pendingOwnedCount;
+        static bool unknownCloseEffect;
+        static IntPtr retainedCredential;
+        static SecureString retainedCredentialAnswer;
+
+        static void RetainOwned(IDisposable value) {
+            if(value==null)return;
+            lock(pendingOwnershipGate) {
+                for(int i=0;i<pendingOwnedCount;i++)if(ReferenceEquals(pendingOwned[i],value))return;
+                Need(pendingOwnedCount<pendingOwned.Length,"PENDING_OWNER_REFERENCE_LIMIT");
+                pendingOwned[pendingOwnedCount++]=value;
+            }
+        }
+        sealed class ProcessPrimary {
+            internal readonly Budget Owner;
+            internal SafeFileHandle Handle;
+            internal WindowsIdentity Identity;
+            internal bool HandedToCaller;
+            ProcessPrimary(Budget owner){Owner=owner;}
+            internal static ProcessPrimary Open(Budget owner,SafeFileHandle process,uint access) {
+                int slot=Interlocked.Increment(ref primaryProofSlots)-1;
+                Need(slot<primaryProofs.Length,"PRIMARY_PROOF_LIMIT");
+                var proof=new ProcessPrimary(owner);
+                primaryProofs[slot]=proof;
+                owner.Charge();
+                Win(OpenProcessToken(process,access,out proof.Handle));
+                Need(proof.Handle!=null&&!proof.Handle.IsInvalid,"PRIMARY_PROCESS_TOKEN_HANDLE");
+                return proof;
+            }
+        }
+        static readonly ProcessPrimary[] primaryProofs=new ProcessPrimary[8];
+        static int primaryProofSlots;
+
+        public static bool CustodyRequired {
+            get {
+                lock(pendingOwnershipGate) {
+                    if(pendingOwnedCount!=0||unknownCloseEffect||retainedCredential!=IntPtr.Zero)return true;
+                    foreach(var proof in primaryProofs)if(proof!=null&&
+                        (proof.Identity!=null||!proof.HandedToCaller&&proof.Handle!=null&&!proof.Handle.IsClosed&&!proof.Handle.IsInvalid))return true;
+                    return false;
+                }
+            }
+        }
+        public static void HoldForCustody() {
+            Need(CustodyRequired,"NO_PENDING_OWNERSHIP");
+            Thread.Sleep(Timeout.Infinite);
+        }
+        static void PrimaryWorkBefore(Budget owner) {
+            if(Stopwatch.GetTimestamp()>=owner.Deadline)throw new TimeoutException("PRIMARY_CHECK_CUTOFF");
+        }
+        static void ReleasePrimaryIdentity(Budget owner,ProcessPrimary proof,bool verified) {
+            if(proof.Identity==null)return;
+            if(Stopwatch.GetTimestamp()>=owner.TailDeadline) {
+                if(verified)throw new TimeoutException("PRIMARY_IDENTITY_CUSTODY");
+                return;
+            }
+            try {
+                owner.Charge(tail:!verified||Stopwatch.GetTimestamp()>=owner.Deadline);
+                proof.Identity.Dispose();
+                proof.Identity=null;
+            } catch {if(verified)throw;}
+        }
+        static void CheckProcessPrimary(Budget owner,ProcessPrimary proof,string expectedSid,bool elevated) {
+            Need(proof!=null&&ReferenceEquals(proof.Owner,owner)&&proof.Identity==null&&
+                proof.Handle!=null&&!proof.Handle.IsClosed&&!proof.Handle.IsInvalid,"PRIMARY_PROCESS_PROVENANCE");
+            bool verified=false;
+            try {
+                owner.Charge();proof.Identity=new WindowsIdentity(proof.Handle.DangerousGetHandle());
+                owner.Charge(read:512);string sid=proof.Identity.User.Value;
+                PrimaryWorkBefore(owner);
+                bool administrator=new WindowsPrincipal(proof.Identity).IsInRole(WindowsBuiltInRole.Administrator);
+                PrimaryWorkBefore(owner);
+                Need(sid==expectedSid&&administrator==elevated,"PRIMARY_TOKEN_SCOPE");
+                Need(TokenInt(owner,proof.Handle,20)==(elevated?1:0),"PRIMARY_TOKEN_SCOPE");
+                verified=true;
+            } finally {ReleasePrimaryIdentity(owner,proof,verified);}
+        }
+        static SafeFileHandle OpenCheckedProcessPrimary(Budget owner,SafeFileHandle process,uint access,string expectedSid,bool elevated=false) {
+            var proof=ProcessPrimary.Open(owner,process,access);
+            bool passed=false;
+            try {
+                CheckProcessPrimary(owner,proof,expectedSid,elevated);
+                proof.HandedToCaller=true;passed=true;
+                return proof.Handle;
+            } finally {if(!passed)Close(owner,proof.Handle,tail:true);}
+        }
+
+        static void CheckPrimary(Budget b,SafeFileHandle token,string expectedSid,bool elevated=false) {
+            b.Charge(read:512);
+            using var who=new WindowsIdentity(token.DangerousGetHandle());
+            var principal=new WindowsPrincipal(who);
+            Need(who.User.Value==expectedSid && principal.IsInRole(WindowsBuiltInRole.Administrator)==elevated &&
+                TokenInt(b,token,8)==1 && TokenInt(b,token,20)==(elevated?1:0),"PRIMARY_TOKEN_SCOPE");
+        }
+        static string ImageName(Budget b,SafeFileHandle process) {
+            var name=new StringBuilder(512); int limit=512;
+            b.Charge(read:1024);
+            Win(QueryFullProcessImageNameW(process,0,name,ref limit)); return name.ToString();
+        }
+        public static SafeFileHandle OrdinaryToken(Budget b,int approvedPid,long expectedCreated,string expectedImage) {
+            b.Charge();
+            var process=OpenProcess(0x1000,false,approvedPid);
+            Win(!process.IsInvalid);
+            SafeFileHandle token=null;
+            bool passed=false;
+            try {
+                long created,exited,kernel,user; b.Charge(read:32);
+                Win(GetProcessTimes(process,out created,out exited,out kernel,out user));
+                Need(created==expectedCreated && exited==0 &&
+                    String.Equals(ImageName(b,process),expectedImage,StringComparison.OrdinalIgnoreCase),"APPROVED_ORDINARY_PROCESS");
+                // CreateProcessWithToken requires QUERY, DUPLICATE and ASSIGN_PRIMARY.
+                // Keep this verified primary token; no clone and no second check.
+                b.Charge(); Win(OpenProcessToken(process,0xB,out token));
+                CheckPrimary(b,token,OrdinarySid);
+                Close(b,process);
+                passed=true;
+                var owned=token;token=null;return owned;
+            } finally {
+                try { Close(b,token,tail:true); }
+                finally { if (!passed) Close(b,process,tail:true); }
+            }
+        }
+        public static SafeFileHandle BindOrdinaryDesktop(Budget b,int pid,long expectedCreated,string expectedImage,out SafeFileHandle token) {
+            token=null;
+            Need(String.Equals(expectedImage,DesktopImage,StringComparison.OrdinalIgnoreCase),"ORDINARY_DESKTOP_IMAGE");
+            b.Charge();
+            var process=OpenProcess(0x101080,false,pid);
+            try {
+                Win(!process.IsInvalid);
+                b.Charge(read:32);Win(GetProcessTimes(process,out long born,out long gone,out _,out _));
+                Need(born==expectedCreated&&gone==0&&String.Equals(ImageName(b,process),DesktopImage,StringComparison.OrdinalIgnoreCase),"ORDINARY_DESKTOP_IDENTITY");
+                b.Charge(read:4);Win(IsProcessInJob(process,IntPtr.Zero,out bool member));
+                Need(!member,"ORDINARY_DESKTOP_JOB");
+                token=OpenCheckedProcessPrimary(b,process,0xA,OrdinarySid);
+                return process;
+            } catch {
+                try {Close(b,token,tail:true);token=null;}
+                finally {Close(b,process,tail:true);}
+                throw;
+            }
+        }
+        static SafeFileHandle IdentificationToken(Budget b,SafeFileHandle source) {
+            SafeFileHandle result;
+            b.Charge(); Win(DuplicateTokenEx(source,8,IntPtr.Zero,1,2,out result));
+            return result;
+        }
+        static bool Allowed(Budget b,byte[] d,SafeFileHandle token,uint rights) {
+            var m=new Mapping {Read=0x120089,Write=0x120116,Execute=0x1200A0,All=0x1F01FF};
+            var p=new byte[1024]; uint len=(uint)p.Length, granted; int allowed;
+            b.Charge(read:p.Length);
+            Win(AccessCheck(d,token,rights,ref m,p,ref len,out granted,out allowed));return allowed!=0;
+        }
+        static void ReleasedRights(Budget b,byte[] sd,SafeFileHandle token) {
+            var dacl=new RawSecurityDescriptor(sd,0).DiscretionaryAcl;
+            Need(dacl!=null && dacl.Count>0,"PUBLISHED_DACL_DOMAIN");
+            foreach(GenericAce entry in dacl) {
+                var ace=entry as CommonAce;
+                Need(ace!=null && !ace.IsCallback && ace.AceQualifier==AceQualifier.AccessAllowed,"PUBLISHED_DACL_DOMAIN");
+            }
+            var m=new Mapping {Read=0x120089,Write=0x120116,Execute=0x1200A0,All=0x1F01FF};
+            var p=new byte[1024]; uint len=(uint)p.Length,granted;int allowed;
+            b.Charge(read:p.Length);
+            Win(AccessCheck(sd,token,0x02000000,ref m,p,ref len,out granted,out allowed));
+            Need(allowed!=0 && (granted&1)!=0,"PUBLISHED_READ_REQUIRED");
+            Need((granted&0xD0116)==0,"PUBLISHED_MUTATION_GRANTED");
+        }
+        public sealed class AclReceipt {
+            public bool Confirmed;
+            public string Id, StageSd, PublishedSd;
+        }
+        // Only this method contains a DACL mutator. The path is a compile-time
+        // constant, and the caller cannot supply a different descriptor string.
+        public static AclReceipt PublishAcl(Budget b,PhaseReceipt writer,SafeFileHandle ordinary,SafeFileHandle custodian,
+                string expectedId,string fixtureSha,string stageSd,string publishedSd) {
+            Need(writer!=null && writer.Writer && writer.Terminal && writer.OutEof && writer.ErrEof &&
+                writer.ExitCode==0 && !writer.TimedOut,"WRITER_EXIT_AND_BOTH_EOF_REQUIRED");
+            Need(b.DaclCalls==0,"DACL_ALREADY_DISPATCHED");
+            var h=Open(b,Published,1|FileReadAttributes|ReadControl|0x40000,1,false);
+            FileStream stream=null; SafeFileHandle ordinaryCheck=null,custodianCheck=null;
+            bool confirmed=false;
+            try {
+                var before=Facts(b,h,Published,false);
+                Need(before.Id==expectedId && before.Length==7 && before.Sd==stageSd,"PRESEAL_OBJECT");
+                stream=OpenAsStream(h,FileAccess.Read);
+                Need(HashBody(b,stream,7)==fixtureSha,"PRESEAL_FIXTURE");
+                ordinaryCheck=IdentificationToken(b,ordinary);
+                custodianCheck=IdentificationToken(b,custodian);
+                Need(!Allowed(b,before.Descriptor,ordinaryCheck,1),"STAGING_EXPOSED");
+                string sddl="D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)(A;;FR;;;"+OrdinarySid+")(A;;FR;;;"+CustodianSid+")";
+                var raw=new RawSecurityDescriptor(sddl).DiscretionaryAcl;
+                var acl=new byte[raw.BinaryLength];raw.GetBinaryForm(acl,0);
+                var pin=GCHandle.Alloc(acl,GCHandleType.Pinned);
+                try {
+                    b.Charge(write:acl.Length);
+                    b.DaclCalls++;
+                    uint err=SetSecurityInfo(h,1,0x80000004,IntPtr.Zero,IntPtr.Zero,pin.AddrOfPinnedObject(),IntPtr.Zero);
+                    if(err!=0) throw new Win32Exception((int)err);
+                } catch {b.AbortWork();throw;}
+                finally {pin.Free();}
+                // Same pinned handle; DACL setting cannot rename it or make it a reparse object.
+                var after=Facts(b,h,Published,false,verifyNameAndType:false);
+                var sd=new RawSecurityDescriptor(after.Descriptor,0);
+                Need(after.Id==before.Id && after.Length==7 && after.Sd==publishedSd && after.Sd!=before.Sd &&
+                    (sd.ControlFlags&ControlFlags.DiscretionaryAclProtected)!=0,"POSTSEAL_ID_OR_DACL");
+                b.Charge();stream.Position=0;
+                Need(HashBody(b,stream,7)==fixtureSha,"POSTSEAL_FIXTURE");
+                ReleasedRights(b,after.Descriptor,ordinaryCheck);
+                ReleasedRights(b,after.Descriptor,custodianCheck);
+                confirmed=true;
+                return new AclReceipt {Confirmed=true,Id=after.Id,StageSd=before.Sd,PublishedSd=after.Sd};
+            } finally {
+                try { Close(b,custodianCheck,tail:!confirmed); }
+                finally {
+                    try { Close(b,ordinaryCheck,tail:!confirmed); }
+                    finally { if(stream!=null) Close(b,stream,tail:!confirmed); else Close(b,h,tail:!confirmed); }
+                }
+            }
+        }
+        public static void SyncFolder(Budget b,SafeFileHandle pinned,string id,string sd) {
+            // The same live SafeFileHandle can carry its observed immutable identity.
+            // The security descriptor can change and is always checked at the point of sync.
+            string knownId=pinned!=null&&!pinned.IsClosed&&!pinned.IsInvalid&&
+                syncFolderIdentities.TryGetValue(pinned,out var identity)&&ReferenceEquals(identity.Owner,b)?
+                identity.Id:FileId(b,pinned);
+            Need(knownId==id && Sha(Descriptor(b,pinned))==sd,"SYNC_FOLDER_PIN");
+            b.Charge(); Win(FlushFileBuffers(pinned));
+        }
+        const string CredentialTarget = "G2/CC02/Descriptor/G2CC02SlotV1";
+        const uint CredentialTypeGeneric = 1;
+        const uint CredentialPersistSession = 1;
+        const uint CredentialPersistLocalMachine = 2;
+        const int MaxProviderBlob = 2560, MaxPasswordChars = 511;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct CredentialW {
+            public uint Flags, Type;
+            public IntPtr Target, Comment;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+            public uint BlobSize;
+            public IntPtr Blob;
+            public uint Persist, AttributeCount;
+            public IntPtr Attributes, Alias, UserName;
+        }
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+        static extern bool CredReadW(string target,uint type,uint flags,out IntPtr credential);
+        [DllImport("advapi32.dll", ExactSpelling=true)]
+        static extern void CredFree(IntPtr credential);
+
+        static bool MatchMetadata(IntPtr ptr,string expected,bool ignoreCase) {
+            if (ptr==IntPtr.Zero) return false;
+            for(int i=0;i<expected.Length;i++) {
+                char actual=(char)(ushort)Marshal.ReadInt16(ptr,2*i);
+                if (actual=='\0') return false;
+                char want=expected[i];
+                if (ignoreCase) {actual=char.ToUpperInvariant(actual);want=char.ToUpperInvariant(want);}
+                if (actual!=want) return false;
+            }
+            return Marshal.ReadInt16(ptr,2*expected.Length)==0;
+        }
+        static bool EmptyMetadata(IntPtr ptr) =>
+            ptr==IntPtr.Zero || Marshal.ReadInt16(ptr)==0;
+
+        static SecureString CopyCredential(IntPtr input,int chars) {
+            var secret=new SecureString();
+            try {
+                bool needLowSurrogate=false;
+                for(int i=0;i<chars;i++) {
+                    char value=(char)(ushort)Marshal.ReadInt16(input,2*i);
+                    if(value=='\0' && i==chars-1) break;
+                    Need(value!='\0' && secret.Length<MaxPasswordChars &&
+                        char.IsLowSurrogate(value)==needLowSurrogate,"CREDENTIAL_ENCODING");
+                    needLowSurrogate=char.IsHighSurrogate(value);
+                    secret.AppendChar(value);
+                }
+                Need(secret.Length>0 && !needLowSurrogate,"CREDENTIAL_ENCODING");
+                secret.MakeReadOnly();
+                return secret;
+            } catch {secret.Dispose();throw;}
+        }
+
+        static void ValidateCredentialMetadata(Budget b,CredentialW c) {
+            b.CredentialObservedPersistence=c.Persist;
+            Need(c.Type==CredentialTypeGeneric,"CREDENTIAL_GENERIC_REQUIRED");
+            Need(c.Persist==CredentialPersistSession || c.Persist==CredentialPersistLocalMachine,
+                "CREDENTIAL_PERSISTENCE_UNSUPPORTED");
+            Need(c.AttributeCount==0 && EmptyMetadata(c.Comment) && EmptyMetadata(c.Alias),
+                "CREDENTIAL_EXTRA_METADATA");
+            Need(MatchMetadata(c.Target,CredentialTarget,false),"CREDENTIAL_TARGET_MISMATCH");
+            Need(MatchMetadata(c.UserName,Environment.MachineName+@"\G2CC02SlotV1",true),
+                "CREDENTIAL_USER_MISMATCH");
+        }
+
+        public static SecureString ReadAdmissionCredential(Budget b,string target) {
+            Need(IntPtr.Size==8 && Marshal.SizeOf<CredentialW>()==80 &&
+                String.Equals(target,CredentialTarget,StringComparison.Ordinal),"CREDENTIAL_TARGET_SCOPE");
+            // Reserve cleanup before issue. WinCred-owned allocation and
+            // profile costs remain in the OS qualification under R5.
+            b.Charge(read:4096);
+            b.Charge(tail:true);
+            IntPtr result=IntPtr.Zero;
+            CredentialW c=default;
+            SecureString answer=null;
+            try {
+                bool got=CredReadW(CredentialTarget,CredentialTypeGeneric,0,out result);
+                int error=got?0:Marshal.GetLastWin32Error();
+                if(!got) throw new Win32Exception(error);
+                Need(result!=IntPtr.Zero,"CREDENTIAL_ITEM_MISSING");
+                c=Marshal.PtrToStructure<CredentialW>(result);
+                ValidateCredentialMetadata(b,c);
+                Need(c.Blob!=IntPtr.Zero && c.BlobSize>0 && c.BlobSize<=1024 &&
+                    (c.BlobSize&1)==0,"CREDENTIAL_ENCODING");
+                answer=CopyCredential(c.Blob,(int)c.BlobSize/2);
+                return answer;
+            } finally {
+                try {
+                    if(result!=IntPtr.Zero) {
+                        if(Stopwatch.GetTimestamp()>=b.TailDeadline) {
+                            lock(pendingOwnershipGate){retainedCredential=result;retainedCredentialAnswer=answer;}
+                            throw new TimeoutException("CREDENTIAL_RELEASE_CUSTODY");
+                        }
+                        try {
+                            if(c.Blob!=IntPtr.Zero && c.BlobSize<=MaxProviderBlob) {
+                                for(int i=0;i<c.BlobSize;i++) Marshal.WriteByte(c.Blob,i,0);
+                            }
+                        } finally {
+                            if(Stopwatch.GetTimestamp()>=b.TailDeadline) {
+                                lock(pendingOwnershipGate){retainedCredential=result;retainedCredentialAnswer=answer;}
+                                throw new TimeoutException("CREDENTIAL_RELEASE_CUSTODY");
+                            }
+                            CredFree(result);
+                        }
+                    }
+                } catch {
+                    if(answer!=null&&retainedCredential==IntPtr.Zero) answer.Dispose();
+                    throw;
+                }
+            }
+        }
+
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+        static extern bool LogonUserW(string user,string domain,IntPtr password,int logonType,int provider,out SafeFileHandle token);
+        [DllImport("advapi32.dll",SetLastError=true)]
+        static extern bool CreatePrivateObjectSecurityEx(IntPtr parent,IntPtr creator,out IntPtr result,
+            IntPtr objectType,bool directory,uint inherit,SafeFileHandle token,ref Mapping mapping);
+        [DllImport("advapi32.dll",SetLastError=true)]
+        static extern bool DestroyPrivateObjectSecurity(ref IntPtr descriptor);
+        [DllImport("advapi32.dll",SetLastError=true)]
+        static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
+
+        public sealed class DescriptorCandidate {
+            public string Hash, Sddl, Owner, Group;
+            public int Length;
+        }
+        public sealed class AdmissionReport {
+            public DescriptorCandidate Staging, Published, Claim;
+        }
+        static Mapping FileMapping() {
+            return new Mapping {Read=0x120089,Write=0x120116,Execute=0x1200A0,All=0x1F01FF};
+        }
+        static byte[] ChildDescriptor(Budget b,SafeFileHandle parent,SafeFileHandle custodian) {
+            byte[] from=Descriptor(b,parent);
+            var pin=GCHandle.Alloc(from,GCHandleType.Pinned);
+            IntPtr result=IntPtr.Zero;
+            try {
+                var map=FileMapping();
+                b.Charge();
+                // Normal inherited file descriptor; no privilege or owner bypass flags.
+                Win(CreatePrivateObjectSecurityEx(pin.AddrOfPinnedObject(),IntPtr.Zero,
+                    out result,IntPtr.Zero,false,1,custodian,ref map));
+                b.Charge();
+                uint n=GetSecurityDescriptorLength(result);
+                Need(n>0 && n<=4096,"CANDIDATE_DESCRIPTOR_LENGTH");
+                byte[] raw=new byte[n];
+                Marshal.Copy(result,raw,0,(int)n);
+                return raw;
+            } finally {
+                try { if(result!=IntPtr.Zero){b.Charge(tail:true);Win(DestroyPrivateObjectSecurity(ref result));} }
+                finally {pin.Free();}
+            }
+        }
+        static DescriptorCandidate Candidate(byte[] raw) {
+            var sd=new RawSecurityDescriptor(raw,0);
+            Need(sd.Owner!=null && sd.Group!=null && sd.DiscretionaryAcl!=null,"INVALID_CANDIDATE");
+            var text=sd.GetSddlForm(AccessControlSections.Owner|AccessControlSections.Group|AccessControlSections.Access);
+            Need(text.Length<=2048,"CANDIDATE_SDDL_CAP");
+            return new DescriptorCandidate {Hash=Sha(raw),Length=raw.Length,Sddl=text,Owner=sd.Owner.Value,Group=sd.Group.Value};
+        }
+        public static AdmissionReport Describe(Budget b,Evidence evidence,SecureString password,SafeFileHandle ordinary,SafeFileHandle staging,SafeFileHandle authority) {
+            SafeFileHandle custodian=null, ordinaryCheck=null, custodianCheck=null;
+            try {
+                IntPtr secret=Marshal.SecureStringToGlobalAllocUnicode(password);
+                try {
+                    Need(evidence.Note(b,13,ack:true),"LOGON_COMMIT_ACK_UNKNOWN");
+                    b.Charge();
+                    bool ok=LogonUserW("G2CC02SlotV1",Environment.MachineName,secret,2,0,out custodian);
+                    int error=ok?0:Marshal.GetLastWin32Error();
+                    evidence.Note(b,14,ok?1:0,error);
+                    if(!ok) throw new Win32Exception(error);
+                } finally {Marshal.ZeroFreeGlobalAllocUnicode(secret);}
+                CheckPrimary(b,custodian,CustodianSid);
+                ordinaryCheck=IdentificationToken(b,ordinary);
+                custodianCheck=IdentificationToken(b,custodian);
+                byte[] stage=ChildDescriptor(b,staging,custodian);
+                byte[] claim=ChildDescriptor(b,authority,custodian);
+                var original=new RawSecurityDescriptor(stage,0);
+                var released=new RawSecurityDescriptor("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)(A;;FR;;;"+OrdinarySid+")(A;;FR;;;"+CustodianSid+")");
+                released.Owner=original.Owner;
+                released.Group=original.Group;
+                byte[] published=new byte[released.BinaryLength];
+                released.GetBinaryForm(published,0);
+                Need(!Allowed(b,stage,ordinaryCheck,1) && Allowed(b,stage,custodianCheck,3),"STAGING_CANDIDATE_ACCESS");
+                ReleasedRights(b,claim,ordinaryCheck);
+                Need(Allowed(b,claim,custodianCheck,3),"CLAIM_CANDIDATE_ACCESS");
+                ReleasedRights(b,published,ordinaryCheck);
+                ReleasedRights(b,published,custodianCheck);
+                var result=new AdmissionReport {Staging=Candidate(stage),Published=Candidate(published),Claim=Candidate(claim)};
+                Need(result.Staging.Hash!=result.Published.Hash,"CANDIDATE_PINS_NOT_DISTINCT");
+                return result;
+            } finally {
+                try {Close(b,custodianCheck,tail:true);}
+                finally {
+                    try {Close(b,ordinaryCheck,tail:true);}
+                    finally {Close(b,custodian,tail:true);}
+                }
+            }
+        }
+
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe,out uint pid);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool DuplicateHandle(
+            IntPtr sourceProcess,SafeFileHandle sourceHandle,SafeFileHandle targetProcess,out IntPtr targetHandle,
+            uint access,bool inherit,uint options);
+        [StructLayout(LayoutKind.Sequential,Size=56)]
+        struct JournalObjectBasic {public uint Attributes,GrantedAccess,HandleCount,PointerCount;}
+        [DllImport("ntdll.dll")]
+        static extern int NtQueryObject(SafeFileHandle handle,int kind,out JournalObjectBasic info,int size,out int used);
+
+        public const int SharedJournalStart=131072;
+        public sealed class Evidence {
+            const int Magic=0x43325234;
+            readonly NamedPipeClientStream control,payload;
+            readonly byte[] frame=new byte[Budget.ControlFrameBytes];
+            int sequence;
+            bool runControlMessages,journalAttempted;
+            byte[] expectedJournalId;
+            SafeFileHandle supervisor;
+            readonly bool preboundControl;
+            readonly int expectedSupervisorPid;
+            public Evidence(Budget b,NamedPipeClientStream control,NamedPipeClientStream payload,int supervisorPid) :
+                this(b,control,payload,supervisorPid,null) {}
+            public Evidence(Budget b,NamedPipeClientStream control,NamedPipeClientStream payload,int supervisorPid,
+                Func<NamedPipeClientStream,int,bool> verifyControl) {
+                this.control=control;this.payload=payload;expectedSupervisorPid=supervisorPid;
+                preboundControl=verifyControl!=null;
+                if(preboundControl) {
+                    Need(verifyControl(control,supervisorPid),"EVIDENCE_PREBOUND_CONTROL");
+                } else {
+                    b.Charge(read:4);Win(GetNamedPipeServerProcessId(control.SafePipeHandle,out uint pc));
+                    Need(pc==supervisorPid,"EVIDENCE_SERVER_IDENTITY");
+                }
+                b.Charge(read:4);Win(GetNamedPipeServerProcessId(payload.SafePipeHandle,out uint pp));
+                Need(pp==supervisorPid,"EVIDENCE_SERVER_IDENTITY");
+            }
+            public SafeFileHandle SelectRecipient(Budget b,int pid,long created,string image) {
+                Need(!preboundControl||pid==expectedSupervisorPid,"EVIDENCE_PREBOUND_RECIPIENT");
+                b.Charge();
+                var p=OpenProcess(0x1040,false,pid);
+                Win(!p.IsInvalid);
+                try {
+                    long actual,exit,k,u;
+                    b.Charge(read:32);Win(GetProcessTimes(p,out actual,out exit,out k,out u));
+                    Need(actual==created && exit==0 &&
+                        String.Equals(ImageName(b,p),image,StringComparison.OrdinalIgnoreCase),"RECIPIENT_ORIGIN");
+                    supervisor=p;return p;
+                } catch {Close(b,p,tail:true);throw;}
+            }
+            public void VerifyRunSupervisor(Budget b) {
+                Need(supervisor!=null&&!supervisor.IsClosed,"RECIPIENT_NOT_BOUND");
+                var token=OpenCheckedProcessPrimary(b,supervisor,0xA,OrdinarySid,true);
+                Close(b,token);
+                ConfigureRunControl(b);
+            }
+            void ConfigureRunControl(Budget b) {
+                if(!preboundControl) {
+                    b.Charge();
+                    control.ReadMode=PipeTransmissionMode.Message;
+                }
+                runControlMessages=true;
+            }
+            int SendControl(Budget b,int kind,int code,long a,long z,long c,long d,bool tail) {
+                var f=frame.AsSpan();
+                BinaryPrimitives.WriteInt32LittleEndian(f,Magic);
+                BinaryPrimitives.WriteInt32LittleEndian(f.Slice(4),kind);
+                int id=++sequence;
+                BinaryPrimitives.WriteInt32LittleEndian(f.Slice(8),id);
+                BinaryPrimitives.WriteInt32LittleEndian(f.Slice(12),code);
+                BinaryPrimitives.WriteInt64LittleEndian(f.Slice(16),a);
+                BinaryPrimitives.WriteInt64LittleEndian(f.Slice(24),z);
+                BinaryPrimitives.WriteInt64LittleEndian(f.Slice(32),c);
+                BinaryPrimitives.WriteInt64LittleEndian(f.Slice(40),d);
+                int ms=ControlMillis(b,tail);
+                b.ChargeControlFrame(tail);
+                using var timer=new CancellationTokenSource(ms);
+                control.WriteAsync(frame,0,frame.Length,timer.Token).GetAwaiter().GetResult();
+                return id;
+            }
+
+            int ReceiveAck(Budget b,int kind,int id,bool tail) {
+                int ms=ControlMillis(b,tail);
+                b.Charge(read:frame.Length,tail:tail);
+                int n;using(var timer=new CancellationTokenSource(ms))
+                    n=control.ReadAsync(frame,0,frame.Length,timer.Token).GetAwaiter().GetResult();
+                var f=frame.AsSpan();
+                Need(n==frame.Length && BinaryPrimitives.ReadInt32LittleEndian(f)==Magic &&
+                    BinaryPrimitives.ReadInt32LittleEndian(f.Slice(4))==-kind &&
+                    BinaryPrimitives.ReadInt32LittleEndian(f.Slice(8))==id,"EVIDENCE_ACK_UNKNOWN");
+                int status=BinaryPrimitives.ReadInt32LittleEndian(f.Slice(12));
+                if(runControlMessages) {
+                    Need(control.IsMessageComplete,"EVIDENCE_ACK_MESSAGE");
+                    Need(status==0||status==1,"EVIDENCE_ACK_FIELDS");
+                }
+                return status;
+            }
+
+            public bool Note(Budget b,int kind,int code=0,long a=0,long z=0,long c=0,long d=0,bool ack=false,bool tail=false) {
+                int id=SendControl(b,kind,code,a,z,c,d,tail);
+                if(!ack)return true;
+                int status=ReceiveAck(b,kind,id,tail);
+                if(runControlMessages)
+                    for(int offset=16;offset<Budget.ControlFrameBytes;offset+=8)
+                        Need(BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(offset))==0,"EVIDENCE_ACK_FIELDS");
+                return status==1;
+            }
+
+            public void BindApprovedJournal(string masterId) {
+                Need(runControlMessages&&expectedJournalId==null&&sequence==0&&masterId?.Length==48,"SHARED_IDENTITY_ORDER");
+                Span<byte> empty=stackalloc byte[24];empty.Clear();
+                byte[] identity=Convert.FromHexString(masterId);
+                Need(!identity.AsSpan().SequenceEqual(empty),"SHARED_MASTER_ID");
+                expectedJournalId=identity;
+            }
+
+            public FileStream AcceptSharedJournal(Budget b) {
+                Need(runControlMessages&&sequence==0&&expectedJournalId!=null&&!journalAttempted,"SHARED_JOURNAL_ORDER");
+                journalAttempted=true;
+                var id=expectedJournalId.AsSpan();
+                int request=SendControl(b,20,6,BinaryPrimitives.ReadInt64LittleEndian(id),
+                    BinaryPrimitives.ReadInt64LittleEndian(id.Slice(8)),BinaryPrimitives.ReadInt64LittleEndian(id.Slice(16)),0,false);
+                Need(ReceiveAck(b,20,request,false)==1&&frame.AsSpan(24,24).SequenceEqual(id),"SHARED_JOURNAL_ACK");
+                long bits=BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(16));
+                Need(bits>0,"SHARED_JOURNAL_HANDLE");
+                var value=new IntPtr(bits);
+                using(var borrowed=new SafeFileHandle(value,false)) {
+                    b.Charge(read:56);
+                    Need(NtQueryObject(borrowed,0,out var info,56,out int used)==0&&used==56&&info.GrantedAccess==0x00100084,
+                        "SHARED_JOURNAL_ACCESS");
+                    var file=new byte[24];
+                    b.Charge(read:24);Win(GetFileInformationByHandleEx(borrowed,18,file,24));
+                    Need(file.AsSpan().SequenceEqual(id),"SHARED_JOURNAL_FILE_ID");
+                    b.Charge(read:24);Win(GetFileInformationByHandleEx(borrowed,1,file,24));
+                    Need(BinaryPrimitives.ReadInt64LittleEndian(file.AsSpan(8))==SharedJournalStart&&file[20]==0&&file[21]==0,
+                        "SHARED_JOURNAL_RESERVATION");
+                }
+                var adopted=new SafeFileHandle(value,true);
+                try {return OpenAsStream(adopted,FileAccess.Write);}
+                catch {Close(b,adopted,tail:true);throw;}
+            }
+
+            static int ControlMillis(Budget b,bool tail) {
+                long end=tail?b.TailDeadline:b.Deadline, now=Stopwatch.GetTimestamp();
+                Need(end>now,"EVIDENCE_DEADLINE");
+                return (int)Math.Min(2000,Math.Max(1,(end-now)/Math.Max(1,Stopwatch.Frequency/1000)));
+            }
+            public void Offer(Budget b,int phase,SafeFileHandle process,int pid,long created) {
+                Need(supervisor!=null && !supervisor.IsClosed,"NO_RECIPIENT");
+                IntPtr transferred;
+                b.Charge();
+                Win(DuplicateHandle(new IntPtr(-1),process,supervisor,out transferred,0x101000,false,0));
+                Need(transferred!=IntPtr.Zero && transferred.ToInt64()!=-1,"TRANSFER_HANDLE");
+                // Once duplicated, the recipient owns the only new capability;
+                // an unknown send/ack is never repeated.
+                Need(Note(b,30,phase,transferred.ToInt64(),pid,created,0,ack:true),"RECIPIENT_REFUSED_HANDLE");
+            }
+            public void CredentialStage(Budget b,int kind) {
+                Need(kind==10 || kind==11 || kind==12,"CREDENTIAL_STAGE");
+                // Protocol 10/11/12: acquire request, acquired, acquisition failed.
+                // Code 1 distinguishes WinCred from the historical prompt (code 0).
+                Need(Note(b,kind,1,ack:kind==10),"CREDENTIAL_ACK_UNKNOWN");
+            }
+            public void Fault(Budget b,int location,Exception exception) {
+                var e=exception;
+                if (e is not Win32Exception && e is not IOException &&
+                    e is not TimeoutException && e.InnerException!=null) e=e.InnerException;
+                int tag=e is Win32Exception?1:e is IOException?2:e is TimeoutException?3:
+                    e is OperationCanceledException?4:e is InvalidOperationException?5:6;
+                try { Note(b,15,tag,location,e.HResult,tail:true); }
+                catch { /* An absent independent receipt leaves the prefix UNKNOWN. */ }
+            }
+            public void Finish(Budget b,byte[] bytes,int count) {
+                Need(count>0 && count<=bytes.Length && count<=11784,"INLINE_REPORT_BOUND");
+                Need(Note(b,40,0,count,b.Starts,0,0,ack:true,tail:true),"RECEIVER_ROOM_UNKNOWN");
+                SendTail(b,bytes,count);
+            }
+            public void FinishLocator(Budget b,long offset,int count,byte[] digest) {
+                Need(offset>=SharedJournalStart&&offset<=262144-count&&count>0&&count<=99168&&digest.Length==32,"JOURNAL_LOCATOR_BOUND");
+                Need(Note(b,40,1,count,b.Starts,offset,0,ack:true,tail:true),"JOURNAL_LOCATOR_REJECTED");
+                SendTail(b,digest,digest.Length);
+            }
+            void SendTail(Budget b,byte[] bytes,int count) {
+                b.Charge(write:count,tail:true);
+                using(var timer=new CancellationTokenSource(ControlMillis(b,true)))
+                    payload.WriteAsync(bytes,0,count,timer.Token).GetAwaiter().GetResult();
+            }
+        }
+
+        // A running Probe only needs raw stdout and stderr. Seal the accepted
+        // lengths before a late read can report more data or change evidence.
+        public sealed class Frame {
+            const int OutLimit=8192, ErrorLimit=65536, MaximumWire=99168;
+            const int MetadataLimit=320;
+            readonly object ownership=new object();
+            public byte[] Wire {get;private set;}
+            public readonly byte[] Stdout=new byte[OutLimit+1];
+            readonly byte[] stderrRaw=new byte[ErrorLimit+1];
+            sealed class Channel {
+                public int Count,DataReads;
+                public bool Eof,Borrowed;
+                public void Reset(){Count=DataReads=0;Eof=Borrowed=false;}
+            }
+            readonly Channel stdout=new Channel(),stderr=new Channel();
+            bool frozen,reusable=true,started,unknownAppendAttempted;
+            public bool OriginalTerminal {get;private set;}
+            public int StdoutLength => stdout.Count;
+            public int StdoutDataReads => stdout.DataReads;
+            public int StderrLength => stderr.Count;
+            public bool OutEof => stdout.Eof;
+            public bool ErrEof => stderr.Eof;
+
+            public void Begin() {
+                lock(ownership) {
+                    Need(reusable && Wire==null && !stdout.Borrowed && !stderr.Borrowed,"FRAME_OWNERSHIP");
+                    stdout.Reset();stderr.Reset();
+                    frozen=false;reusable=false;started=true;
+                    OriginalTerminal=false;unknownAppendAttempted=false;
+                }
+            }
+            public void Release(PhaseReceipt receipt) {
+                lock(ownership) {
+                    Need(started && ReferenceEquals(this,receipt.Capture) && !reusable && frozen && OriginalTerminal &&
+                        receipt.Terminal && receipt.OutEof && receipt.ErrEof && receipt.Error==null &&
+                        !stdout.Borrowed && !stderr.Borrowed,"FRAME_REUSE_UNCONFIRMED");
+                    Wire=null;
+                    reusable=true;
+                }
+            }
+            internal void Freeze(bool originalTerminal) {
+                lock(ownership) {
+                    if(frozen)return;
+                    OriginalTerminal=originalTerminal;
+                    frozen=true;
+                }
+            }
+
+            public void ReadNamed(Budget b,NamedPipeServerStream source,int expectedPid,bool isStdout,int limit,int chunk) {
+                try {
+                    using var window=new CancellationTokenSource((int)b.Remaining());
+                    b.Charge();source.WaitForConnectionAsync(window.Token).GetAwaiter().GetResult();
+                    b.Charge(read:4);
+                    Win(GetNamedPipeClientProcessId(source.SafePipeHandle,out uint pid));
+                    Need(pid==expectedPid,"CAPTURE_PEER_BIRTH");
+                    ReadCore(b,null,source,isStdout,limit,chunk,window.Token);
+                } catch {b.AbortWork();throw;}
+            }
+            internal void ReadConnected(Budget b,NamedPipeServerStream source,bool isStdout,int limit,int chunk) {
+                try {
+                    using var window=new CancellationTokenSource((int)b.Remaining());
+                    ReadCore(b,null,source,isStdout,limit,chunk,window.Token);
+                } catch {b.AbortWork();throw;}
+            }
+            public void Read(Budget b,SafeFileHandle input,bool isStdout,int limit,int chunk) =>
+                ReadCore(b,input,null,isStdout,limit,chunk,CancellationToken.None);
+
+            void ReadCore(Budget b,SafeFileHandle input,NamedPipeServerStream named,bool isStdout,int limit,int chunk,
+                CancellationToken stop) {
+                Channel c=isStdout?stdout:stderr;
+                int cap=isStdout?OutLimit:ErrorLimit;
+                byte[] buffer=isStdout?Stdout:stderrRaw;
+                var pin=GCHandle.Alloc(buffer,GCHandleType.Pinned);
+                try {
+                    for(int slot=0;slot<limit;slot++) {
+                        int ask,offset;
+                        lock(ownership) {
+                            if(frozen)return;
+                            ask=Math.Min(chunk,cap+1-c.Count);
+                            offset=c.Count;
+                            Need(ask>0 && offset+ask<=buffer.Length,"PIPE_BORROW_RANGE");
+                            b.Charge(read:ask);
+                            c.Borrowed=true;
+                        }
+                        int got,code;
+                        bool ok;
+                        try {
+                            if(named==null) {
+                                ok=ReadFile(input,IntPtr.Add(pin.AddrOfPinnedObject(),offset),(uint)ask,out got,IntPtr.Zero);
+                                code=Marshal.GetLastWin32Error();
+                            } else {
+                                got=named.ReadAsync(buffer.AsMemory(offset,ask),stop).AsTask().GetAwaiter().GetResult();
+                                ok=true;code=0;
+                            }
+                            lock(ownership) {
+                                if(frozen)return;
+                                Need(got>=0 && got<=ask,"PIPE_RECEIPT_LENGTH");
+                                int room=cap-c.Count;
+                                if(got>0)c.DataReads++;
+                                c.Count+=Math.Min(got,room);
+                                if(got==0&&(named!=null||!ok&&code==109)){c.Eof=true;return;}
+                                if(!ok)throw new Win32Exception(code);
+                                Need(got>0,"ZERO_BYTE_SUCCESS_IS_NOT_EOF");
+                                if(got>room)throw new InvalidOperationException("CHANNEL_PREFIX_LIMIT");
+                            }
+                        } finally {lock(ownership){c.Borrowed=false;}}
+                    }
+                    throw new InvalidOperationException("CHANNEL_PREFIX_LIMIT");
+                } catch {b.AbortWork();throw;}
+                finally {pin.Free();}
+            }
+            static int ObjectBody(byte[] bytes) {
+                Need(bytes!=null && bytes.Length>=4 && bytes.Length<=MetadataLimit && bytes[0]=='{' &&
+                    bytes[bytes.Length-2]=='}' && bytes[bytes.Length-1]==10,"ASCII_HEADER");
+                for(int i=0;i<bytes.Length-1;i++)Need(bytes[i]>=32 && bytes[i]<=126,"ASCII_HEADER");
+                return bytes.Length-2;
+            }
+            static void Copy(Span<byte> destination,ref int at,ReadOnlySpan<byte> bytes) {
+                bytes.CopyTo(destination.Slice(at));
+                at+=bytes.Length;
+            }
+            static void Encode(Span<byte> destination,ref int at,ReadOnlySpan<byte> bytes) {
+                Need(Base64.EncodeToUtf8(bytes,destination.Slice(at),out int used,out int made)==OperationStatus.Done &&
+                     used==bytes.Length,"FRAME_BASE64_LENGTH");
+                at+=made;
+            }
+            public int Render(byte[] phase,byte[] final) {
+                lock(ownership) {
+                    Need(frozen && !reusable,"FRAME_FROZEN_REQUIRED");
+                    Need(OriginalTerminal || stderr.Count==0,"FRAME_TERMINAL_REQUIRED");
+                    var outer=",\"UnsealedPrefix\":"u8;
+                    var outKey=",\"stdoutBase64\":\""u8;
+                    var errKey="\",\"stderrBase64\":\""u8;
+                    ReadOnlySpan<byte> closing=final==null?"\"}\n"u8:"\"}}\n"u8;
+                    int n=ObjectBody(phase),f=final==null?0:ObjectBody(final);
+                    int width=n+outKey.Length+Base64.GetMaxEncodedToUtf8Length(stdout.Count)+errKey.Length+
+                        Base64.GetMaxEncodedToUtf8Length(stderr.Count)+closing.Length;
+                    if(final!=null)width+=f+outer.Length;
+                    Need(width<=MaximumWire && (OriginalTerminal || width<=11784),"FRAME_METADATA_CAP");
+                    // Drop a previous rendering before the independent sink renders again.
+                    Wire=null;
+                    var body=new byte[width];
+                    int at=0;
+                    if(final!=null) {
+                        Copy(body,ref at,final.AsSpan(0,f));
+                        Copy(body,ref at,outer);
+                    }
+                    Copy(body,ref at,phase.AsSpan(0,n));
+                    Copy(body,ref at,outKey);
+                    Encode(body,ref at,Stdout.AsSpan(0,stdout.Count));
+                    Copy(body,ref at,errKey);
+                    Encode(body,ref at,stderrRaw.AsSpan(0,stderr.Count));
+                    Copy(body,ref at,closing);
+                    Need(at==width,"FRAME_WIRE_LENGTH");
+                    Wire=body;
+                    return at;
+                }
+            }
+
+            public sealed record UnknownRecord(int Length,byte[] Digest);
+
+            public UnknownRecord StoreUnknown(Budget budget,FileStream journal,long offset,byte[] phase,byte[] final) {
+                int outCount,errCount;
+                lock(ownership) {
+                    Need(frozen && !reusable && !OriginalTerminal && stderr.Count>0 &&
+                        !unknownAppendAttempted && Wire==null,"FRAME_UNKNOWN_APPEND_STATE");
+                    ObjectBody(phase);ObjectBody(final);
+                    outCount=stdout.Count;errCount=stderr.Count;
+                    unknownAppendAttempted=true;
+                }
+                // The accepted ranges never include an unreturned read, even
+                // while its raw destination is still pinned by the reader.
+                var header=new byte[32+phase.Length+final.Length];
+                "CC02RAW1"u8.CopyTo(header);
+                BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(8),1);
+                BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(16),outCount);
+                BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(20),errCount);
+                BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(24),phase.Length);
+                BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(28),final.Length);
+                phase.CopyTo(header,32);
+                final.CopyTo(header,32+phase.Length);
+                int length=header.Length+outCount+errCount;
+                Need(journal!=null && journal.CanWrite && offset>=SharedJournalStart &&
+                    offset<=262144-length && length<=74400,"FRAME_UNKNOWN_APPEND_RANGE");
+                using var sha=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                var output=Stdout.AsSpan(0,outCount);
+                var error=stderrRaw.AsSpan(0,errCount);
+                sha.AppendData(header);sha.AppendData(output);sha.AppendData(error);
+                var digest=sha.GetHashAndReset();
+
+                AppendPart(budget,journal,header);
+                if(outCount>0)AppendPart(budget,journal,output);
+                AppendPart(budget,journal,error);
+                budget.Charge(tail:true);
+                journal.Flush(true);
+                if(Stopwatch.GetTimestamp()>=budget.TailDeadline)throw new TimeoutException("RECORD_FLUSH_LATE");
+                return new UnknownRecord(length,digest);
+            }
+
+            static void AppendPart(Budget budget,FileStream journal,ReadOnlySpan<byte> bytes) {
+                budget.Charge(write:bytes.Length,tail:true);
+                journal.Write(bytes);
+            }
+        }
+        public sealed class PhaseReceipt {
+            public int Pid;
+            public uint ExitCode;
+            public long Created, Exited;
+            public bool Writer,Terminal,OutEof,ErrEof,TimedOut;
+            public bool BirthConfirmed,ResumeIssued,StopIssued;
+            public int StopWin32;
+            public int PendingReads;
+            public string Error;
+            public Frame Capture;
+            public SafeFileHandle WriterToken, OriginalProcess;
+        }
+        const uint CREATE_SUSPENDED=4, CREATE_UNICODE_ENVIRONMENT=0x400, CREATE_NO_WINDOW=0x08000000;
+        sealed class Endpoints {
+            public SafeFileHandle Parent,Client;
+        }
+        static Endpoints Pipe(Budget b,bool childReads) {
+            SafeFileHandle read=null,write=null;
+            try {
+                b.Charge(); Win(CreatePipe(out read,out write,IntPtr.Zero,0));
+                SafeFileHandle client=childReads?read:write;
+                b.Charge(); Win(SetHandleInformation(client,1,1));
+                return new Endpoints {Parent=childReads?write:read,Client=client};
+            } catch {
+                try { Close(b,write,tail:true); }
+                finally { Close(b,read,tail:true); }
+                throw;
+            }
+        }
+        sealed class CustodyOutput {
+            public NamedPipeServerStream Reader;
+            public SafeFileHandle Writer;
+        }
+        static CustodyOutput OpenCustodyOutput(Budget b,string name,bool message) {
+            var descriptor=Sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+            var pin=GCHandle.Alloc(descriptor,GCHandleType.Pinned);
+            SafePipeHandle read=null;
+            SafeFileHandle write=null;
+            try {
+                string path=@"\\.\pipe\"+name;
+                var server=new SA{Length=Marshal.SizeOf<SA>(),Descriptor=pin.AddrOfPinnedObject()};
+                b.Charge();
+                read=CreateNamedPipeW(path,0x40080001,message?14u:8u,1,0,128,5000,ref server);
+                Win(!read.IsInvalid);
+                var client=new SA {Length=Marshal.SizeOf<SA>(),Inherit=1};
+                b.Charge();
+                write=OpenPipeWriter(path,GenericWrite,0,ref client,3,0,IntPtr.Zero);
+                Win(!write.IsInvalid);
+                // A successful synchronous open on this first, single instance
+                // establishes the connection on the particular overlapped read handle.
+                var stream=new NamedPipeServerStream(PipeDirection.In,true,true,read);
+                return new CustodyOutput {Reader=stream,Writer=write};
+            } catch {
+                try {Close(b,write,tail:true);}
+                finally {
+                    if(read!=null) {
+                        if(read.IsInvalid)read.Dispose();
+                        else Close(b,read,tail:true);
+                    }
+                }
+                throw;
+            } finally {pin.Free();}
+        }
+        static void StopKnownUnresumed(Budget b,SafeFileHandle process,PhaseReceipt receipt) {
+            Need(receipt.BirthConfirmed&&!receipt.ResumeIssued&&!receipt.StopIssued&&
+                process!=null&&!process.IsInvalid&&!process.IsClosed,"STOP_OWNER_SCOPE");
+            b.EnterPreResumeCleanup();
+            b.Charge(tail:true);
+            receipt.StopIssued=true;
+            if(!TerminateProcess(process,254))receipt.StopWin32=Marshal.GetLastWin32Error();
+            uint deadline=b.PreResumeWait();
+            b.Charge(tail:true);
+            Need(WaitForSingleObject(process,deadline)==0,"PRE_RESUME_STOP_UNKNOWN");
+            b.Charge(read:32,tail:true);
+            Win(GetProcessTimes(process,out long born,out receipt.Exited,out _,out _));
+            b.Charge(read:4,tail:true);
+            Win(GetExitCodeProcess(process,out receipt.ExitCode));
+            Need(born==receipt.Created&&receipt.Exited>=born,"PRE_RESUME_TERMINAL_IDENTITY");
+            receipt.Terminal=true;
+        }
+        static NamedPipeServerStream OrdinaryLane(Budget b,string name,bool message) {
+            var acl=new PipeSecurity();
+            acl.SetAccessRuleProtection(true,false);
+            acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(OrdinarySid),
+                PipeAccessRights.ReadWrite|PipeAccessRights.Synchronize,AccessControlType.Allow));
+            b.Charge();
+            var mode=message?PipeTransmissionMode.Message:PipeTransmissionMode.Byte;
+            return NamedPipeServerStreamAcl.Create(name,PipeDirection.In,1,mode,PipeOptions.Asynchronous,48,0,acl);
+        }
+
+        static bool CreateOrdinary(Budget b,SafeFileHandle parent,string image,StringBuilder argv,uint flags,IntPtr environment,out ProcessInfo pi,out int error) {
+            Need(parent!=null&&!parent.IsInvalid&&!parent.IsClosed,"ORDINARY_PARENT_REQUIRED");
+            var si=new StartupEx{Base=new Startup{Size=Marshal.SizeOf<StartupEx>()}};
+            UIntPtr size=UIntPtr.Zero;
+            b.Charge(read:IntPtr.Size);
+            Need(!InitializeProcThreadAttributeList(IntPtr.Zero,1,0,ref size)&&
+                Marshal.GetLastWin32Error()==122&&size.ToUInt64()>0&&size.ToUInt64()<=4096,"ORDINARY_ATTRIBUTE_SIZE");
+            var attributes=Marshal.AllocHGlobal((int)size.ToUInt64());
+            IntPtr value=IntPtr.Zero;
+            bool initialized=false;
+            try {
+                value=Marshal.AllocHGlobal(IntPtr.Size);
+                // Pre-book initialization and release before there is any native list to close.
+                b.Charge(2,read:IntPtr.Size);Win(InitializeProcThreadAttributeList(attributes,1,0,ref size));
+                initialized=true;
+                Marshal.WriteIntPtr(value,parent.DangerousGetHandle());
+                b.Charge();Win(UpdateProcThreadAttribute(attributes,0,new UIntPtr(0x00020000),value,
+                    new UIntPtr((uint)IntPtr.Size),IntPtr.Zero,IntPtr.Zero));
+                si.Attributes=attributes;
+                b.Charge();b.Starts++;
+                bool ok=CreateProcessW(image,argv,IntPtr.Zero,IntPtr.Zero,false,flags|0x00080000,environment,Root,ref si,out pi);
+                error=Marshal.GetLastWin32Error();
+                return ok;
+            } finally {
+                if(initialized)DeleteProcThreadAttributeList(attributes);
+                if(value!=IntPtr.Zero)Marshal.FreeHGlobal(value);
+                Marshal.FreeHGlobal(attributes);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static List<string> PhaseArguments(string phase,string image,string source,string initialSha,
+            string sourceSha,string bootId,long workDeadline,long cleanupDeadline,string phaseEvidence,
+            string captureId,int captureServerPid) {
+            string argv="\""+image+"\" -NoLogo -NoProfile -NonInteractive -File \""+source+
+                "\" -Phase "+phase+" -InitialSha256 "+initialSha+" -SourceSha256 "+sourceSha+" -BootId "+bootId+
+                " -WorkDeadlineTicks "+workDeadline.ToString(System.Globalization.CultureInfo.InvariantCulture)+
+                " -CleanupDeadlineTicks "+cleanupDeadline.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if(!String.IsNullOrEmpty(phaseEvidence))argv+=" -PhaseEvidenceSha256 "+phaseEvidence;
+            if(phase=="ObserverBefore"||phase=="ObserverAfter")
+                argv+=" -CaptureId "+captureId+" -CaptureServerPid "+captureServerPid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Need(argv.Length<=700,"PINNED_ARGUMENT_WIDTH");
+            return new List<string>{argv};
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static bool LaunchArgumentWidth(List<string> arguments) => arguments[0].Length<1024;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static bool CreateSuspendedPhase(Budget b,bool ordinaryPhase,SafeFileHandle ordinaryParent,string image,
+            List<string> launchArguments,SecureString password,ref Startup si,out ProcessInfo pi,out int launchError) {
+            string argv=launchArguments[0];
+            pi=default;launchError=0;
+            const string env="PATH=C:\\Windows\\System32;C:\\Windows\0PSModulePath=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules\0SystemDrive=C:\0SystemRoot=C:\\Windows\0WINDIR=C:\\Windows\0";
+            var envPtr=Marshal.StringToHGlobalUni(env);
+            try {
+                uint flags=CREATE_SUSPENDED|CREATE_UNICODE_ENVIRONMENT|CREATE_NO_WINDOW;
+                if(ordinaryPhase)
+                    return CreateOrdinary(b,ordinaryParent,image,new StringBuilder(argv),flags,envPtr,out pi,out launchError);
+                var secret=Marshal.SecureStringToGlobalAllocUnicode(password);
+                try {
+                    b.Charge();b.Starts++;
+                    bool launched=CreateProcessWithLogonW("G2CC02SlotV1",Environment.MachineName,secret,0,
+                        image,new StringBuilder(argv),flags,envPtr,Root,ref si,out pi);
+                    launchError=Marshal.GetLastWin32Error();
+                    return launched;
+                } finally {Marshal.ZeroFreeGlobalAllocUnicode(secret);}
+            } finally {
+                Marshal.FreeHGlobal(envPtr);
+                launchArguments.Clear();
+            }
+        }
+        public static PhaseReceipt Launch(Budget b,Evidence evidence,Frame frame,string phase,string image,string argv,
+            SafeFileHandle ordinaryParent,SecureString password,string evidenceId) {
+            return Launch(b,evidence,frame,phase,image,new List<string>{argv},ordinaryParent,password,evidenceId);
+        }
+        public static PhaseReceipt Launch(Budget b,Evidence evidence,Frame frame,string phase,string image,List<string> launchArguments,
+            SafeFileHandle ordinaryParent,SecureString password,string evidenceId) {
+            Need(launchArguments!=null&&launchArguments.Count==1,"LAUNCH_ARGUMENT_OWNERSHIP");
+            bool ordinaryPhase=phase=="ObserverBefore" || phase=="ObserverAfter";
+            Need(ordinaryPhase || phase=="Writer" || phase=="Recovery","PHASE_SCOPE");
+            Need(image==@"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" &&
+                LaunchArgumentWidth(launchArguments) && b.Starts<4,"EXACT_LAUNCH_SCOPE");
+            var r=new PhaseReceipt {Writer=phase=="Writer",Capture=frame};
+            Endpoints input=null;
+            CustodyOutput output=null,error=null;
+            NamedPipeServerStream namedOutput=null,namedError=null;
+            SafeFileHandle process=null,thread=null,token=null;
+            Task a=null,z=null;
+            try {
+                Startup si=default;
+                Need(evidenceId.Length==32,"PHASE_CAPTURE_ID");
+                foreach(char ch in evidenceId)Need(ch>='0'&&ch<='9'||ch>='a'&&ch<='f',"PHASE_CAPTURE_ID");
+                string stem="cc02-slot-"+evidenceId+"-"+phase;
+                if(ordinaryPhase) {
+                    namedOutput=OrdinaryLane(b,stem+"-1",true);
+                    namedError=OrdinaryLane(b,stem+"-2",false);
+                } else {
+                    output=OpenCustodyOutput(b,stem+"-1",true);
+                    error=OpenCustodyOutput(b,stem+"-2",false);
+                    input=Pipe(b,true);
+                    si=new Startup {
+                        Size=Marshal.SizeOf<Startup>(), Flags=0x100,
+                        StdIn=input.Client.DangerousGetHandle(),StdOut=output.Writer.DangerousGetHandle(),
+                        StdErr=error.Writer.DangerousGetHandle()
+                    };
+                }
+                bool launched=CreateSuspendedPhase(b,ordinaryPhase,ordinaryParent,image,launchArguments,password,ref si,
+                    out ProcessInfo pi,out int launchError);
+                if (pi.Process!=IntPtr.Zero) process=new SafeFileHandle(pi.Process,true);
+                if (pi.Thread!=IntPtr.Zero) thread=new SafeFileHandle(pi.Thread,true);
+                r.Pid=pi.Pid;
+                if(!launched) throw new Win32Exception(launchError);
+                Need(process!=null && thread!=null && !process.IsInvalid && !thread.IsInvalid,"BIRTH_HANDLES");
+                long ignored;
+                b.Charge(read:32);
+                Win(GetProcessTimes(process,out r.Created,out r.Exited,out ignored,out ignored));
+                Need(r.Created>0 && r.Exited==0 &&
+                    String.Equals(ImageName(b,process),image,StringComparison.OrdinalIgnoreCase),"BIRTH_SCOPE");
+                r.BirthConfirmed=true;
+                if(!ordinaryPhase) {
+                    Close(b,output.Writer);Close(b,error.Writer);Close(b,input.Client);Close(b,input.Parent);
+                } else {
+                    b.Charge(read:4);Win(IsProcessInJob(process,IntPtr.Zero,out bool member));
+                    Need(!member,"ORDINARY_PHASE_JOB");
+                }
+                token=OpenCheckedProcessPrimary(b,process,0xA,ordinaryPhase?OrdinarySid:CustodianSid);
+                int phaseNumber=phase=="ObserverBefore"?1:phase=="Writer"?2:phase=="Recovery"?3:4;
+                evidence.Offer(b,phaseNumber,process,pi.Pid,r.Created);
+                b.Charge(2);
+                if(ordinaryPhase) {
+                    a=Task.Run(()=>frame.ReadNamed(b,namedOutput,pi.Pid,true,4,8193));
+                    z=Task.Run(()=>frame.ReadNamed(b,namedError,pi.Pid,false,5,16384));
+                } else {
+                    a=Task.Run(()=>frame.ReadConnected(b,output.Reader,true,4,8193));
+                    z=Task.Run(()=>frame.ReadConnected(b,error.Reader,false,5,16384));
+                }
+                b.Charge();
+                r.ResumeIssued=true;
+                Need(ResumeThread(thread)==1,"SUSPEND_STATE");
+                Close(b,thread);thread=null;
+                b.Charge(); uint wait=WaitForSingleObject(process,b.Remaining());
+                if(wait==258) throw new TimeoutException("PROCESS_WAIT_TIMEOUT");
+                Need(wait==0,"PROCESS_WAIT_NOT_CONFIRMED");
+                long sameCreated;
+                b.Charge(read:32); Win(GetProcessTimes(process,out sameCreated,out r.Exited,out ignored,out ignored));
+                b.Charge(read:4); Win(GetExitCodeProcess(process,out r.ExitCode));
+                Need(sameCreated==r.Created && r.Exited>=r.Created,"TERMINAL_IDENTITY");
+                r.Terminal=true;
+                b.Charge();
+                if(!Task.WaitAll(new[]{a,z},(int)b.Remaining()))
+                    throw new TimeoutException("PIPE_EOF_TIMEOUT");
+                Need(frame.OutEof && frame.ErrEof,"BOTH_EOF_REQUIRED");
+                // The frozen Probe emits a single successful stdout publication.
+                Need(frame.StdoutDataReads==1,"STDOUT_MESSAGE_BOUNDARY");
+                if (r.Writer) {r.WriterToken=token;token=null;}
+            } catch (Exception e) {
+                r.Error=e is Win32Exception w ? "WIN32_"+w.NativeErrorCode : e.GetType().Name;
+                r.TimedOut=e is TimeoutException;
+                b.AbortWork();
+                if(r.BirthConfirmed&&!r.ResumeIssued) {
+                    try {StopKnownUnresumed(b,process,r);}
+                    catch {r.Error="PRE_RESUME_CUSTODY_UNCONFIRMED";}
+                }
+            } finally {
+                frame.Freeze(r.Terminal);
+                r.OutEof=frame.OutEof;r.ErrEof=frame.ErrEof;
+                // Still-borrowed output stores remain owned by their readers.
+                // The frozen lengths exclude the destinations of pending reads.
+                r.OriginalProcess=process;
+                var unreadOut = a!=null && !a.IsCompleted;
+                var unreadErr = z!=null && !z.IsCompleted;
+                r.PendingReads=(unreadOut?1:0)|(unreadErr?2:0);
+                if(r.PendingReads!=0)r.Error="PIPE_OWNERSHIP_UNKNOWN";
+                foreach(var resource in new IDisposable[]{token,thread,input?.Parent,input?.Client,
+                        output?.Writer,error?.Writer,unreadOut?null:output?.Reader,unreadErr?null:error?.Reader,
+                        unreadOut?null:namedOutput,unreadErr?null:namedError}) {
+                    try {Close(b,resource,tail:r.Error!=null);}
+                    catch {r.Error="CLEANUP_UNCONFIRMED";b.AbortWork();}
+                }
+            }
+            return r;
+        }
+    }
+}

@@ -1,0 +1,77 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Sha([byte[]]$raw){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant()}
+function Read-Pin($pin){
+    $expected=Join-Path $root ([IO.Path]::GetFileName($pin.path))
+    if($expected -cne $pin.path){throw 'Candidate outside current evidence root'}
+    $raw=[IO.File]::ReadAllBytes($expected)
+    if($raw.Length -ne $pin.bytes -or (Sha $raw) -cne $pin.sha256){throw 'Candidate source lock mismatch'}
+    return ,$raw
+}
+$goal=(Get-Content -Raw -LiteralPath 'GOAL_STATE.json'|ConvertFrom-Json -AsHashtable)['cc02_four_phase_pre_resume_prepared_abort_v1']
+$assemblyBytes=Read-Pin $goal.candidate
+$assembly=[Reflection.Assembly]::Load($assemblyBytes)
+$outer=$assembly.GetType('CC02OuterFormalEntryV1',$true)
+$gate=$assembly.GetType('CC02OuterPhysicalPredispatchV1',$true)
+$meterType=$gate.GetNestedType('Meter',[Reflection.BindingFlags]'NonPublic')
+$attemptType=$outer.GetNestedType('Attempt',[Reflection.BindingFlags]'NonPublic')
+$meter=[Activator]::CreateInstance($meterType,$true)
+$attempt=[Activator]::CreateInstance($attemptType,$true)
+$static=[Reflection.BindingFlags]'NonPublic,Static'
+$instance=[Reflection.BindingFlags]'NonPublic,Instance'
+$pins=$attemptType.GetField('Pins',$instance).GetValue($attempt)
+$members=$attemptType.GetField('Members',$instance)
+$personMethod=$gate.GetMethod('InspectPerson',$static)
+$loadMethod=$outer.GetMethod('LoadInputs',$static)
+$exactMethod=$gate.GetMethod('ExactPins',$static)
+$plan=$exactMethod.Invoke($null,$null)
+function Snap($m){
+    [ordered]@{calls=$m.Calls;readRequests=$m.ReadRequests;closes=$m.Closes}
+}
+$person=$personMethod.Invoke($null,[object[]]@($meter,[int]$PID,$null,[long]0,[int]0))
+$personStage=Snap $meter
+$rows=@(foreach($pin in $plan){
+    $chunks=[Math]::Ceiling($pin.Bytes/65536)
+    if($pin.Bytes%65536 -eq 0){throw 'Exact-chunk endpoint needs its own reading proof'}
+    $closedEarly=$pin.Name -in @('runner','native','bootstrap','binder','probe')
+    $additionalDacl=if($null -eq $pin.Dacl){0}else{1}
+    [ordered]@{name=$pin.Name;sourceLength=$pin.Bytes;chunkRequests=$chunks;closedEarly=$closedEarly;
+        expectedCalls=5+$chunks+[int]$closedEarly+$additionalDacl;
+        expectedReadRequests=1080+$pin.Bytes+1+512*$additionalDacl}
+})
+try{
+    $null=$loadMethod.Invoke($null,[object[]]@($attempt,$meter))
+    $whole=Snap $meter
+    $source=[ordered]@{calls=$whole.calls-$personStage.calls;
+        readRequests=$whole.readRequests-$personStage.readRequests;closes=$whole.closes-$personStage.closes}
+    if($personStage.calls -ne 11 -or $personStage.readRequests -ne 1580 -or $personStage.closes -ne 3 -or
+        $source.calls -ne ($rows.expectedCalls|Measure-Object -Sum).Sum -or
+        $source.readRequests -ne ($rows.expectedReadRequests|Measure-Object -Sum).Sum -or
+        $source.closes -ne 5 -or $pins.Count -ne 4){
+        throw 'Instrumentation/source accounting disagreement'
+    }
+    $retainedBeforeFixtureCleanup=$pins.Count
+}finally{
+    foreach($pin in $pins){$pin.Dispose()}
+    $pins.Clear()
+    $members.SetValue($attempt,$null)
+}
+$out=[ordered]@{schema='cc02-outer-r2-predispatch-source-account-v1';recordedAt=(Get-Date).ToString('o');
+    candidate=$goal.candidate;candidateMvid=$assembly.ManifestModule.ModuleVersionId.ToString('D');
+    actualFixturePrimaryElevation=$person.Elevation;sameHostQueryMethod=$true;outerMainInvoked=$false;
+    identity=$personStage;sources=$source;items=$rows;actualWithoutPackage=$whole;
+    formalPackageOnDisk=(Test-Path -LiteralPath 'CC02_FOUR_PHASE_FORMAL_PREDISPATCH_EVIDENCE_V1.json');
+    packageCallsStatic=4;packageRequestBytesUpperStatic=12297;
+    admittedBeforeDispatchCallsStatic=$whole.calls+4;
+    admittedBeforeDispatchReadBytesUpperStatic=$whole.readRequests+12297;
+    tailRetainedPins=$retainedBeforeFixtureCleanup;fixturePinsReleased=$retainedBeforeFixtureCleanup;
+    fixtureAssemblyReadOutsideFormalMeasurement=$assemblyBytes.Length;
+    formalStarts=0;credentialReads=0;protectedWrites=0}
+$file=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_R2_PREDISPATCH_SOURCE_ACCOUNT_ACTUAL_V1.json'),
+    [IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{
+    $json=$out|ConvertTo-Json -Depth 10 -Compress
+    $file.Write($enc.GetBytes($json+[char]10));$file.Flush($true)
+}finally{$file.Dispose()}
+$out|ConvertTo-Json -Depth 10 -Compress

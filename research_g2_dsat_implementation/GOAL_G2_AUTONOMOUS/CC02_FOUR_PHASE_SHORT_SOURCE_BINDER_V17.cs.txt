@@ -1,0 +1,109 @@
+using System;
+using System.Buffers.Binary;
+using System.IO;
+using System.IO.Compression;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02ShortSourceBinderV17
+{
+    const int PackedRunnerBytes = 7529, DecodedRunnerBytes = 24275;
+    const int PackedNativeBytes = 26204, DecodedNativeBytes = 54784;
+    const string PackedRunnerSha = "ae6c7aa5342082bb9c7678940dd64b4ff9a22173e10cef79b836902c28699b60";
+    const string PackedNativeSha = "be86c7fdaacd3ff35378235f2c7e058f01dadc106c48477df391f87c12931a17";
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
+
+    public sealed class Selected
+    {
+        public readonly byte[] Scope, Runner, Native;
+        public readonly int SourceCalls, SourceReadRequests;
+        public readonly Func<NamedPipeClientStream,int,bool> VerifyControl;
+
+        internal Selected(byte[] scope,byte[] runner,byte[] native,CC02JournalSourceEnvelopeV1.Meter meter,
+            NamedPipeClientStream control,int supervisorPid)
+        {
+            Scope = scope;
+            Runner = runner;
+            Native = native;
+            SourceCalls = meter.Operations;
+            SourceReadRequests = meter.ReadRequests;
+            VerifyControl=(candidate,pid)=>ReferenceEquals(candidate,control)&&pid==supervisorPid&&candidate.IsMessageComplete;
+        }
+    }
+
+    static byte[] Decode(string hex, int bytes)
+    {
+        if (hex?.Length != bytes * 2) throw new InvalidDataException("SOURCE_COMMAND_BIND_WIDTH");
+        return Convert.FromHexString(hex);
+    }
+
+    public static Selected Read(NamedPipeClientStream control, int expectedSupervisor, Stream offerBytes,
+        string fileId, string catalogSha, string scopeSha, string runnerSha, string nativeSha)
+    {
+        if (expectedSupervisor <= 0 || expectedSupervisor == Environment.ProcessId || !control.IsConnected)
+            throw new InvalidDataException("SOURCE_CONTROL_SUPERVISOR");
+        if(!control.IsMessageComplete)throw new InvalidDataException("SOURCE_CONTROL_MESSAGE_STATE");
+        var meter = new CC02JournalSourceEnvelopeV1.Meter();
+        meter.Read(4);
+        if (!GetNamedPipeServerProcessId(control.SafePipeHandle, out uint pid) || pid != (uint)expectedSupervisor)
+            throw new InvalidDataException("SOURCE_CONTROL_SUPERVISOR");
+        var expectedId = Decode(fileId, 24);
+        var expectedCatalog = Decode(catalogSha, 32);
+        var expectedScope = Decode(scopeSha, 32);
+        var expectedRunner = Decode(runnerSha, 32);
+        var expectedNative = Decode(nativeSha, 32);
+
+        Span<byte> offer = stackalloc byte[8];
+        offerBytes.ReadExactly(offer);
+        long numeric = BinaryPrimitives.ReadInt64LittleEndian(offer);
+        if (numeric <= 0) throw new InvalidDataException("SOURCE_OFFER_HANDLE");
+
+        using var pending = new SafeFileHandle(new IntPtr(numeric), false);
+        var catalog = new CC02JournalSourceEnvelopeV1.Catalog(meter, pending, expectedId, expectedCatalog);
+        using var owned = new SafeFileHandle(pending.DangerousGetHandle(), true);
+
+        var scope = ReadMember(catalog, meter, CC02JournalSourceEnvelopeV1.Member.RunScope, expectedScope);
+        var runner = ReadPacked(catalog, meter, CC02JournalSourceEnvelopeV1.Member.Runner,
+            PackedRunnerBytes, DecodedRunnerBytes, PackedRunnerSha, expectedRunner);
+        var native = ReadPacked(catalog, meter, CC02JournalSourceEnvelopeV1.Member.Native,
+            PackedNativeBytes, DecodedNativeBytes, PackedNativeSha, expectedNative);
+        return new Selected(scope,runner,native,meter,control,expectedSupervisor);
+    }
+
+    static byte[] ReadPacked(CC02JournalSourceEnvelopeV1.Catalog catalog, CC02JournalSourceEnvelopeV1.Meter meter,
+        CC02JournalSourceEnvelopeV1.Member member,int packedBytes,int decodedBytes,string packedSha,byte[] commandDigest)
+    {
+        byte[] packed = catalog.Read(meter, member, packedBytes);
+        if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(packed), Convert.FromHexString(packedSha)))
+            throw new InvalidDataException("SOURCE_PACKED_MEMBER_DIGEST");
+        return DecodeMember(packed, decodedBytes, commandDigest);
+    }
+
+    static byte[] DecodeMember(byte[] packed,int decodedBytes,byte[] commandDigest)
+    {
+        using var input = new MemoryStream(packed, false);
+        using var decoder = new DeflateStream(input, CompressionMode.Decompress);
+        var decoded = new byte[decodedBytes];
+        try { decoder.ReadExactly(decoded); }
+        catch (EndOfStreamException error) {
+            throw new InvalidDataException("SOURCE_MEMBER_DECODED_SHORT", error);
+        }
+        if (decoder.ReadByte() != -1)
+            throw new InvalidDataException("SOURCE_MEMBER_DECODED_LONG");
+        if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(decoded), commandDigest))
+            throw new InvalidDataException("SOURCE_COMMAND_MEMBER_DIGEST");
+        return decoded;
+    }
+
+    static byte[] ReadMember(CC02JournalSourceEnvelopeV1.Catalog catalog, CC02JournalSourceEnvelopeV1.Meter meter,
+        CC02JournalSourceEnvelopeV1.Member member, byte[] commandDigest)
+    {
+        byte[] data = catalog.Read(meter, member);
+        if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(data), commandDigest))
+            throw new InvalidDataException("SOURCE_COMMAND_MEMBER_DIGEST");
+        return data;
+    }
+}

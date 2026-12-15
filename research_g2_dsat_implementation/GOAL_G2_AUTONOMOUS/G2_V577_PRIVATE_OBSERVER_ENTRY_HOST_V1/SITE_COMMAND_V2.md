@@ -1,0 +1,5 @@
+既有30756管理员控制台只执行一次。候选创建私有观察者/发行者/挂起Entry，随后明确拒绝，不发送Commit，不恢复Entry或启动ROOT/S/P。原件、旧Unknown及正式Native0/余1保留。
+
+```powershell
+$g2Host='D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS\G2_V577_PRIVATE_OBSERVER_ENTRY_HOST_V1\run_from_existing_console_v2.ps1'; $g2Source=[IO.FileStream]::new($g2Host,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read); try { $g2Bytes=[byte[]]::new(13685); if($g2Source.Length -ne $g2Bytes.Length -or $g2Source.Read($g2Bytes,0,$g2Bytes.Length) -ne $g2Bytes.Length){throw 'V577_WRAPPER_LENGTH'}; $g2Sha=[Security.Cryptography.SHA256]::Create(); try {$g2Hash=([BitConverter]::ToString($g2Sha.ComputeHash($g2Bytes))).Replace('-','').ToLowerInvariant()} finally {$g2Sha.Dispose()}; if($g2Hash -cne 'd96a38df2f0cf87fb4971cefe36d63b11ad80bc8fc4af8aa7c3fa2fead77f060'){throw 'V577_WRAPPER_SHA'}; & ([ScriptBlock]::Create([Text.UTF8Encoding]::new($false,$true).GetString($g2Bytes))) -ExpectedWrapperSha256 'd96a38df2f0cf87fb4971cefe36d63b11ad80bc8fc4af8aa7c3fa2fead77f060' } finally {$g2Source.Dispose()}
+```

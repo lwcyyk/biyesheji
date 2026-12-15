@@ -1,0 +1,217 @@
+"""One bounded publication of the five current source-bound artifacts.
+
+Reuses V542's tested original-handle copy/descriptor checks. No role execution,
+credential access, overwrite, directory creation, or service operation exists.
+"""
+from contextlib import ExitStack
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import types
+
+HERE=Path(__file__).resolve().parent
+BASE=HERE.parent
+PUBLISHER=BASE/'G2_V542_NATIVE_FOUR_OBJECT_PUBLICATION_V1/prepare_protected.py'
+INPUT_SHA='dec65d9204ed16863adb71756c8458d6f416f7aa7978956142c92224a2842639'
+INPUT_SIZE=2591
+OUTPUT=HERE/'publication.actual.json'
+JOURNAL=HERE/'publication.journal.jsonl'
+READBACK=HERE/'independent_readback.actual.json'
+PREFLIGHT=HERE/'ordinary_preflight.actual.json'
+LEAVES={'issuer':'g2_native_source_issuer_v572.exe','Entry':'g2_native_entry_authority_v572.exe',
+        'ROOT':'g2_native_outer_entry_v572.exe','S':'g2_native_supervisor_v572.exe',
+        'Observer':'g2_native_live_observer_v574.py'}
+
+def need(value,label):
+    if not value:raise ValueError(label)
+
+def exact(path,size,digest):
+    with path.open('rb',buffering=0) as source:raw=source.read(size+1)
+    need(len(raw)==size and sha256(raw).hexdigest()==digest,'V575_FROZEN_INPUT')
+    return raw
+
+def publisher():
+    raw=exact(PUBLISHER,15435,'bb1d944a4eef297f3c5b3410d5457cd712da7ebc5cbc04a7ba4154d8d75166df')
+    module=types.ModuleType('_v575_exact_publisher')
+    module.__file__=str(PUBLISHER);sys.modules[module.__name__]=module
+    exec(compile(raw,str(PUBLISHER),'exec'),module.__dict__)
+    return module
+
+def rows(pub):
+    record=json.loads(exact(HERE/'inputs.json',INPUT_SIZE,INPUT_SHA))
+    need(record['schema']=='g2-v575-current-five-publication/1' and record['formal_native_starts']==0 and
+         record['automatic_retries']==0 and record['create_new_per_leaf']==1,'V575_PLAN_SCOPE')
+    values=record['entries']
+    need([row['role'] for row in values]==list(LEAVES) and
+         sum(row['frozen_source']['bytes'] for row in values)==record['body_bytes'],'V575_INPUT_SET')
+    for row in values:
+        need(Path(row['protected_target'])==pub.CODE/LEAVES[row['role']] and
+             row['desired_disposition']=='CREATE_NEW_ONLY','V575_TARGET_SCOPE')
+    return values
+
+def api_for(pub):
+    raw=exact(pub.SDK,187148,'1a8397bec67994ad92746c8de3f56b64e7fd80e1538203f107ba3c1e041a973d')
+    sdk=types.ModuleType('_v575_exact_sdk');sdk.__file__=str(pub.SDK);sys.modules[sdk.__name__]=sdk
+    exec(compile(raw,str(pub.SDK),'exec'),sdk.__dict__)
+    limits=sdk.default_limits()
+    limits['R2'].update(work_calls=1024,tail_calls=256,work_read_bytes=5*1024*1024,tail_read_bytes=512*1024)
+    limits['R3']['handles']=32
+    limits['R4'].update(files=7,directories=0)
+    limits['R6']['write_bytes']=2*1024*1024
+    limits['R7']['retained_bytes']=2*1024*1024
+    return sdk,sdk.Win32(sdk.new_budget(limits))
+
+def raw_record(api,path,body):
+    need(len(body)<=16384,'V575_FINAL_RECORD_WIDTH')
+    api.budget.creation('files')
+    api.budget.charge('record_open_write_flush_close_reserved',calls=4,write=len(body),tail=True)
+    api.budget.hold();stream=None;closed=False
+    try:
+        stream=path.open('xb',buffering=0)
+        need(stream.write(body)==len(body),'V575_RECORD_SHORT_WRITE')
+        os.fsync(stream.fileno())
+    finally:
+        if stream is not None:
+            try:stream.close();closed=True
+            except Exception:
+                api.budget.retained.append(stream)
+                raise
+        if stream is None or closed:api.budget.released()
+
+def record(api,path,value):
+    raw=(json.dumps(value,ensure_ascii=True,indent=2)+'\n').encode('ascii')
+    raw_record(api,path,raw)
+
+def retain_if_unknown(api):
+    if api.budget.retained or api.budget.live_handles:
+        print(json.dumps({'state':'UNKNOWN_CUSTODY_NO_RETRY','retained_handles':api.budget.live_handles,
+                          'formal_native_starts':0}),flush=True)
+        threading.Event().wait()
+
+def ordinary_preflight(pub,sdk,api,entries):
+    need(not PREFLIGHT.exists(),'V575_PREFLIGHT_ALREADY_RECORDED')
+    result={'schema':'g2-v575-ordinary-source-publication-preflight/1','state':'UNKNOWN',
+            'formal_native_starts':0,'protected_writes':0,'role_starts':0}
+    try:
+        with pub.ordinary_actor(sdk,api) as (actor,token),ExitStack() as stack:
+            result['actor']=actor
+            parents=pub.parents(api,stack,token)
+            for row in entries:pub.strict_absence(api,Path(row['protected_target']))
+            sources=[pub.pin_source(api,stack,row['frozen_source']) for row in entries]
+            need(len({row[1]['identity'] for row in sources})==5,'V575_SOURCE_ALIAS')
+            result['source_objects']=[{'role':row['role'],**source[1],
+                                       'sha256':row['frozen_source']['sha256']}
+                                      for row,source in zip(entries,sources,strict=True)]
+            result['parents']=[row[2] for row in parents]
+            for handle,before in sources:api.source_end_identity(handle,before)
+        result['state']='PASS_ORDINARY_PREPUBLICATION_SOURCE_ONLY'
+    except Exception as error:
+        result['issue']={'type':type(error).__name__,'message':str(error)[:256]}
+    retain_if_unknown(api)
+    result['meter_snapshot_before_final_record']=api.budget.snapshot()
+    result['final_record_suffix']={'file_creations':1,'selected_operations':4,'write_bytes':'actual final file length'}
+    record(api,PREFLIGHT,result)
+    print(json.dumps({'state':result['state'],'path':str(PREFLIGHT)},ensure_ascii=True),flush=True)
+    return 0 if result['state'].startswith('PASS_') else 2
+
+def publish(pub,sdk,api,entries):
+    need(not any(path.exists() for path in (JOURNAL,OUTPUT,READBACK)),'V575_ALREADY_ATTEMPTED')
+    result={'schema':'g2-v575-current-five-publication/1','state':'UNKNOWN_NO_RETRY',
+            'formal_native_starts':0,'role_starts':0,'automatic_retries':0,
+            'intents':0,'returned_creates':0,'objects':[]}
+    journal=None
+    try:
+        with ExitStack() as stack:
+            console,result['original_console']=pub.attached_console(sdk,api,stack)
+            ordinary=stack.enter_context(api.linked_ordinary_token())
+            parents=pub.parents(api,stack,ordinary)
+            for row in entries:pub.strict_absence(api,Path(row['protected_target']))
+            sources=[pub.pin_source(api,stack,row['frozen_source']) for row in entries]
+            need(len({row[1]['identity'] for row in sources})==5,'V575_SOURCE_ALIAS')
+            api.budget.creation('files');api.budget.charge('journal_create')
+            journal=JOURNAL.open('xb',buffering=0);api.budget.hold()
+            pub.journal_event(api,journal,'BEGIN_WITH_PINNED_SOURCES',[source[1] for source in sources])
+            result['parents']=[row[2] for row in parents]
+            descriptor='O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)(A;;FRFX;;;'+sdk.OWNER_SID+')'
+            def event(stage,value):
+                pub.journal_event(api,journal,stage,value)
+                if stage=='CREATE_NEW_INTENT':result['intents']+=1
+                if stage=='CREATE_NEW_RETURNED':result['returned_creates']+=1
+            for row,(source,original) in zip(entries,sources,strict=True):
+                target=Path(row['protected_target'])
+                observed=pub.change_one(api,source,original,row['frozen_source'],target,descriptor,
+                    lambda handle:pub.target_facts(api,handle,target,ordinary),event)
+                result['objects'].append({'role':row['role'],**observed})
+            for handle,expected,before in parents:
+                need(pub.parent_facts(api,expected[0],handle,expected,ordinary)==before,'V575_PARENT_CHANGED')
+            for handle,before in sources:api.source_end_identity(handle,before)
+            need(not api.wait(console,0) and api.fingerprint(console,expected_pid=pub.HOST_PID)==result['original_console'],
+                 'V575_ORIGINAL_CONSOLE_END')
+            pub.journal_event(api,journal,'ALL_TARGETS_OBSERVED',len(result['objects']))
+        result['state']='PASS_PUBLICATION_CURRENT_FIVE_ONLY'
+    except Exception as error:
+        result['issue']={'type':type(error).__name__,'message':str(error)[:512],'winerror':getattr(error,'winerror',None)}
+        if journal is not None:
+            try:pub.journal_event(api,journal,'FIRST_FAILURE_RETAIN',result['issue'],tail=True)
+            except Exception as secondary:result['journal_issue']=type(secondary).__name__
+    finally:
+        if journal is not None:
+            api.budget.charge('journal_close',tail=True)
+            try:journal.close();api.budget.released()
+            except Exception as error:
+                api.budget.retained.append(journal);result['journal_close_issue']=type(error).__name__
+    result['meter_snapshot_before_final_record']=api.budget.snapshot()
+    result['final_record_suffix']={'file_creations':1,'selected_operations':4,'write_bytes':'actual final file length'}
+    # A qualified preflight refusal creates no attempt slot or final record.
+    if journal is not None:record(api,OUTPUT,result)
+    print(json.dumps(result,ensure_ascii=True),flush=True)
+    retain_if_unknown(api)
+    return 0 if result['state']=='PASS_PUBLICATION_CURRENT_FIVE_ONLY' else 2
+
+def independent_readback(pub,sdk,api,entries):
+    need(not READBACK.exists(),'V575_READBACK_ALREADY_RECORDED')
+    with OUTPUT.open('rb',buffering=0) as source:raw=source.read(16385)
+    need(len(raw)<=16384,'V575_PUBLICATION_RECORD_WIDTH')
+    before=json.loads(raw)
+    need(before['state']=='PASS_PUBLICATION_CURRENT_FIVE_ONLY' and before['intents']==5 and
+         before['returned_creates']==5 and len(before['objects'])==5 and before['formal_native_starts']==0,
+         'V575_PUBLICATION_NOT_COMPLETE')
+    result={'schema':'g2-v575-current-five-independent-readback/1','state':'UNKNOWN_NO_RETRY',
+            'publication_sha256':sha256(raw).hexdigest(),'objects':[],'formal_native_starts':0}
+    with pub.ordinary_actor(sdk,api) as (actor,ordinary),ExitStack() as stack:
+        result['actor']=actor;parents=pub.parents(api,stack,ordinary)
+        for row,prior in zip(entries,before['objects'],strict=True):
+            path=Path(row['protected_target']);source=row['frozen_source']
+            handle=stack.enter_context(api.open(path,0x80020080,share=1))
+            actual=pub.target_facts(api,handle,path,ordinary)
+            need(prior['role']==row['role'] and actual['identity']==prior['identity'] and
+                 actual['bytes']==source['bytes'] and actual['descriptor_sha256']==prior['descriptor_sha256'] and
+                 pub.hash_exact(api,handle,source['bytes'])==source['sha256']==prior['sha256'],
+                 'V575_ACTUAL_INDEPENDENT_READBACK')
+            api.source_end_identity(handle,actual)
+            result['objects'].append({'role':row['role'],**actual,'sha256':source['sha256'],'eof':True})
+        for handle,expected,prior in parents:
+            need(pub.parent_facts(api,expected[0],handle,expected,ordinary)==prior,'V575_READBACK_PARENT_CHANGED')
+    retain_if_unknown(api)
+    result['state']='PASS_INDEPENDENT_READBACK_CURRENT_FIVE_ONLY'
+    result['meter_snapshot_before_final_record']=api.budget.snapshot()
+    result['final_record_suffix']={'file_creations':1,'selected_operations':4,'write_bytes':'actual final file length'}
+    record(api,READBACK,result)
+    print(json.dumps({'state':result['state'],'objects':5}),flush=True)
+    return 0
+
+def main():
+    need(sys.argv[1:] in (['--publish'],['--independent-readback'],['--ordinary-preflight']),'V575_MODE')
+    pub=publisher()
+    need(Path(sys.executable)==pub.PYTHON and sys.flags.isolated and sys.flags.no_site and
+         sys.dont_write_bytecode and sys.flags.utf8_mode,'V575_PYTHON_FLAGS')
+    exact(pub.PYTHON,106328,'467014615a5255aca450ae88100dd2caf887da87657f00e3c2171ec44a685aec')
+    sdk,api=api_for(pub);entries=rows(pub)
+    if sys.argv[1]=='--ordinary-preflight':return ordinary_preflight(pub,sdk,api,entries)
+    if sys.argv[1]=='--publish':return publish(pub,sdk,api,entries)
+    return independent_readback(pub,sdk,api,entries)
+
+if __name__=='__main__':raise SystemExit(main())

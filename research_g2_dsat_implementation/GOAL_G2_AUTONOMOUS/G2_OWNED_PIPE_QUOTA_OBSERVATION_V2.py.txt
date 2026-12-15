@@ -1,0 +1,89 @@
+"""Observe one ordinary owned anonymous pipe; no process/Job/project entry.
+
+Existing Win32 pipe metadata observation, not a candidate production mechanism.
+The only payload is fixed synthetic bytes, written once and then fully drained.
+"""
+from pathlib import Path
+from hashlib import sha256
+import ctypes as c
+from ctypes import wintypes as w
+import json,threading,time,os
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+OUT=R/'G2_OWNED_PIPE_QUOTA_ACTUAL_V2.json';RAW=R/'G2_OWNED_PIPE_QUOTA_V2.received.raw'
+assert not OUT.exists()and not RAW.exists()
+k=c.WinDLL('kernel32',use_last_error=True);counts={}
+def bind(name,t,args):
+    f=getattr(k,name);f.restype=t;f.argtypes=args
+    def called(*values):
+        counts[name]=counts.get(name,0)+1
+        return f(*values)
+    return called
+create=bind('CreatePipe',w.BOOL,[c.POINTER(w.HANDLE),c.POINTER(w.HANDLE),c.c_void_p,w.DWORD])
+info=bind('GetNamedPipeInfo',w.BOOL,[w.HANDLE]+[c.POINTER(w.DWORD)]*4)
+peek=bind('PeekNamedPipe',w.BOOL,[w.HANDLE,c.c_void_p,w.DWORD,c.POINTER(w.DWORD),c.POINTER(w.DWORD),c.POINTER(w.DWORD)])
+write=bind('WriteFile',w.BOOL,[w.HANDLE,c.c_void_p,w.DWORD,c.POINTER(w.DWORD),c.c_void_p])
+read=bind('ReadFile',w.BOOL,[w.HANDLE,c.c_void_p,w.DWORD,c.POINTER(w.DWORD),c.c_void_p])
+close=bind('CloseHandle',w.BOOL,[w.HANDLE]);tid=bind('GetCurrentThreadId',w.DWORD,[])
+def need(v,n):
+    if not v:raise RuntimeError(n)
+def fresh(p,b):
+    with p.open('xb')as f:need(f.write(b)==len(b),'SHORT_WRITE')
+r,writer_handle= w.HANDLE(),w.HANDLE();need(create(c.byref(r),c.byref(writer_handle),None,4096),'OWN_PIPE_CREATE')
+def metadata():
+    flags,outbuf,inbuf,max_instances=[w.DWORD()for _ in range(4)]
+    need(info(r,c.byref(flags),c.byref(outbuf),c.byref(inbuf),c.byref(max_instances)),'OWN_PIPE_INFO')
+    return dict(flags=flags.value,out_buffer=outbuf.value,in_buffer=inbuf.value,max_instances=max_instances.value)
+def available():
+    n=w.DWORD();need(peek(r,None,0,None,c.byref(n),None),'OWN_PIPE_PEEK');return n.value
+before=metadata();need(available()==0,'INITIAL_EMPTY')
+data=bytes(range(256))*128;buffer=c.create_string_buffer(data,len(data));done=threading.Event();entered=threading.Event();result={}
+def writer():
+    n=w.DWORD();result['native_tid']=tid();result['requested']=len(data);result['stage']='BEFORE_NATIVE_CALL';entered.set()
+    ok=bool(write(writer_handle,buffer,len(data),c.byref(n),None));err=c.get_last_error()if not ok else 0
+    result.update(stage='RETURNED',returned=ok,error=err,returned_bytes=n.value if ok else 'UNKNOWN',raw_output_DWORD=n.value)
+    done.set()
+thread=threading.Thread(target=writer,name='G2-fixed-synthetic-pipe-write',daemon=False);thread.start();need(entered.wait(5),'WRITER_ENTRY')
+start=time.monotonic();observed=available()
+while observed==0 and not done.is_set()and time.monotonic()-start<5:
+    time.sleep(0.001);observed=available()
+during=dict(available=observed,metadata=metadata(),writer_callback_stage=result.get('stage'),writer_return_observed=done.is_set(),native_tid=result.get('native_tid'),thread_alive=thread.is_alive())
+# Poll first, then read only currently available bytes. This process is the
+# only reader. Keep original endpoints while any writer result is unknown.
+got_all=bytearray();read_events=[];deadline=time.monotonic()+20;timeout_recorded=False
+while len(got_all)<len(data):
+    n=available()
+    if n:
+        request=min(n,4096,len(data)-len(got_all));buf=c.create_string_buffer(request);got=w.DWORD()
+        ok=bool(read(r,buf,request,c.byref(got),None));err=c.get_last_error()if not ok else 0
+        read_events.append(dict(requested=request,returned=ok,bytes=got.value if ok else 'UNKNOWN',error=err))
+        if not ok:break
+        need(0<got.value<=request,'OWN_PIPE_READ_COUNT');got_all.extend(buf.raw[:got.value])
+    elif done.is_set():break
+    else:
+        if time.monotonic()>deadline and not timeout_recorded:
+            timeout_recorded=True;fresh(R/'G2_OWNED_PIPE_QUOTA_UNKNOWN_CUSTODY_V2.json',json.dumps(dict(state='UNKNOWN_WRITER_RETAINED_NO_RETRY',pid=os.getpid(),native_tid=result.get('native_tid'),received=len(got_all)),indent=2).encode()+b'\n')
+            print('UNKNOWN_WRITER_RETAINED_NO_RETRY',flush=True)
+        time.sleep(0.001)
+while not done.wait(1):
+    if not timeout_recorded:
+        timeout_recorded=True;fresh(R/'G2_OWNED_PIPE_QUOTA_UNKNOWN_CUSTODY_V2.json',json.dumps(dict(state='UNKNOWN_NATIVE_RETURN_RETAINED_NO_RETRY',pid=os.getpid(),received=len(got_all)),indent=2).encode()+b'\n')
+thread.join();need(not thread.is_alive(),'ORIGINAL_WRITER_THREAD_TERMINAL')
+after=metadata();writer_closed=bool(close(writer_handle));need(writer_closed,'OWN_WRITER_HANDLE_CLOSE')
+eof_buffer=c.create_string_buffer(1);n=w.DWORD();eof_return=bool(read(r,eof_buffer,1,c.byref(n),None));eof_error=c.get_last_error()if not eof_return else 0
+reader_closed=bool(close(r));need(reader_closed,'OWN_READER_HANDLE_CLOSE')
+fresh(RAW,bytes(got_all))
+known_quota=max(during['metadata']['out_buffer'],during['metadata']['in_buffer'])
+record=dict(schema='g2-owned-anonymous-pipe-quota-observation/1',state='PASS_FIXED_PAYLOAD_DRAIN_AND_ORIGINAL_THREAD_RETURN'if result.get('returned')and result.get('returned_bytes')==len(data)and bytes(got_all)==data and not eof_return and eof_error==109 and not timeout_recorded else'INCOMPLETE',
+ pid=os.getpid(),create_hint=4096,payload=dict(bytes=len(data),sha256=sha256(data).hexdigest(),definition='bytes(range(256))*128'),before=before,during=during,after=after,
+ writer=result,reader_events=read_events,read_requests=sum(x['requested']for x in read_events)+1,
+ received=dict(path=str(RAW),bytes=len(got_all),sha256=sha256(got_all).hexdigest()),
+ final_EOF=dict(requested=1,returned=eof_return,last_error=eof_error,raw_DWORD=n.value,confirmed_broken_pipe=eof_error==109),
+ original_writer_thread_joined=True,original_writer_handle_closed=writer_closed,original_reader_handle_closed=reader_closed,
+ returned_before_first_read= during['writer_return_observed'],native_return_not_inferred_from_thread_liveness=True,
+ visible_bytes_exceed_reported_buffer=during['available']>known_quota,available_minus_reported= max(0,during['available']-known_quota),
+ interpretive_limit='Reported quota and current readable bytes are distinct fields. This observation alone does not equate pending WriteFile bytes with successfully returned R6 bytes.',
+ API_counts=counts,new_processes_created=0,new_Jobs_created=0,credentials_read=0,formal_Native_starts=0,formal_quota_consumed=0,
+ project_sources_or_protected_objects_changed=False,new_research_mechanisms=0,full_R1_R8=False,G2_GOAL_COMPLETED=False)
+fresh(OUT,json.dumps(record,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps(dict(state=record['state'],reported_buffer=known_quota,visible_before_read=during['available'],writer_return_observed_before_read=during['writer_return_observed'],excess=record['available_minus_reported'],all_received=len(got_all),EOF=eof_error==109,all_handles_closed=writer_closed and reader_closed),ensure_ascii=True))
+need(record['state']=='PASS_FIXED_PAYLOAD_DRAIN_AND_ORIGINAL_THREAD_RETURN','OWN_PIPE_OBSERVATION_INCOMPLETE')

@@ -1,0 +1,51 @@
+from pathlib import Path
+import hashlib,importlib.util,json,os,struct,sys,threading,time,traceback
+R=Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS");row=json.loads((R/"R62_DIRECT_ABI_PROTECTED_COMPONENT_RX_V2.json").read_bytes())["component"]
+source=Path(row["path"]);pin=source.open("rb");raw=pin.read();assert hashlib.sha256(raw).hexdigest()==row["sha256"]
+spec=importlib.util.spec_from_file_location("r62_direct_abi",str(source));backend=importlib.util.module_from_spec(spec);sys.modules[spec.name]=backend;spec.loader.exec_module(backend)
+out={"schema":"r62-direct-abi-owned-pipe-gil-v1","state":"UNKNOWN","pid":os.getpid(),"formal_native_job_starts":0,"created_jobs":0,"created_children":0,"original_input_reads":0,"calls":[],"owned":[],"closed":[]};handles=set();reader=None
+lock=threading.Lock()
+def invoke(name,args,frame=None):
+ f=backend.Frame() if frame is None else frame;backend.invoke(f,backend.API_NAMES.index(name),args);v,e=f.result,f.last_error
+ with lock:out["calls"].append({"api":name,"returned":v,"error":e,"slot":f.snapshot()})
+ f.ack();return v,e
+try:
+ r,w=bytearray(8),bytearray(8);sa=bytearray(24);struct.pack_into("<I",sa,0,24)
+ created=backend.Frame();backend.invoke(created,3,(r,w,sa,4096));assert created.result!=0
+ saved=created.snapshot();assert saved["handle_count"]==2 and saved["effect"]==2
+ # Real kernel outputs already reside in C; inject only the Python adoption edge.
+ try:raise MemoryError("AFTER_REAL_NATIVE_RETURN_BEFORE_PYTHON_ADOPTION")
+ except MemoryError:out["capture_fault"]=True
+ rh,wh=saved["handle0"],saved["handle1"];assert rh==int.from_bytes(r,"little") and wh==int.from_bytes(w,"little");handles.update((rh,wh));out["owned"]=[rh,wh];out["calls"].append({"api":"CreatePipe","returned":created.result,"error":created.last_error,"slot":saved});created.ack()
+ assert invoke("SetHandleInformation",(rh,1,0))[0]
+ data=bytearray(7);n=bytearray(4);read_frame=backend.Frame();completed=threading.Event()
+ def blocked_reader():
+  try:
+   ok,error=invoke("ReadFile",(rh,data,7,n,None),read_frame);out["read"]={"ok":ok,"error":error,"bytes":int.from_bytes(n,"little"),"hex":data.hex()}
+  except BaseException:out["reader_issue"]=traceback.format_exc()
+  finally:completed.set()
+ reader=threading.Thread(target=blocked_reader,name="r62-abi-blocked-read",daemon=True);reader.start();until=time.monotonic()+2
+ while read_frame.snapshot()["stage"]!=1 and time.monotonic()<until:time.sleep(.001)
+ assert read_frame.snapshot()["stage"]==1 and not completed.is_set();out["main_progress_while_native_read_pending"]=True
+ written=bytearray(4);assert invoke("WriteFile",(wh,b"ABI0001",7,written,None))[0] and int.from_bytes(written,"little")==7
+ assert completed.wait(2);reader.join(1);assert not reader.is_alive() and out.get("read",{}).get("hex")==b"ABI0001".hex() and out["read"]["bytes"]==7
+ assert invoke("CloseHandle",(wh,))[0];handles.remove(wh);out["closed"].append(wh)
+ tail=bytearray(1);got=bytearray(4);v,error=invoke("ReadFile",(rh,tail,1,got,None));assert v==0 and error==109;out["eof_109"]=True
+ assert invoke("CloseHandle",(rh,))[0];handles.remove(rh);out["closed"].append(rh)
+ out["state"]="PASS_OWNED_PIPE_AND_GIL_ONLY"
+except BaseException:out["issue"]=traceback.format_exc()
+finally:
+ if reader is not None and reader.is_alive() and 'wh' in locals() and wh in handles:
+  try:
+   if invoke("CloseHandle",(wh,))[0]:handles.remove(wh);out["closed"].append(wh)
+  except BaseException:pass
+  reader.join(1)
+ if reader is None or not reader.is_alive():
+  for h in tuple(handles):
+   try:
+    if invoke("CloseHandle",(h,))[0]:handles.remove(h);out["closed"].append(h)
+   except BaseException:pass
+ out["retained_handles"]=list(handles);out["reader_terminal"]=reader is None or not reader.is_alive();pin.close()
+with (R/"R62_DIRECT_ABI_PIPE_GIL_ACTUAL_V1.json").open("xb") as f:f.write((json.dumps(out,ensure_ascii=False,separators=(",",":"))+chr(10)).encode())
+print(json.dumps({"state":out["state"],"calls":len(out["calls"]),"retained":len(handles),"reader_terminal":out["reader_terminal"]}))
+raise SystemExit(0 if out["state"]=="PASS_OWNED_PIPE_AND_GIL_ONLY" and not handles else 2)

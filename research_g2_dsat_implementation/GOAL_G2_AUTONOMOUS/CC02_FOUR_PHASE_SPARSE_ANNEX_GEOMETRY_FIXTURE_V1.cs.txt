@@ -1,0 +1,115 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02SparseAnnexWitness {
+    const int ArmStart=15360,AnnexStart=89832,AnnexWidth=8472,BodyStart=98304;
+    const uint SetSparse=0x000900c4,QueryAllocated=0x000940cf;
+    const BindingFlags Static=BindingFlags.Static|BindingFlags.NonPublic;
+    const BindingFlags Instance=BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public;
+    [StructLayout(LayoutKind.Sequential)]
+    struct Allocated {internal long Offset,Length;}
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool DeviceIoControl(SafeFileHandle handle,uint request,IntPtr input,uint inputWidth,
+        IntPtr output,uint outputWidth,out uint count,IntPtr overlapped);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool DeviceIoControl(SafeFileHandle handle,uint request,ref Allocated input,uint inputWidth,
+        out Allocated output,uint outputWidth,out uint count,IntPtr overlapped);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle,int kind,[Out]byte[] answer,int width);
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidOperationException(issue);}
+    static byte[] Sample(int n,int factor){
+        var b=new byte[n];
+        for(int at=0;at<n;at++)b[at]=(byte)(3+factor*at);
+        return b;
+    }
+    static string Id(SafeFileHandle owned){
+        var bytes=new byte[24];
+        if(!GetFileInformationByHandleEx(owned,18,bytes,24))throw new Win32Exception(Marshal.GetLastWin32Error());
+        return Convert.ToHexString(bytes).ToLowerInvariant();
+    }
+    static FileStream Open(string path)=>new(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,
+        FileOptions.DeleteOnClose|FileOptions.WriteThrough);
+    static void Sparse(SafeFileHandle h){
+        if(!DeviceIoControl(h,SetSparse,IntPtr.Zero,0,IntPtr.Zero,0,out uint n,IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        Need(n==0,"SPARSE_RESULT_WIDTH");
+    }
+    static object Inspect(FileStream f){
+        var input=new Allocated{Offset=AnnexStart,Length=AnnexWidth};
+        bool okay=DeviceIoControl(f.SafeFileHandle,QueryAllocated,ref input,16,out var mapped,16,out uint n,IntPtr.Zero);
+        int error=okay?0:Marshal.GetLastWin32Error();
+        var actual=new byte[AnnexWidth];
+        Need(RandomAccess.Read(f.SafeFileHandle,actual,AnnexStart)==AnnexWidth,"ANNEX_ACTUAL_READ_WIDTH");
+        return new{queryOkay=okay,error,returnedBytes=n,firstOffset=n>=16?(long?)mapped.Offset:null,
+            firstWidth=n>=16?(long?)mapped.Length:null,provesHole=okay&&n==0,
+            exactZero=actual.AsSpan().IndexOfAnyExcept((byte)0)<0,probeWidth=actual.Length,fileLength=f.Length};
+    }
+    static object Original(Assembly a,string temp,bool mark){
+        string path=Path.Combine(temp,"cc02-public-alloc-arm-"+Guid.NewGuid().ToString("N"));
+        object result;
+        using(var f=Open(path)){
+            var original=f.SafeFileHandle;
+            string id=Id(original);
+            if(mark)Sparse(original);
+            var envelope=a.GetType("CC02ArmedSourceEnvelopeV4",true);
+            var meter=Activator.CreateInstance(envelope.GetNestedType("Meter",Instance),Instance,null,
+                new object[]{Stopwatch.GetTimestamp()+8*Stopwatch.Frequency},null);
+            byte[][] parts={Sample(8192,17),Sample(7946,59),Sample(50176,73)};
+            byte[][] commitments={SHA256.HashData(parts[0]),SHA256.HashData(parts[1]),SHA256.HashData(parts[2])};
+            var proof=envelope.GetMethod("Arm",Static).Invoke(null,new object[]{meter,f,parts,commitments,commitments[0],
+                Environment.ProcessId,1L});
+            int end=(int)proof.GetType().GetField("SourceEnd",Instance).GetValue(proof);
+            Need(end==82834&&f.Length==BodyStart&&Id(original)==id,"EXACT_LEGACY_SOURCE_REGION");
+            var resultBefore=Inspect(f);
+            RandomAccess.Write(original,new byte[]{17,19,23,29},BodyStart);f.Flush(true);
+            result=new{mark,legacyWholeRegion=true,sameFileId=id,sourceEnd=end,beforeAppend=resultBefore,afterAppend=Inspect(f)};
+        }
+        Need(!File.Exists(path),"ACTUAL_TEMP_OWNERSHIP_CLEANUP");
+        return result;
+    }
+    static object Prefix(string temp,int sourceEnd,bool mark){
+        string path=Path.Combine(temp,"cc02-public-alloc-prefix-"+Guid.NewGuid().ToString("N"));
+        object result;
+        using(var f=Open(path)){
+            var original=f.SafeFileHandle;
+            string id=Id(original);
+            if(mark)Sparse(original);
+            var authored=Sample(sourceEnd-ArmStart,13);
+            RandomAccess.Write(original,authored,ArmStart);
+            f.SetLength(BodyStart);f.Flush(true);
+            Need(f.Length==BodyStart,"BODY_START_RESERVE");
+            var before=Inspect(f);
+            RandomAccess.Write(original,new byte[]{31,37,41},BodyStart);f.Flush(true);
+            var appended=Inspect(f);
+            RandomAccess.Write(original,new byte[]{0},AnnexStart+11);f.Flush(true);
+            var allocatedZero=Inspect(f);
+            RandomAccess.Write(original,new byte[]{17},AnnexStart);f.Flush(true);
+            var first=Inspect(f);
+            RandomAccess.Write(original,new byte[]{39},AnnexStart+AnnexWidth-1);f.Flush(true);
+            var last=Inspect(f);
+            byte[] check=new byte[authored.Length];
+            Need(RandomAccess.Read(original,check,ArmStart)==check.Length&&authored.AsSpan().SequenceEqual(check)&&
+                Id(original)==id,"OWNED_PREFIX_CHANGED");
+            result=new{mark,legacyWholeRegion=false,sameFileId=id,sourceEnd,beforeAppend=before,afterAppend=appended,
+                writtenZero=allocatedZero,firstNonzero=first,lastNonzero=last,sourceIntegrity=true};
+        }
+        Need(!File.Exists(path),"ACTUAL_TEMP_PREFIX_CLEANUP");
+        return result;
+    }
+    public static string Run(string library){
+        var a=Assembly.LoadFrom(Path.GetFullPath(library));
+        string temp=Path.GetFullPath(Path.GetTempPath()),drive=Path.GetPathRoot(temp);
+        Need(new DriveInfo(drive).DriveFormat=="NTFS"&&String.Equals(drive,@"C:\",StringComparison.OrdinalIgnoreCase),
+            "EXPECTED_FORMAL_VOLUME_TYPE");
+        return JsonSerializer.Serialize(new{schema="cc02-owned-ntfs-annex-allocation-v1",volume=drive,
+            rows=new[]{Original(a,temp,false),Original(a,temp,true),Prefix(temp,82834,false),Prefix(temp,82834,true),
+                Prefix(temp,77565,true)},formalStarts=0,credentialsRead=0,protectedWrites=0});
+    }
+}

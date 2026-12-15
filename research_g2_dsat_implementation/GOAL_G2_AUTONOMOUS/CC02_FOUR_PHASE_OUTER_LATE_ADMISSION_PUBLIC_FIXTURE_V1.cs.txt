@@ -1,0 +1,111 @@
+
+    static readonly Guid ActualV41=Guid.Parse("a4ed660c-9e3a-41d4-a32d-3b0519a7c1bb");
+    static JsonObject PublicSeed()
+    {
+        var seed=JsonNode.Parse("""
+        {"schema":"cc02-four-phase-predispatch-evidence-v1","scope":{
+        "mode":"run","evidenceId":"7cf047890964437e998077f1ad6237a9",
+        "runnerBytes":23797,"runnerSha":"5c0d7dec513dfa1dc1751b2e70c05ba5c9a94767264963fed9f56cf156607af4",
+        "probeBytes":54892,"probeSha":"c398e8f55b114a0c44d407b91808b4232959ec62629b93be389a4878ca96c1ba",
+        "probeFileId":"b15eeaec8deaec5ebdea2300000048000000000000000000",
+        "probePublicationDaclSha256":"1bb4931a8c75733b4ac5bf2c1de6a2c62710e494bbe250af7443aa05356ec571",
+        "desktopPid":15848,"desktopCreated":"134400276145689374","supervisorBuildMvid":"a4ed660c-9e3a-41d4-a32d-3b0519a7c1bb",
+        "budget":{"workCalls":896,"workRead":3670016,"tailCalls":128,"tailRead":524288,"peakProcesses":4,"peakHandles":48,
+        "namedBufferBytes":262144,"workWrite":393216,"tailWrite":131072,"persistBytes":524288,"peakWorkingSet":268435456,
+        "peakPrivateCommit":268435456,"combinedProofComplete":true,
+        "r3ConcurrencyDecisionSha256":"fcd983e37c749a3bd59d3ddd0d4814fa2ec5063549b8b3cbe1044de93c66a84b","runtimePinOtherNamedBytes":50000}},
+        "evidence":{}}
+        """).AsObject();
+        var evidence=(JsonObject)seed["evidence"];
+        for(int category=1;category<=8;category++)
+            evidence["R"+category]=new JsonObject {["state"]="VERIFIED",["sha256"]=Hex(SHA256.HashData(
+                Encoding.UTF8.GetBytes("PUBLIC_SHAPE_ONLY_"+category)))};
+        return seed;
+    }
+
+    static string Hex(byte[] b)=>Convert.ToHexString(b).ToLowerInvariant();
+    static byte[] Serialize(JsonObject value)=>Encoding.UTF8.GetBytes(value.ToJsonString());
+    static CC02OuterLateAdmissionV1 Read(byte[] seed)=>CC02OuterLateAdmissionV1.Read(seed,Hex(SHA256.HashData(seed)),ActualV41);
+
+    static string Rejected(Action call,string label){
+        try {call();}
+        catch(InvalidOperationException error) when(error.Message==label){return error.Message;}
+        throw new InvalidOperationException("DID_NOT_REJECT_"+label);
+    }
+
+    static CC02OuterLateAdmissionV1.BoundMaterial RealSuspended(byte[] seed,CC02FourPhaseRunWindowV1 window,string dll)
+    {
+        using var a=Lane(true,out var outClient);
+        using var b=Lane(false,out var errClient);
+        using(outClient)using(errClient){
+            var meter=new CC02ArmedSourceEnvelopeV4.Meter(Deadline());
+            string command="\"C:\\Program Files\\dotnet\\dotnet.exe\" \""+dll+"\" child";
+            var launcher=new CC02OuterSupervisorCreationV1();
+            var created=launcher.Launch(meter,command,Path.GetDirectoryName(dll),outClient,errClient);
+            var process=created.Process;
+            var thread=created.Thread;
+            bool terminal=false;
+            try{
+                var real=CC02OuterMasterTransferV4.Target.BindCreated(meter,created);
+                Need(WaitForSingleObject(process,0)==258,"PUBLIC_BIND_TARGET_ALREADY_TERMINAL");
+                var prepared=Read(seed);
+                var material=prepared.Bind(real,window);
+                Need(material.Pid==(int)created.Pid&&material.Pid==real.Pid&&material.Created==real.Created,
+                    "PUBLIC_BIND_ORIGINAL_PAIR");
+                Rejected(()=>prepared.Bind(real,window),"OUTER_LATE_BINDING_REUSED");
+                return material;
+            }finally{
+                if(WaitForSingleObject(process,0)==258)Win(TerminateProcess(process,78));
+                terminal=WaitForSingleObject(process,5000)==0;
+                if(terminal){thread.Dispose();process.Dispose();}
+                else{pendingFixture=process;GC.KeepAlive(thread);}
+                Need(terminal,"PUBLIC_BIND_TARGET_STILL_LIVE");
+            }
+        }
+    }
+
+    public static int Main(string[] args)
+    {
+        if(args.Length==1&&args[0]=="child")return 79;
+        if(args.Length!=1||args[0]!="parent")return 70;
+        byte[] expected=Serialize(PublicSeed());
+        string digest=Hex(SHA256.HashData(expected));
+        var unknown=PublicSeed();unknown["evidence"]["R5"]["state"]="UNKNOWN";
+        var wrongBuild=PublicSeed();wrongBuild["scope"]["supervisorBuildMvid"]=Guid.Empty.ToString();
+        var prefilled=PublicSeed();prefilled["scope"]["supervisorCreated"]="12";
+        var preclock=PublicSeed();preclock["scope"]["budget"]["suiteStartQpc"]="12";
+        var wrongMode=PublicSeed();wrongMode["scope"]["mode"]="inspect";
+        var excess=PublicSeed();excess["scope"]["budget"]["runtimePinOtherNamedBytes"]=111464;
+        var duplicate=Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(expected).Replace(
+            "\"workCalls\":896","\"workCalls\":896,\"workCalls\":896"));
+        var invalid=new[]{
+            Rejected(()=>Read(Serialize(unknown)),"OUTER_EARLY_CATEGORY_R5"),
+            Rejected(()=>Read(Serialize(wrongBuild)),"OUTER_EARLY_SUPERVISOR_BUILD"),
+            Rejected(()=>Read(Serialize(prefilled)),"OUTER_EARLY_SCOPE_KEYS"),
+            Rejected(()=>Read(Serialize(preclock)),"OUTER_EARLY_BUDGET_KEYS"),
+            Rejected(()=>Read(Serialize(wrongMode)),"OUTER_EARLY_MODE"),
+            Rejected(()=>Read(Serialize(excess)),"OUTER_BOUND_PIN_WINDOW"),
+            Rejected(()=>Read(duplicate),"OUTER_EARLY_BUDGET_KEYS"),
+            Rejected(()=>CC02OuterLateAdmissionV1.Read(Serialize(unknown),digest,ActualV41),"OUTER_EARLY_DIGEST_MISMATCH")
+        };
+        var window=CC02FourPhaseRunWindowV1.Capture();
+        string dll=typeof(CC02OuterLateAdmissionFixture).Assembly.Location;
+        var first=RealSuspended(expected,window,dll);
+        var second=RealSuspended(expected,window,dll);
+        Need((first.Pid!=second.Pid||first.Created!=second.Created)&&!first.ProofSha.AsSpan().SequenceEqual(second.ProofSha),
+            "PUBLIC_BIND_DISTINCT_EPOCHS");
+        using var scope=JsonDocument.Parse(first.Scope);
+        var bad=Rejected(()=>CC02FourPhaseJointAdmissionV1.Require(scope.RootElement,second.Proof,Hex(first.ProofSha),ActualV41),
+            "JOINT_PROOF_DIGEST");
+        var actual=CC02FourPhaseRunWindowV1.Require(scope.RootElement,Stopwatch.GetTimestamp(),Stopwatch.Frequency);
+        Need(actual.SameEpoch(window),"PUBLIC_BIND_QPC_EPOCH");
+        Console.WriteLine(JsonSerializer.Serialize(new {
+            first=new{first.Pid,first.Created,scopeBytes=first.Scope.Length,proofBytes=first.Proof.Length,
+                scopeSha=Hex(first.ScopeSha),proofSha=Hex(first.ProofSha)},
+            second=new{second.Pid,second.Created,scopeBytes=second.Scope.Length,proofBytes=second.Proof.Length,
+                scopeSha=Hex(second.ScopeSha),proofSha=Hex(second.ProofSha)},invalid,crossedProof=bad,
+            actualOriginalTargetStarts=2,publicTargetsWereNeverResumed=true,publicTargetsReaped=true,formalStarts=0,
+            credentialReads=0,protectedWrites=0,predispatchEvidenceVerified=false,publicShapesOnly=true}));
+        return 0;
+    }
+}

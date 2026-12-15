@@ -1,0 +1,98 @@
+"""Observe original BufferedReader->FileIO readinto requests on the same raw object."""
+from pathlib import Path
+from _sha2 import sha256
+import ast,json,sys,traceback,linecache,tokenize,io,os,_io,importlib
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+SOURCE=Path(r'D:\G2-CC02-FormalHostCode-V1\g2_native_job_zip_control_v4.py')
+raw=SOURCE.read_bytes();assert sha256(raw).hexdigest()=='1fe50eff7c8f3c1885576f26c49cd8075982b208a4f4469d84d37cf4261e6795'
+assert sys.version_info[:3]==(3,12,14)
+tree=ast.parse(raw)
+def top(name):return next(x for x in tree.body if getattr(x,'name',None)==name)
+ns=dict(json=json,traceback=traceback,error=2**32-1,name='InitializeProcThreadAttributeList')
+exec(compile(ast.Module(body=[top('canonical'),top('diagnostic')],type_ignores=[]),str(SOURCE),'exec'),ns)
+good=next(n for n in top('Native').body if isinstance(n,ast.FunctionDef)and n.name=='good')
+raise_node=next(n for n in ast.walk(good)if isinstance(n,ast.Raise))
+fn=ast.FunctionDef(name='memory_good_error',args=ast.arguments(posonlyargs=[],args=[],kwonlyargs=[],kw_defaults=[],defaults=[]),body=[raise_node],decorator_list=[])
+ast.copy_location(fn,good);ast.fix_missing_locations(fn)
+exec(compile(ast.Module(body=[fn],type_ignores=[]),str(SOURCE),'exec'),ns)
+try:ns['memory_good_error']()
+except OSError as error:captured=error.with_traceback(error.__traceback__.tb_next)
+else:raise AssertionError('EXPECTED_BOUNDED_ERROR')
+assert captured.filename is None
+original_open=tokenize._builtin_open
+module_names=('threading','queue','pathlib','argparse','json.decoder','json.encoder','traceback','linecache','tokenize')
+modules=[importlib.import_module(name)for name in module_names]
+inputs=json.loads((R/'G2_P4_ERROR_IMPORT_PLAN_V2.json').read_bytes())
+member_by={x['module']:x for x in inputs['members']}
+original_open_code=_io.open_code
+opens=[];live=[];stage=None
+def attach(fp,path,provider):
+ raw_file=fp.raw
+ assert type(fp)is io.BufferedReader and type(raw_file)is io.FileIO and raw_file.mode=='rb'and not raw_file.isatty()
+ before_method=raw_file.readinto
+ row=dict(path=os.fspath(path),provider=provider,stage=stage,buffered_type=type(fp).__name__,raw_type=type(raw_file).__name__,
+  exact_FileIO_type_before=True,block_size=raw_file._blksize,requests=[])
+ def measured_readinto(buffer):
+  width=len(buffer);assert 0<width<=1024*1024
+  entry=dict(requested=width,returned='UNKNOWN');row['requests'].append(entry)
+  result=before_method(buffer);entry['returned']=result
+  return result
+ raw_file.readinto=measured_readinto
+ assert type(raw_file)is io.FileIO
+ row['exact_FileIO_type_after']=True
+ opens.append(row);live.append(raw_file)
+ return fp
+def observed_open(*args,**kwargs):return attach(original_open(*args,**kwargs),args[0],'tokenize')
+def observed_open_code(path):return attach(original_open_code(path),path,'zipimport')
+rows=[];zip_rows=[]
+try:
+ tokenize._builtin_open=observed_open
+ _io.open_code=observed_open_code
+ for label,clear in [('cold',True),('warm',False),('after_explicit_clear',True)]:
+  stage=label
+  if clear:linecache.clearcache()
+  before=len(opens);record=ns['diagnostic'](captured);assert record['complete']
+  current=opens[before:]
+  requests=[x for item in current for x in item['requests']]
+  rows.append(dict(stage=label,opens=len(current),raw_readinto_calls=len(requests),
+   requested_bytes=sum(x['requested']for x in requests),returned_bytes=sum(x['returned']for x in requests),
+   EOF_calls=sum(x['returned']==0 for x in requests),diagnostic_canonical_bytes=len(ns['canonical'](record))))
+  if clear:
+   cache=linecache.cache[str(SOURCE)]
+   decoded=''.join(cache[2])
+   expected=raw.decode('utf-8').replace('\r\n','\n').replace('\r','\n')
+   assert decoded==expected
+   assert len(current)==1 and current[0]['path']==str(SOURCE)
+   assert sum(x['returned']for x in requests)==len(raw)
+  else:assert not current
+ for module in modules:
+  linecache.clearcache();stage='zip:'+module.__name__;before=len(opens)
+  decoded=''.join(linecache.getlines(module.__file__,vars(module)))
+  member=member_by[module.__name__];body=Path(member['data']['path']).read_bytes()
+  assert sha256(body).hexdigest()==member['data']['sha256']
+  expected=body.decode('utf-8').replace('\r\n','\n').replace('\r','\n')
+  assert decoded==expected
+  current=opens[before:];requests=[x for item in current for x in item['requests']]
+  assert current and all(item['path']==inputs['archive']['path']and item['provider']=='zipimport'for item in current)
+  warm_start=len(opens);assert ''.join(linecache.getlines(module.__file__,vars(module)))==expected;assert len(opens)==warm_start
+  zip_rows.append(dict(module=module.__name__,source_bytes=len(body),uncompressed_member_bytes=member['data']['bytes'],
+   archive_opens=len(current),raw_readinto_calls=len(requests),requested_bytes=sum(x['requested']for x in requests),
+   returned_bytes=sum(x['returned']for x in requests),warm_requests=0))
+finally:
+ tokenize._builtin_open=original_open
+ _io.open_code=original_open_code
+assert all(x.closed for x in live)
+assert rows[0]['requested_bytes']==rows[2]['requested_bytes']
+result=dict(schema='g2-same-raw-FileIO-linecache-read-request-observation/1',
+ state='PASS_PHYSICAL_AND_NINE_ZIP_SOURCE_RAW_REQUESTS',rows=rows,opens=opens,
+ zip_rows=zip_rows,zip_source_requests_total=sum(x['requested_bytes']for x in zip_rows),file_bytes=len(raw),source_sha256=sha256(raw).hexdigest(),io_default_buffer_size=io.DEFAULT_BUFFER_SIZE,
+ instrument='Only each already-created raw FileIO instance readinto attribute wraps the original bound C method; raw type and BufferedReader remain unchanged',
+ request_metric='Actual Python FileIO.readinto buffer length, passed by _Py_read to binary regular-file CRT ReadFile under cited reference semantics',
+ direct_kernel_ReadFile_hook=False,exact_one_ReadFile_per_observed_readinto_is_reference_based=True,
+ original_bytecode_and_stdlib_files_changed=0,instance_method_override_in_analysis_process_only=True,
+ distinct_role_multiplier_is_not_measured=True,concurrency_or_MemoryError_cache_clear_upper_proved=False,
+ original_P4_driver_module_imports_or_executions=0,original_Native_instance_runs=0,formal_Native_starts=0,
+ Root_S_P_H_L_W_starts=0,Job_creates=0,new_research_mechanisms=0)
+b=json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n'
+with(R/'G2_LINECACHE_ZIP_REQUESTS_ACTUAL_V1.json').open('xb')as f:assert f.write(b)==len(b)
+print(json.dumps(dict(state=result['state'],rows=rows,zip_rows=zip_rows,all_raw_files_closed=True)))

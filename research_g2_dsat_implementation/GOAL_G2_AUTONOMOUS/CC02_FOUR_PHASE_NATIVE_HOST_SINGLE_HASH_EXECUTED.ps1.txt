@@ -1,0 +1,69 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+$chain=Get-Content -Raw -LiteralPath 'CC02_FOUR_PHASE_V30_HOST_CHAIN_BUILD_V1.json'|ConvertFrom-Json -AsHashtable
+$target=Join-Path $root $chain.host.dll
+$bytes=[IO.File]::ReadAllBytes($target)
+if($bytes.Length -ne $chain.host.dllBytes -or (Sha $bytes) -cne $chain.host.dllSha){throw 'Known original managed object'}
+$sdk='C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\shared\bcrypt.h'
+if(!(Select-String -LiteralPath $sdk -Pattern '^#define BCRYPT_SHA256_ALG_HANDLE\s+\(\(BCRYPT_ALG_HANDLE\) 0x00000041\)$')){
+    throw 'Windows SDK SHA-256 pseudo handle'
+}
+$temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$ownedRoot=Join-Path $temp ('cc02-native-sha-'+[Guid]::NewGuid().ToString('N'))
+if([IO.Directory]::Exists($ownedRoot)){throw 'Fixture namespace collision'}
+$null=[IO.Directory]::CreateDirectory($ownedRoot)
+$items=[Collections.Generic.List[string]]::new()
+function New-File([string]$name,[byte[]]$b){
+    $path=Join-Path $ownedRoot $name
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    $items.Add($path)
+    try{$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+    $path
+}
+$fixture=Join-Path $root 'CC02_FOUR_PHASE_NATIVE_HOST_SINGLE_HASH_FIXTURE_V1.cpp'
+$out=$null
+try{
+    $short=New-File 'short.dll' ([byte[]]$bytes[0..($bytes.Length-2)])
+    $longBytes=[byte[]]::new($bytes.Length+1)
+    [Buffer]::BlockCopy($bytes,0,$longBytes,0,$bytes.Length)
+    $long=New-File 'long.dll' $longBytes
+    $changed=[byte[]]$bytes.Clone()
+    $changed[20]=$changed[20] -bxor 1
+    $wrong=New-File 'wrong.dll' $changed
+    $tests=[ordered]@{actual=$target;short=$short;long=$long;wrong=$wrong}
+    $rows=@(foreach($version in 0,1){
+        $api=Join-Path $ownedRoot ('variant'+$version+'.exe')
+        $items.Add($api)
+        & 'C:\Strawberry\c\bin\g++.exe' '-std=c++17' '-Os' '-municode' '-static-libgcc' '-static-libstdc++' '-Wno-cast-function-type' '-DNTDDI_VERSION=0x0A000000' '-D_WIN32_WINNT=0x0A00' ('-DCC02_NEW_PIN='+$version) '-o' $api $fixture '-lbcrypt'
+        if($LASTEXITCODE -ne 0){throw 'Actual source fixture compilation'}
+        foreach($item in $tests.GetEnumerator()){
+            $raw=& $api $item.Value ([string]$chain.host.dllBytes) $chain.host.dllSha
+            if($LASTEXITCODE -ne 0){throw 'Pin-only diagnostic execution'}
+            $line=$raw|ConvertFrom-Json -AsHashtable
+            $line.variant=if($version){'V6'}else{'V5'}
+            $line.case=$item.Key
+            if($line.accepted -ne ($item.Key -ceq 'actual') -or $line.closeCalls -ne 1){
+                throw ($line|ConvertTo-Json -Compress)
+            }
+            $line
+        }
+    })
+    $old=$rows|Where-Object {$_.variant -eq 'V5' -and $_.case -eq 'actual'}
+    $new=$rows|Where-Object {$_.variant -eq 'V6' -and $_.case -eq 'actual'}
+    if($old.fileCalls -ne 5 -or $new.fileCalls -ne 4 -or $old.cryptoCalls -ne 7 -or $new.cryptoCalls -ne 1 -or
+        $old.requestedRead -ne 35328 -or $new.requestedRead -ne 35329){throw 'Counted explicit requests'}
+    $out=[ordered]@{schema='cc02-native-host-single-hash-real-pin-v1';recordedAt=(Get-Date).ToString('o');
+        cases=$rows;windowsSdkPseudoHandle='0x00000041';windowsTarget='0x0A00';
+        originalManagedPin=$chain.host;fileCallsSaved=1;explicitCngCallsSaved=6;formalStarts=0;protectedWrites=0;credentialReads=0}
+}finally{
+    foreach($p in $items){[IO.File]::Delete($p)}
+    if([IO.Directory]::Exists($ownedRoot)){[IO.Directory]::Delete($ownedRoot,$false)}
+}
+$out.temporaryScopeRemoved=![IO.Directory]::Exists($ownedRoot)
+$json=$out|ConvertTo-Json -Depth 14 -Compress
+$p=Join-Path $root 'CC02_FOUR_PHASE_NATIVE_HOST_SINGLE_HASH_ACTUAL_V1.json'
+$f=[IO.FileStream]::new($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$b=$enc.GetBytes($json+[char]10);$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+$json

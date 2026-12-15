@@ -1,0 +1,130 @@
+$ErrorActionPreference='Stop'
+$helper=[IO.File]::ReadAllText((Join-Path $PWD 'CC02_FOUR_PHASE_V28_APPROVAL_REGISTRATION_V1.ps1.txt'))
+. ([ScriptBlock]::Create($helper.Substring(0,$helper.IndexOf('$request=Get-Lock',[StringComparison]::Ordinal))))
+function Need([bool]$ok,[string]$tag){if(!$ok){throw $tag}}
+function SaveRaw([string]$leaf,[byte[]]$bytes){
+    $out=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$out.Write($bytes);$out.Flush($true)}finally{$out.Dispose()}
+    Get-Lock $leaf
+}
+function Slice([byte[]]$body,[int]$at,[int]$length){
+    Need ($at -ge 0 -and $length -ge 0 -and $at+$length -le $body.Length) 'Raw payload width'
+    $b=[byte[]]::new($length);[Buffer]::BlockCopy($body,$at,$b,0,$length)
+    return ,$b
+}
+function LoadFrozen([string]$leaf,[string]$sha){
+    $data=[IO.File]::ReadAllBytes((Join-Path $root $leaf))
+    Need ((Get-Digest $data) -ceq $sha) ('Frozen audit ABI '+$leaf)
+    [Reflection.Assembly]::Load($data)
+}
+$i=& ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_ATTEMPT9_EVIDENCE_INTAKE_V8.ps1.txt')))) -NinthAttempt|ConvertFrom-Json -AsHashtable
+$c=Read-Record 'CC02_FOUR_PHASE_ATTEMPT9_CHAIN_BUILD_ACTUAL_V1.json'
+$pd=Read-Record 'CC02_FOUR_PHASE_V40_ATTEMPT9_FORMAL_PACKAGE_STATIC_ACCEPTANCE_V1.json'
+$flags=[Reflection.BindingFlags]'Static,Public,NonPublic'
+$q=(LoadFrozen $c.outer.build $c.outer.sha256).GetType('CC02OuterPhysicalPredispatchV1',$true).GetMethod('GetFileInformationByHandleEx',$flags)
+$native=LoadFrozen $c.binding.native.leaf $c.binding.native.sha256
+$describe=$native.GetType('CC02SyntheticRunner.Native',$true).GetMethod('Descriptor',$flags)
+$budget=[Activator]::CreateInstance($native.GetType('CC02SyntheticRunner.Budget',$true),[object[]]@([int]$c.binding.probeBytes,$true))
+function Archive([string]$path,[string]$sha,[string]$id,[string]$leaf,[int]$max,[bool]$withSd=$false){
+    $file=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try{
+        Need ($file.Length -gt 0 -and $file.Length -le $max) 'Source length'
+        $idBytes=[byte[]]::new(24)
+        Need ($q.Invoke($null,[object[]]@($file.SafeFileHandle,18,$idBytes,24))) 'Same-handle identity'
+        $fileId=[Convert]::ToHexStringLower($idBytes)
+        Need (!$id -or $id -ceq $fileId) 'Exact source object'
+        $data=[byte[]]::new([int]$file.Length);$file.ReadExactly($data)
+        Need ((!$sha -or (Get-Digest $data) -ceq $sha) -and $file.Length -eq $data.Length) 'Exact source bytes'
+        $r=[ordered]@{source=$path;fileId=$fileId;snapshot=SaveRaw $leaf $data;originalUnmodified=$true}
+        if($withSd){
+            $raw=$describe.Invoke($null,[object[]]@($budget,$file.SafeFileHandle))
+            $sd=[Security.AccessControl.RawSecurityDescriptor]::new($raw,0)
+            $r.descriptor=[ordered]@{sha256=Get-Digest $raw;base64=[Convert]::ToBase64String($raw);bytes=$raw.Length;
+                control=[int]$sd.ControlFlags;sddl=$sd.GetSddlForm([Security.AccessControl.AccessControlSections]::All)}
+        }
+        [ordered]@{record=$r;bytes=$data}
+    }finally{$file.Dispose()}
+}
+Need ($i.packageSha -ceq $pd.package.sha256 -and $i.parent.terminal -and $i.parent.released -and
+    $i.parent.outEof -and $i.parent.errEof -and ($i.supervisor.flags-band 7) -eq 7 -and
+    ($i.receiver.flags-band 3) -eq 3 -and $i.receiver.worker.confirmed -and $i.receiver.verifiedOffers -eq 2) 'Original terminal lanes'
+$pre='CC02_FOUR_PHASE_ATTEMPT9'
+$zone='C:\ProgramData\G2-CC02-SlotQualification-V1'
+$p=Archive (Join-Path $root $c.newParentReceipt) $i.parentSha '' ($pre+'_PARENT_RAW_ARCHIVE_V1.bin') 9544
+$m=Archive ($zone+'\verifier\'+$c.newMaster) $i.masterSha $i.internalMasterFileId ($pre+'_MASTER_RAW_ARCHIVE_V1.bin') 262144
+$journal=Slice $m.bytes 131072 ($m.bytes.Length-131072)
+$lines=$utf8.GetString($journal).TrimEnd([char]10).Split([char]10)
+Need ($lines.Count -eq 4) 'Complete journal prefix'
+$start=$lines[0]|ConvertFrom-Json -AsHashtable
+$end=$lines[3]|ConvertFrom-Json -AsHashtable
+Need ($start.approvalSha -ceq $i.scopeSha -and $start.sourceSha -ceq $c.binding.probeSha -and
+    $end.issue -ceq 'STEP_18_POSTSEAL_ID_OR_DACL' -and $end.daclCalls -eq 1 -and $end.starts -eq 2) 'Exact exception boundary'
+$phaseRows=@(foreach($n in 0,1){
+    $record=$lines[$n+1]|ConvertFrom-Json -AsHashtable
+    $offer=$i.receiver.phases[$n]
+    Need ($record.phase -ceq $offer.phase -and $record.pid -eq $offer.pid -and
+        $record.created -ceq $offer.created -and $record.exited -ceq $offer.terminal.exited -and
+        $record.terminal -and $record.exitCode -eq 0 -and $offer.terminal.exitCode -eq 0 -and
+        $record.stdoutEof -and $record.stderrEof) 'Original phase and dual EOF'
+    $body=[Convert]::FromBase64String($record.stdoutBase64)
+    $err=[Convert]::FromBase64String($record.stderrBase64)
+    $report=$utf8.GetString($body)|ConvertFrom-Json -AsHashtable
+    Need ($err.Length -eq 0 -and $report.verdict -ceq 'PASS' -and $report.run -ceq $start.run -and
+        $report.bootId -ceq $start.bootId -and $report.sourceSha -ceq $start.sourceSha -and
+        $report.accounting.live -eq 0 -and @($report.closeIssues).Count -eq 0) 'Observed phase and report'
+    [ordered]@{report=$report;stdout=SaveRaw ($pre+'_'+$record.phase.ToUpperInvariant()+'_STDOUT_V1.raw') $body;
+        stderr=SaveRaw ($pre+'_'+$record.phase.ToUpperInvariant()+'_STDERR_V1.raw') $err}
+})
+$before=$phaseRows[0].report
+$writer=$phaseRows[1].report
+$fun=$writer.facts
+Need ($before.initialSha -ceq $writer.initialSha -and $before.facts.directoryRightsDenied -and
+    $before.facts.aAbsent -and $before.facts.bAbsent -and $fun.stageId -ceq $fun.publishedId -and $fun.moveWin32 -eq 0 -and
+    $fun.stageFlush -and $fun.claimFlush -and $fun.stageWriteHandleClosed -and
+    $fun.beforeSha -ceq $phaseRows[0].stdout.sha256 -and ($fun.raceCodes -join ',') -ceq '0,80') 'Observer and Writer checks'
+$slot=$zone+'\verifier'
+$initial=Archive ($slot+'\initial.attempt9.json') $before.initialSha '' ($pre+'_INITIAL_RAW_ARCHIVE_V1.json') 8192
+$beforeSeal=Archive ($slot+'\ordinary-before.attempt9.json') $phaseRows[0].stdout.sha256 '' ($pre+'_BEFORE_RAW_ARCHIVE_V1.json') 8192
+$writerSeal=Archive ($slot+'\writer.attempt9.json') $phaseRows[1].stdout.sha256 '' ($pre+'_WRITER_RAW_ARCHIVE_V1.json') 8192
+$published=Archive ($zone+'\published\SYN_A.attempt9.raw') $fun.fixtureSha $fun.publishedId ($pre+'_PUBLISHED_RAW_ARCHIVE_V1.raw') 7 $true
+$claim=Archive ($zone+'\authority\SYN_A.claim') $fun.claimSha $fun.claimId ($pre+'_CLAIM_RAW_ARCHIVE_V1.raw') 64 $true
+$observed=$published.record.descriptor
+$legacyName='CC02_DESCRIPTOR_ADMISSION_V2_e8f79fe7e5c14e968fd6831225cb3eea.stdout.bin'
+$legacy=[IO.File]::ReadAllBytes((Join-Path $root $legacyName))
+Need ((Get-Digest $legacy) -ceq '61bd90d7f8562a5ccdc783d8c4a130653b23c483f9452df1b5f6d1460e637ee9') 'Historical descriptor origin'
+$at=[Text.Encoding]::Latin1.GetString($legacy).IndexOf('{"schema":')
+$predicted=($utf8.GetString($legacy,$at,$legacy.Length-$at)|ConvertFrom-Json -AsHashtable).candidates.Published
+$expectedSd=[Security.AccessControl.RawSecurityDescriptor]::new($predicted.Sddl)
+$oldBytes=[byte[]]::new($expectedSd.BinaryLength);$expectedSd.GetBinaryForm($oldBytes,0)
+$actualBytes=[Convert]::FromBase64String($observed.base64)
+$diff=@(for($x=0;$x -lt $oldBytes.Length;$x++){if($oldBytes[$x] -ne $actualBytes[$x]){$x}})
+Need ($oldBytes.Length -eq $actualBytes.Length -and (Get-Digest $oldBytes) -ceq $predicted.Hash -and
+    $diff.Count -eq 1 -and $diff[0] -eq 3 -and ($oldBytes[3] -bxor $actualBytes[3]) -eq 4 -and
+    ($observed.control -band 0x1000) -and ($observed.control -band 0x0400)) 'Only the DACL auto-inheritance control bit differs'
+$contrast=[ordered]@{expected=$predicted.Hash;actual=$observed.sha256;byteOffset=3;xor=4;protectedDacl=$true;allOtherBytesEqual=$true}
+$o=if($utf8.GetString($m.bytes,122600,8) -ceq 'CC02ORC6'){122600}else{15616}
+$streams=[ordered]@{outerStdout=SaveRaw ($pre+'_OUTER_STDOUT_V1.raw') (Slice $p.bytes 1280 $i.parent.out);
+    outerStderr=SaveRaw ($pre+'_OUTER_STDERR_V1.raw') (Slice $p.bytes (1280+$i.parent.out) $i.parent.err);
+    supervisorStdout=SaveRaw ($pre+'_SUPERVISOR_STDOUT_V1.raw') (Slice $m.bytes ($o+280) $i.supervisor.raw.stdoutBytes);
+    supervisorStderr=SaveRaw ($pre+'_SUPERVISOR_STDERR_V1.raw') (Slice $m.bytes ($o+280+$i.supervisor.raw.stdoutBytes) $i.supervisor.raw.stderrBytes);
+    journal=SaveRaw ($pre+'_JOURNAL_V1.raw') $journal}
+$originals=@($p.record,$m.record,$initial.record,$beforeSeal.record,$writerSeal.record,$published.record,$claim.record)
+$originalPids=@($i.parent.pid,$i.supervisor.pid,$i.receiver.worker.pid,$i.receiver.phases[0].pid,$i.receiver.phases[1].pid)
+Need (@(Get-Process -Id $originalPids -ErrorAction SilentlyContinue).Count -eq 0) 'Original processes absent'
+$r=[ordered]@{schema='cc02-attempt9-v40-actual-postseal-descriptor-failure-v1';at=[DateTimeOffset]::Now.ToString('o');
+    package=$pd.package;parent=$p.record;master=$m.record;initial=$initial.record;before=$beforeSeal.record;
+    writer=$writerSeal.record;published=$published.record;claim=$claim.record;originalEvidence=$originals;raw=$streams;
+    intake=$i;phaseReports=$phaseRows;runnerFinal=$end;descriptorContrast=$contrast;phaseStarts=2;
+    verdict='FAIL_POSTSEAL_DESCRIPTOR_CONTROL_FLAG';phases=[ordered]@{ObserverBefore='PASS';Writer='PASS';Recovery='NOT_RUN';ObserverAfter='NOT_RUN'};
+    workerAndPhasesTerminated=$true;allOriginalStreamsEof=$true;originalProcessIdsAbsent=$originalPids;
+    newRetainedBytes=($originals.snapshot.bytes|Measure-Object -Sum).Sum;formalAttempts=9;remaining=0;automaticReruns=0;goalComplete=$false}
+$leaf=$pre+'_TERMINAL_POSTSEAL_FAILURE_V1.json'
+Write-NewRecord $leaf $r
+$key='cc02_four_phase_v40_attempt9_observer_writer_pass_postseal_control_flag_v1'
+$state=[ordered]@{at=$r.at;schedulerStatusObserved='CLEARED_BY_USER';goalAcceptance='INCOMPLETE';formalAttempts=9;remaining=0;
+    verdict=$r.verdict;acceptance=Get-Lock $leaf;phases=$r.phases;phaseStarts=2;automaticReruns=0}
+$lock=[ordered]@{at=$r.at;actual=$state.acceptance;originals=$originals;raw=$streams;phaseReports=$phaseRows;
+    intake=Get-Lock 'CC02_FOUR_PHASE_ATTEMPT9_EVIDENCE_INTAKE_V8.ps1.txt';archiveSource=Get-Lock 'CC02_FOUR_PHASE_ATTEMPT9_EVIDENCE_ARCHIVE_V1.ps1.txt';historyRetained=$true}
+$null=Add-LedgerProperty 'SOURCE_LOCK.json' $key $lock
+$null=Add-LedgerProperty 'GOAL_STATE.json' $key $state
+[ordered]@{actual=$state.acceptance;retainedBytes=$r.newRetainedBytes;phases=$r.phases;descriptor=$contrast}|ConvertTo-Json -Depth 7 -Compress

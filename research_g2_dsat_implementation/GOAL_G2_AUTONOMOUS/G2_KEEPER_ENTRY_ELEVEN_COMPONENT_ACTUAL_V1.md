@@ -1,0 +1,9 @@
+# Keeper → Entry eleven-source diagnostic component
+
+Two separate ordinary-account component runs selected and reset the protected Python DLL search directory. In each, the keeper held eleven fully hashed source guards, pinned the diagnostic Entry executable, created it suspended with 24 explicit inherited handles, closed its launch copies, resumed it and waited on its original process handle. Original source guards and the Entry file were rechecked after child terminal. The correct mapping returned an Entry success tag; replacing Entry's own section produced exit 3. Both keeper processes exited 0 with stdout/stderr EOF and zero known handles.
+
+The Entry child was a diagnostic receiver. Its original process identity and exit code were observed, but its own stdout/stderr were not separately captured. The parent did not establish formal issuer authority, and no formal Entry, Root, S or Native path ran. The component's handle handoff does not by itself prove the production parent-authentication protocol.
+
+The positive keeper requested 12,557,149 source bytes and 89,508 bytes of metadata buffers, with 509 work calls, 40 tail calls and a 41-handle peak. Against the earlier keeper-only diagnostic, this is +255,489 source bytes, +2,384 metadata-buffer bytes, +77 work, −20 tail and +3 peak handles. The negative case peaked at 42 handles. Receiver-internal operations and other costs remain separate.
+
+The first release build stopped on C4189 for diagnostic-only locals; the corrected source and both records are retained. The release build excludes these test modes and has no formal Entry-start implementation. Its 35,840-byte image leaves an arithmetic 9,341-byte source-budget room only under the prior one-read transfer assumptions and before other costs. Actual formal usage is UNKNOWN. Formal Native starts 0, quota 1.

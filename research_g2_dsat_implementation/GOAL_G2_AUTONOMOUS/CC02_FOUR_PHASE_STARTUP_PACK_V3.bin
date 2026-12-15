@@ -1,0 +1,1394 @@
+#requires -Version 7.0
+# Production Run only. Historical descriptor admission remains in Runner V12.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory,ParameterSetName='Run')][switch]$ExecuteApprovedRun,
+    [Parameter(Mandatory,ParameterSetName='Run')][Collections.Generic.Queue[byte[]]]$NativeSource,
+    [Parameter(Mandatory,ParameterSetName='Run')][Collections.Generic.List[IO.Pipes.NamedPipeClientStream]]$BootPipes,
+    [Parameter(Mandatory,ParameterSetName='Run')][Func[IO.Pipes.NamedPipeClientStream,int,bool]]$VerifiedControl,
+    [Parameter(Mandatory,ParameterSetName='Run')][ValidatePattern('\A[0-9a-f]{48}\z')][string]$ExpectedMasterId,
+    [Parameter(Mandatory,ParameterSetName='Run')][ValidatePattern('\A[0-9a-f]{64}\z')][string]$ExecutionApprovalSha256,
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{64}\z')][string]$ProbeSha256,
+    [Parameter(Mandatory)][ValidateRange(40427,65536)][int]$ProbeLength,
+    [Parameter(Mandatory,ParameterSetName='Run')][ValidatePattern('\A[0-9a-f]{48}\z')][string]$ProbeFileId,
+    [Parameter(Mandatory,ParameterSetName='Run')][ValidatePattern('\A[0-9a-f]{64}\z')][string]$StagingSd,
+    [Parameter(Mandatory,ParameterSetName='Run')][ValidatePattern('\A[0-9a-f]{64}\z')][string]$PublishedSd,
+    [Parameter(Mandatory,ParameterSetName='Run')][ValidatePattern('\A[0-9a-f]{64}\z')][string]$ClaimSd,
+    [Parameter(Mandatory)][ValidateRange(1,2147483647)][int]$OrdinaryHostPid,
+    [Parameter(Mandatory)][ValidateRange(1,[long]::MaxValue)][long]$OrdinaryHostCreated,
+    [Parameter(Mandatory)][ValidateLength(1,511)][string]$OrdinaryHostImage,
+    [Parameter(Mandatory,ParameterSetName='Run')][ValidateRange(1,2147483647)][int]$SupervisorPid,
+    [Parameter(Mandatory,ParameterSetName='Run')][ValidateRange(1,[long]::MaxValue)][long]$SupervisorCreated,
+    [Parameter(Mandatory,ParameterSetName='Run')][ValidateLength(1,511)][string]$SupervisorImage,
+    [Parameter(Mandatory,ParameterSetName='Run')][long]$SupervisorWorkDeadline,
+    [Parameter(Mandatory,ParameterSetName='Run')][long]$SupervisorTailDeadline,
+    [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{32}\z')][string]$EvidenceId
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$root = 'C:\ProgramData\G2-CC02-SlotQualification-V1'
+$image = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+$imageSha = 'd8f182560210d43baaf767d482ad1dc1207372522e91413b9d5e515a875e552d'
+$ordinarySid = 'S-1-5-21-3999791725-3004789629-844009965-1001'
+$ownerSid = 'S-1-5-21-3999791725-3004789629-844009965-1008'
+$names = @{
+    tool = 'tool\CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V13.ps1'
+    stage = 'staging\SYN_A.raw'
+    published = 'published\SYN_A.raw'
+    claim = 'authority\SYN_A.claim'
+    fresh = 'authority\SYN_B.claim'
+    initial = 'verifier\initial.json'
+    before = 'verifier\ordinary-before.json'
+    writer = 'verifier\writer.json'
+    restart = 'verifier\restart.json'
+    after = 'verifier\after.json'
+}
+$folders = [ordered]@{
+    volume = @('C:\','b15eeaec8deaec5e05000000000005000000000000000000','9883229953ef0673df9d964decd6f2363795c46090c20a397a006c4ff7a8c6ea')
+    parent = @('C:\ProgramData','b15eeaec8deaec5eda010000000001000000000000000000','c0811643edc9703aa06642dfe053b7a0c3062cbaba03b6b169bde6962248f6a6')
+    root = @($root,'b15eeaec8deaec5e69361a000000fc000000000000000000','786af9a43d981408c18dfbc7558f2ae01f3732016d4f6fa577f899f95ab66bf6')
+    tool = @(($root+'\tool'),'b15eeaec8deaec5eb5792100000088000000000000000000','c84a705b33a658fb95e8db5aa7105c9725fbc4dcb3ac71e52c578a8d7235da23')
+    staging = @(($root+'\staging'),'b15eeaec8deaec5e0483210000001b000000000000000000','3b480f9e1890d942ab98452f40f84b87cdc51e8a730003be05481d67751d7a87')
+    published = @(($root+'\published'),'b15eeaec8deaec5e5d0322000000d3000000000000000000','97949a1bdbecf66ed389f55ded337f67a33d280b357361b94086b4443aa78a95')
+    authority = @(($root+'\authority'),'b15eeaec8deaec5e5f5a22000000bb010000000000000000','cb8548511dd94ab06c915ae0fd3630982bc311c3b657040a21dec78d9df15834')
+    verifier = @(($root+'\verifier'),'b15eeaec8deaec5e587422000000a3010000000000000000','c84a705b33a658fb95e8db5aa7105c9725fbc4dcb3ac71e52c578a8d7235da23')
+}
+$utf8 = [Text.UTF8Encoding]::new($false,$true)
+$fixture = [byte[]] @(83,89,78,45,65,33,10)
+$recordSddl = 'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;'+$ordinarySid+')(A;;FR;;;'+$ownerSid+')'
+
+
+function Require([bool]$Value,[string]$Code) {
+    if (-not $Value) { throw [InvalidOperationException]::new($Code) }
+}
+function SlotPath([string]$Name) { return [IO.Path]::Combine($root,$names[$Name]) }
+function HashBytes([byte[]]$Bytes) {
+    return [CC02SyntheticRunner.Native]::Sha($Bytes)
+}
+function JsonBytes($Value,[int]$Cap=8192) {
+    $bytes = $utf8.GetBytes((ConvertTo-Json -InputObject $Value -Depth 10 -Compress) + [char]10)
+    Require ($bytes.Length -le $Cap) 'RECORD_LENGTH'
+    return ,$bytes
+}
+function Write-Seal([string]$Name,[byte[]]$Bytes,[int]$Count=-1) {
+    if($Count -lt 0){$Count=$Bytes.Length}
+    Require ($Name -in @('initial','before','writer','restart') -and $Count -le $Bytes.Length -and $Count -le 8192) 'SEAL_SCOPE'
+    $file = [CC02SyntheticRunner.Native]::NewRecord($meter,(SlotPath $Name),$recordSddl)
+    $sealed = $false
+    try { [CC02SyntheticRunner.Native]::WriteRecordPrefix($meter,$file,$Bytes,$Count); $sealed=$true }
+    finally { [CC02SyntheticRunner.Native]::Close($meter,$file,(-not $sealed)) }
+    return [CC02SyntheticRunner.Native]::ShaPrefix($Bytes,$Count)
+}
+function Journal($Object,[switch]$Tail) {
+    $line = JsonBytes $Object 8192
+    [CC02SyntheticRunner.Native]::WriteRecord($meter,$journal,$line,[bool]$Tail)
+    $script:journalBytes += $line.Length
+}
+function Small-Issue($Value) {
+    if ($null -eq $Value) { return $null }
+    if ($Value -cmatch '\A[A-Za-z0-9_]{1,96}\z') { return $Value }
+    return 'UNRECOGNIZED_FAILURE_CODE'
+}
+function Invoke-Phase([string]$Phase,[string]$EvidenceSha) {
+    $argv = '"'+$image+'" -NoLogo -NoProfile -NonInteractive -File "'+(SlotPath 'tool') +
+        '" -Phase '+$Phase+' -InitialSha256 '+$initialSha+' -SourceSha256 '+$ProbeSha256+' -BootId '+$boot+
+        ' -WorkDeadlineTicks '+$meter.Deadline+' -CleanupDeadlineTicks '+
+        [Math]::Min($meter.TailDeadline,$meter.Deadline+30*[Diagnostics.Stopwatch]::Frequency)
+    if ($EvidenceSha) { $argv += ' -PhaseEvidenceSha256 '+$EvidenceSha }
+    if ($Phase -in @('ObserverBefore','ObserverAfter')) {
+        $argv += ' -CaptureId '+$EvidenceId+' -CaptureServerPid '+$PID
+    }
+    Require ($argv.Length -le 700) 'PINNED_ARGUMENT_WIDTH'
+    $frame.Begin()
+    $result = [CC02SyntheticRunner.Native]::Launch($meter,$evidence,$frame,$Phase,$image,$argv,$ordinaryParent,$password,$EvidenceId)
+    $argv=$null
+    if ($null -ne $result.WriterToken) { $owned.Add($result.WriterToken) }
+    if ($null -ne $result.OriginalProcess) { $owned.Add($result.OriginalProcess) }
+    if ($null -ne $result.Error -and -not $result.ResumeIssued) {
+        $script:birthFailure=[ordered]@{
+            phase=$Phase; pid=$result.Pid; birthConfirmed=$result.BirthConfirmed
+            created=[string]$result.Created; exited=[string]$result.Exited
+            stopIssued=$result.StopIssued; stopWin32=$result.StopWin32
+            terminal=$result.Terminal; exitCode=$result.ExitCode; issue=(Small-Issue $result.Error)
+        }
+    }
+    $complete=$null -eq $result.Error -and $result.Terminal -and $result.OutEof -and $result.ErrEof -and
+        -not $result.TimedOut -and $result.ExitCode -eq 0 -and $frame.StderrLength -eq 0
+    $phaseRecord = [ordered]@{
+        phase=$Phase; pid=$result.Pid; created=[string]$result.Created; exited=[string]$result.Exited
+        terminal=$result.Terminal; stdoutEof=$result.OutEof; stderrEof=$result.ErrEof
+        exitCode=$result.ExitCode; timeout=$result.TimedOut; issue=(Small-Issue $result.Error)
+    }
+    if($result.PendingReads -ne 0){
+        Require ($result.PendingReads -in 1,2,3 -and
+            $result.Error -cin @('PIPE_OWNERSHIP_UNKNOWN','CLEANUP_UNCONFIRMED')) 'PENDING_READ_STATE'
+        $phaseRecord.pendingReads=$result.PendingReads
+    }
+    $script:pending = JsonBytes $phaseRecord 320
+    Require $complete 'PHASE_NOT_CONFIRMED'
+    $count=$frame.Render($script:pending,$null)
+    [CC02SyntheticRunner.Native]::WriteRecordPrefix($meter,$journal,$frame.Wire,$count)
+    $script:journalBytes += $count
+    $script:pending = $null
+    if ($Phase -ne 'Writer') {
+        [CC02SyntheticRunner.Native]::Close($meter,$result.OriginalProcess)
+        [void]$owned.Remove($result.OriginalProcess)
+    }
+    $observed = ConvertFrom-Json -InputObject ($utf8.GetString($frame.Stdout,0,$frame.StdoutLength)) -AsHashtable -ErrorAction Stop
+    $roleSid = if ($Phase -in @('ObserverBefore','ObserverAfter')) {$ordinarySid} else {$ownerSid}
+    Require ($observed.schema -ceq 'cc02-slot-phase-2' -and $observed.phase -ceq $Phase -and
+        $observed.verdict -ceq 'PASS' -and $observed.tokenSid -ceq $roleSid -and $observed.initialSha -ceq $initialSha -and
+        $observed.sourceSha -ceq $ProbeSha256 -and $observed.bootId -ceq $boot -and $observed.run -ceq $run -and
+        $observed.pid -eq $result.Pid -and $observed.created -ceq [string]$result.Created -and
+        $observed.bCreateCalls -eq 0 -and $observed.allowsLaunch -is [bool] -and -not $observed.allowsLaunch) 'PHASE_RECEIPT_SCOPE'
+    return @{ Native=$result; Child=$observed }
+}
+function Assert-CredentialBuffer($Password) {
+    # Bound the named credential store and its temporary UTF-16 copy.
+    # The operating system and CLR resident cost still belongs to R5.
+    Require ((2L*($Password.Length+1)) -le 1024) 'CREDENTIAL_NAMED_BUFFER_LIMIT'
+}
+function Clear-CompletedRecoveryCredential($Budget,[ref]$Owned) {
+    Require ($null -ne $Owned.Value) 'RECOVERY_CREDENTIAL_MISSING'
+    $Budget.Charge()
+    $credential=$Owned.Value
+    $Owned.Value=$null
+    try { $credential.Dispose() }
+    catch { throw [InvalidOperationException]::new('CREDENTIAL_CLOSE_UNCONFIRMED') }
+    finally { $credential=$null }
+}
+function Close-Evidence($Budget,$Pipes) {
+    $complete=$true
+    foreach($pipe in $Pipes) {
+        try { [CC02SyntheticRunner.Native]::Close($Budget,$pipe,$true) }
+        catch { $complete=$false }
+    }
+    return $complete
+}
+
+$owned = [Collections.Generic.List[IDisposable]]::new()
+$journal = $null
+$script:journalBytes = 0L
+$locator = $null
+$password = $null
+$meter = $null
+$script:pending = $null
+$script:birthFailure = $null
+$frame = $null
+$verdict = 'UNKNOWN'
+$issue = $null
+$pipes=$BootPipes.ToArray()
+$BootPipes.Clear()
+$evidence=$null
+try {
+    Require ($ExecuteApprovedRun -and $IsWindows -and [Environment]::Is64BitProcess) 'APPROVED_WINDOWS_RUN_REQUIRED'
+    Require ($StagingSd -cne $PublishedSd) 'DISTINCT_DESCRIPTOR_PINS'
+    # Late failure can share the fourth Probe with only the post-resume
+    # closing set. Pre-resume failures can carry more handles, but at most
+    # three earlier successful Probes have produced tails.
+    Require ($ProbeLength -eq 63886 -and $ProbeSha256 -ceq '4c07ceebf2ea0ecb7b3c0a44c67ad82e3b90a85198ed2eff88a63deab09898dd' -and $ProbeFileId -ceq 'b15eeaec8deaec5e35400100000099000000000000000000') 'PROBE_VOLUME_FACTS_SOURCE'
+    $normalProbePlan=80+107+103+131
+    $probeReadPlan=2563145+4*($ProbeLength-40427)+4*1080-43*(4096-320)+37*(400-32)-23*896-14*632+16-4*495616-33*1024-14*632-144
+    $runnerReadPlan=768930+$ProbeLength+1304+80-13*(4096-320)+3*(400-32)-7*632
+    # This is the known internal allocation. The protected entry must
+    # admit the joint launch, monitoring, terminal and persistence costs.
+    $earlyTail=42+34+17+9
+    $lateTail=57+25+17+3
+    $internalWork=$normalProbePlan+310+71+20+4+4
+    Require ($internalWork -le 896 -and [Math]::Max($earlyTail,$lateTail) -le 128) 'R2_PLAN_EXCEEDS_ENVELOPE'
+    Require (($probeReadPlan+$runnerReadPlan+16384+228+8192+32768+47104+9224+4096) -le (4MB-512KB)) 'R2_READ_PLAN_EXCEEDS_ENVELOPE'
+    Require (-not ('CC02SyntheticRunner.Native' -as [type])) 'FRESH_RUNNER_HOST_REQUIRED'
+    # The pinned startup binder has already verified the physical source. Take ownership once.
+    Require ($NativeSource.Count -eq 1) 'RUN_NATIVE_INPUT_COUNT'
+    $nativeBytes=$NativeSource.Dequeue()
+    try {
+        Require ($null -ne $nativeBytes -and $nativeBytes.Length -eq 47104) 'RUN_NATIVE_LENGTH'
+        $nativeDigest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($nativeBytes)).ToLowerInvariant()
+        Require ($nativeDigest -ceq '78a873c44eedcbd0f5f00f3db4826fcc0afcae215b530efff3a8b54063745059') 'RUN_NATIVE_SHA'
+        $nativeAssembly=[Reflection.Assembly]::Load($nativeBytes)
+        Require ($null -ne $nativeAssembly.GetType('CC02SyntheticRunner.Native',$false,$false)) 'RUN_NATIVE_TYPE'
+    } finally {$nativeBytes=$null}
+    $meter = [CC02SyntheticRunner.Budget]::new($ProbeLength)
+    $start = [Diagnostics.Stopwatch]::GetTimestamp()
+    $frequency=[Diagnostics.Stopwatch]::Frequency
+    Require ($SupervisorWorkDeadline -gt $start -and $SupervisorTailDeadline -gt $SupervisorWorkDeadline -and
+        $SupervisorWorkDeadline - $start -le 120*$frequency -and
+        $SupervisorTailDeadline - $SupervisorWorkDeadline -le 30*$frequency) 'GLOBAL_SUPERVISOR_WINDOW'
+    $meter.StartWork($start)
+    $meter.Deadline=[Math]::Min($meter.Deadline,$SupervisorWorkDeadline)
+    $meter.TailDeadline=[Math]::Min($meter.TailDeadline,$SupervisorTailDeadline)
+    Require ($SupervisorPid -ne $PID -and $SupervisorPid -ne $OrdinaryHostPid) 'EXCLUSIVE_SUPERVISOR_ROLE'
+    Require ($pipes.Count -eq 2 -and $pipes[0].IsConnected -and $pipes[1].IsConnected) 'BOOT_PIPES_REQUIRED'
+    $evidence=[CC02SyntheticRunner.Native+Evidence]::new($meter,$pipes[0],$pipes[1],$SupervisorPid,$VerifiedControl)
+    $owned.Add($evidence.SelectRecipient($meter,$SupervisorPid,$SupervisorCreated,$SupervisorImage))
+    $evidence.VerifyRunSupervisor($meter)
+    $evidence.BindApprovedJournal($ExpectedMasterId)
+    $meter.Charge(1,512)
+    $id=[Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $admin=[Security.Principal.WindowsPrincipal]::new($id)
+        Require ($id.User.Value -ceq $ordinarySid -and $admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'TRUSTED_ADMIN_SCOPE'
+        [CC02SyntheticRunner.Native]::RequireImpersonate($meter,$id.Token)
+    } finally { $meter.Charge(); $id.Dispose() }
+    $meter.Charge()
+    Require ((Get-Service -Name seclogon -ErrorAction Stop).Status.ToString() -eq 'Running') 'SECONDARY_LOGON_REQUIRED'
+    $ordinaryToken = $null
+    $ordinaryParent = [CC02SyntheticRunner.Native]::BindOrdinaryDesktop($meter,$OrdinaryHostPid,$OrdinaryHostCreated,$OrdinaryHostImage,[ref]$ordinaryToken)
+    $owned.Add($ordinaryParent)
+    $owned.Add($ordinaryToken)
+    $folderSeal=[ordered]@{}
+    $syncPins=@{}
+    foreach ($e in $folders.GetEnumerator()) {
+        $v=$e.Value
+        $maySync=$e.Key -in @('staging','published','authority')
+        $handle=[CC02SyntheticRunner.Native]::PinFolder($meter,$v[0],$v[1],$v[2],$maySync)
+        $owned.Add($handle)
+        if($maySync){$syncPins[$e.Key]=$handle}
+        $folderSeal[$e.Key]=@{id=$v[1];sd=$v[2]}
+    }
+    $imageFileId=''
+    $owned.Add([CC02SyntheticRunner.Native]::PinFile($meter,$image,495616,$imageSha,$true,[ref]$imageFileId))
+    Require ($imageFileId -ceq 'b15eeaec8deaec5e325c2200000001000000000000000000') 'INTERPRETER_FILE_ID_SCOPE'
+    $protectedSourceId=''
+    $owned.Add([CC02SyntheticRunner.Native]::PinFile($meter,(SlotPath 'tool'),$ProbeLength,$ProbeSha256,$false,$ProbeFileId,[ref]$protectedSourceId))
+    foreach ($name in @('stage','published','claim','fresh','initial','before','writer','restart')) {
+        [CC02SyntheticRunner.Native]::RequireMissing($meter,(SlotPath $name))
+    }
+    # The actual launcher must already hold the CREATE_NEW master.
+    # This method acknowledges the same object once and keeps only append access.
+    $journal=$evidence.AcceptSharedJournal($meter)
+    $script:journalBytes=[long][CC02SyntheticRunner.Native]::SharedJournalStart
+    $run=[Guid]::NewGuid().ToString('N')
+    $boot=[Guid]::NewGuid().ToString('N')
+    # This is a continuity ID for this live supervisor, not a claim about a
+    # Windows reboot. The approved outer watchdog retains the same instance.
+    Journal ([ordered]@{kind='cc02-admission-1';run=$run;bootId=$boot;approvalSha=$ExecutionApprovalSha256;sourceSha=$ProbeSha256})
+    $password = [CC02SyntheticRunner.Native]::ReadAdmissionCredential($meter,'G2/CC02/Descriptor/G2CC02SlotV1')
+    Assert-CredentialBuffer $password
+    $initialSha = Write-Seal 'initial' (JsonBytes ([ordered]@{
+        schema='cc02-slot-initial-2';run=$run;sourceSha=$ProbeSha256;ownerSid=$ownerSid
+        bootId=$boot;fresh=$true;priorSuites=0;folders=$folderSeal
+        sourceFileId=$protectedSourceId;sourceLength=$ProbeLength
+        imageFileId=$imageFileId;imageSha256=$imageSha;imageLength=495616
+        stagingSd=$StagingSd;publishedSd=$PublishedSd;claimSd=$ClaimSd
+    }))
+    $folderSeal=$null
+
+    $frame=[CC02SyntheticRunner.Native+Frame]::new()
+    $before = Invoke-Phase 'ObserverBefore' ''
+    Require ($before.Child.facts.aAbsent -eq $true -and $before.Child.facts.bAbsent -eq $true -and
+        $before.Child.facts.directoryRightsDenied -eq $true) 'FRESHNESS_NOT_CONFIRMED'
+    $beforeSha = Write-Seal 'before' $frame.Stdout $frame.StdoutLength
+    $frame.Release($before.Native)
+    $before=$null
+    $writer = Invoke-Phase 'Writer' $beforeSha
+    $found = $writer.Child.facts
+    $fixtureSha = HashBytes $fixture
+    $claimSha = HashBytes ([Text.Encoding]::ASCII.GetBytes("CC02-SLOT-V1 CLAIM $run"+[char]10))
+    $codes = @($found.raceCodes)
+    Require ($found.publishedId -cmatch '\A[0-9a-f]{48}\z' -and $found.claimId -cmatch '\A[0-9a-f]{48}\z' -and
+        $found.stageId -ceq $found.publishedId -and $found.pendingPublishSd -ceq $StagingSd -and
+        $found.fixtureSha -ceq $fixtureSha -and $found.claimSha -ceq $claimSha -and $found.moveWin32 -eq 0 -and
+        $found.stageFlush -eq $true -and $found.stageWriteHandleClosed -eq $true -and $found.claimFlush -eq $true -and
+        $codes.Count -eq 2 -and @($codes|Where-Object {$_ -eq 0}).Count -eq 1 -and
+        @($codes|Where-Object {$_ -in @(80,183)}).Count -eq 1) 'WRITER_WITNESS_INCOMPLETE'
+    $writerSha = Write-Seal 'writer' $frame.Stdout $frame.StdoutLength
+    $meter.Deadline = [Math]::Min($SupervisorWorkDeadline,
+        [Math]::Min($start+120*$frequency,[Diagnostics.Stopwatch]::GetTimestamp()+60*$frequency))
+    $acl = [CC02SyntheticRunner.Native]::PublishAcl($meter,$writer.Native,$ordinaryToken,$writer.Native.WriterToken,
+        $found.publishedId,$fixtureSha,$StagingSd,$PublishedSd)
+    Require ($acl.Confirmed -and $acl.Id -ceq $found.publishedId -and $acl.StageSd -ceq $StagingSd -and
+        $acl.PublishedSd -ceq $PublishedSd) 'PUBLICATION_ACL_UNKNOWN'
+    [CC02SyntheticRunner.Native]::Close($meter,$writer.Native.WriterToken)
+    [void]$owned.Remove($writer.Native.WriterToken)
+    [CC02SyntheticRunner.Native]::Close($meter,$ordinaryToken)
+    [void]$owned.Remove($ordinaryToken)
+    foreach ($name in @('staging','published','authority')) {
+        $v=$folders[$name]
+        [CC02SyntheticRunner.Native]::SyncFolder($meter,$syncPins[$name],$v[1],$v[2])
+    }
+    $restartSha = Write-Seal 'restart' (JsonBytes ([ordered]@{
+        schema='cc02-slot-restart-2';run=$run;sourceSha=$ProbeSha256;initialSha=$initialSha;bootId=$boot
+        beforeSha=$beforeSha;writerSha=$writerSha;oldPid=$writer.Native.Pid
+        oldCreated=[string]$writer.Native.Created;oldExited=[string]$writer.Native.Exited;oldExitCode=$writer.Native.ExitCode
+        originalTerminalObserved=$true;originalStdoutEof=$true;originalStderrEof=$true;suiteContinuity=$true
+        stageSync=$true;publishedSync=$true;authoritySync=$true
+        claimId=$found.claimId;claimSha=$claimSha;publishedId=$acl.Id;fixtureSha=$fixtureSha
+        stagingSd=$acl.StageSd;publishedSd=$acl.PublishedSd;publishedAclConfirmed=$true
+    }))
+    [CC02SyntheticRunner.Native]::Close($meter,$writer.Native.OriginalProcess)
+    [void]$owned.Remove($writer.Native.OriginalProcess)
+    $frame.Release($writer.Native)
+    $found=$writer=$codes=$beforeSha=$writerSha=$fixtureSha=$claimSha=$acl=$null
+    foreach ($phase in @('Recovery','ObserverAfter')) {
+        $after=Invoke-Phase $phase $restartSha
+        $a=$after.Child.facts
+        Require ($a.a -ceq 'CONSUMED' -and $a.b -ceq 'NOT_CONSUMED' -and $a.simulatedU -ceq 'UNKNOWN') 'CONSUMPTION_NOT_CONFIRMED'
+        $frame.Release($after.Native)
+        $after=$a=$null
+        if ($phase -ceq 'Recovery') {
+            Clear-CompletedRecoveryCredential $meter ([ref]$password)
+        }
+    }
+    $verdict='PASS'
+} catch {
+    if ($null -ne $meter) { $meter.AbortWork() }
+    $issue = Small-Issue ($_.Exception.GetType().Name)
+    if ($_.Exception.Message -cmatch '\A[A-Z][A-Z0-9_]{0,95}\z') { $issue=$_.Exception.Message }
+} finally {
+    $handles=$owned.ToArray()
+    [Array]::Reverse($handles)
+    foreach ($h in $handles) {
+        try { [CC02SyntheticRunner.Native]::Close($meter,$h,$true) }
+        catch { $verdict='UNKNOWN'; $issue='OWNERSHIP_OR_TAIL_UNCONFIRMED' }
+    }
+    if ($null -ne $password) {
+        try { $meter.Charge(1,0,0,$true); $password.Dispose() }
+        catch { $verdict='UNKNOWN'; $issue='CREDENTIAL_CLOSE_UNCONFIRMED' }
+        $password=$null
+    }
+    if ($null -ne $journal) {
+        try {
+            if ($null -ne $script:pending) {
+                # An already issued append can have an unknown effect. Never
+                # replay its body. Preserve the prefix to the independent host.
+                $verdict='UNKNOWN'
+            }
+            $final=[ordered]@{kind='cc02-final-1';verdict=$verdict;issue=$issue
+                starts=$meter.Starts;daclCalls=$meter.DaclCalls;normalReads=$meter.Reads;normalCalls=$meter.Calls
+                tailReads=$meter.TailReads;tailCalls=$meter.TailCalls;preResumeFailure=$script:birthFailure
+                scope='PROCESS_RECREATION_ONLY'}
+            if ($null -ne $script:pending -and $null -ne $frame -and $frame.StderrLength -gt 0) {
+                # A stderr-bearing phase cannot have issued the normal phase append.
+                $header=JsonBytes $final 320
+                $count=$frame.Render($script:pending,$header)
+                $offset=$script:journalBytes
+                [CC02SyntheticRunner.Native]::WriteRecordPrefix($meter,$journal,$frame.Wire,$count,$true)
+                $script:journalBytes += $count
+                $digest=[Convert]::FromHexString([CC02SyntheticRunner.Native]::ShaPrefix($frame.Wire,$count))
+                $locator=@{ offset=$offset; length=$count; digest=$digest }
+                $script:pending=$null
+            } else {
+                Journal $final -Tail
+            }
+        } catch { $verdict='UNKNOWN'; $issue='JOURNAL_TAIL_UNKNOWN' }
+        try { [CC02SyntheticRunner.Native]::Close($meter,$journal,$true) }
+        catch {$verdict='UNKNOWN';$issue='JOURNAL_CLOSE_UNKNOWN'}
+    }
+}
+if ($null -ne $meter -and $null -ne $evidence) {
+    try {
+        if ($null -ne $locator) {
+            $evidence.FinishLocator($meter,$locator.offset,$locator.length,$locator.digest)
+        } elseif ($null -ne $script:pending) {
+            $header=JsonBytes ([ordered]@{Verdict=$verdict;Issue=$issue}) 256
+            $count=$frame.Render($script:pending,$header)
+            $evidence.Finish($meter,$frame.Wire,$count)
+        } else {
+            $report=JsonBytes ([ordered]@{Verdict=$verdict;Issue=$issue;UnsealedPrefix=$null}) 256
+            $evidence.Finish($meter,$report,$report.Length)
+        }
+    } catch { $verdict='UNKNOWN' }
+}
+if($null -eq $meter){
+    foreach($pipe in $pipes){$pipe.Dispose()}
+} elseif(-not (Close-Evidence $meter $pipes)){$verdict='UNKNOWN'}
+if ($verdict -ne 'PASS') { exit 2 }
+MZê       ˇˇ  ∏       @                                   Ä   ∫ ¥	Õ!∏LÕ!This program cannot be run in DOS mode.
+$       PE  L ¸∫≠ñ        ‡ " 0  ¥         j“       ‡                                     @Ö                           “  O                            ‡     ¸—                                                               H           .text   p≤       ¥                    `.reloc      ‡      ∂              @  B                                                        L“      H     ,e  –l                                                         {  *{  *"}  *   0 í     s  
+}  j}  (  
+}   I'  Îù  YZX ‡  X @z Y 05  X ÄP  Y ê"  YX  @ Y
+{  -   8 Y    Y+    }  !ˇˇˇˇˇˇˇ%}  }  *  0 Z       {  !ˇˇˇˇˇˇˇ.r  ps  
+z{  -<+j~  
+ZX}  {  - ñ   +-j~  
+ZX}  *6(  *60(  *  0 Ç    {  
+(	  
+-{  ,r/  ps  
+z(
+  
+-{  +{  2rW  ps  
+z9ó   {  X{  -{  -+"+ 09{  X{  -    +00{  X{  -    + `@  1r}  ps  
+z{  X}  {  X}  {  X}  ›ó   {  -    +-+    {  X{  - 6  +o0{	  X{  01{
+  X1r°  ps  
+z{  X}  {	  X}	  {
+  X}
+  ﬁ
+,(  
+‹*  A     	   n  w  
+       0 %     {  
+(	  
+}  ﬁ
+,(  
+‹*      	  
+    0 @     {  
+(	  
+{  -{  -r≈  ps  
+z}  ﬁ
+,(  
+‹*   	 ,5 
+    0 ?     {  (
+  
+Y
+j0r˜  ps  
+z ∏  jj Ë  jZ~  
+[(  
+(  
+m* 0 ?     {  (
+  
+Y
+j0r' ps  
+z ¿‘ jj Ë  jZ~  
+[(  
+(  
+m* 0 o     o  rA p (,  (0  ˛  }L  }M  }N  }O  	o  (-  (0  ˛ro p(/  *.-s  
+z*>-(  
+s  
+z*F(  
+(  
+o  
+*   0 ¡     ~  
+
+˛  ,@(  
+˛  (  +})  (  
+}*  %{)  (  
+
+(  +o       -+    `~  
+(  (  
+o  
+,o  
+	s  
+zﬁ~  
+.(  
+(  
+,(  
+‹*       ëü     0 W     -*u	  
+,8o  
+-o  
+,o  
+*o  o   
+o!  
+(  (0  *o  o"  
+* 0 *     ç4  
+éio  	(  (0  (#  
+*  0 X   	      s$  
+
+    o      (  6!    4o%  
+r≠ p(&  
+('  
++r∑ p(/  *0 ^   
+  o  - @  +    ç4  
+éio  éi("  (0  6néij˛˛+rœ p(/   (  +*  0 0     ç4  
+éio  (  (0  (  
+o  
+*0 à      Ä  ç4  
+éiXo  éi(  |I  ()  
+-dj7éij˛˛+rÒ p(/  `(#  
+	6	_-	ndjY5=ë˛˛+r+ p(/  *0 Ì     
+,M-o  ,
+(4  +(8  
+( (#  
+	   _-+˛rg p(/  (5  si  %(7  }P  -^-#ç4  
+éio  (  (0  Xë-,X(#  
+˛++rï p(/  X(*  
+}S  ,(6  }R  {R  (1  }Q  *   0 #     Ä  -+    @`(2  
+o  -rÕ p(+  
+,9(9  {P  (+  
+,{Q  (+  
++r’ p(/  8é   (8   (#  
+   _3<ë-rÕ po,  
++r˘ p(/  `(#  
+(-  
+d	o.  
+o/  
+('  
+,#(7  (+  
+,(6  (1  (+  
++r1 p(/  ,~  sj  o0  
+ﬁ&(3  ˛*      ˜  *s1  
+* 0 ä         (2  
+(3  
+ç4  
+(4  
+(5  
++?éiY(3  
+	o  	o6  
+	˛rm p(/  o7  
+X2Ωo8  
+(  
+o  
+ﬁ
+,o"  
+‹*     " [} 
+    0       (>  *>(?  *  0 ù      Å  (2  
+˛(9  {S  j˛rÉ p(/  ,{P  (+  
++rü p(/  {P  Q(;  (<  (+  
+r… p(/  ﬁ&,
+(3  +(3  ˛	*        pÉ   0 V     o  ~  
+    ~  
+(  
+(  
+o  
+-(3  rÂ ps  
+zo  
+.s  
+z*  0      s9  
+%o:  
+ç4  
+o;  
+* 0 2     ˛
+ Ä @(A  (2  (;  ﬁ&(3  ˛*       
+%   0 e       2éi˛˛+r p(/  o  o<  
+o  o=  
+(
+  
+-{  +{  2r9 ps  
+z*6éi(C  *v(  +(?  
+(@  
+(  
+o  
+*   0      o   (!  (0  *   0 v         o  o   
+sA  
+
+sB  
+oC  
+oD  
+(+  
+,*    oE  
+3(F  3(F  ˛˛+r] p(/  ﬁ
+,o"  
+‹*      Qk 
+    0 5         s$  
+
+        o  (  (0  o%  
+*   0 º     o      (  
+o  
+˛(0   o  (  (0  	3-(H  ('  
++rÖ p(/  o  (  (0  rπ p(G  (3  ﬁ (3  ﬁ-(3  ‹‹*   ¢ 
+¨      ) x°     0 ˘     Qr p('  
+rE p(/  o   Ä (  
+o  
+˛(0   o  (  (0  3-(H  r p('  
++rs p(/  o  ~  
+(*  (0  	˛rß p(/  o  
+(  (0  Prπ p(G  ﬁ&P(3  Qﬁ	(3  ‹˛*      € Î 	      1 ©⁄   0 !     o  ~  
+ (   (0  *   0 r     ˛   â  }D    }E   †  }F   ˇ }G  
+    ç4  éiéio   ($  (0  ˛*  0     sF  
+(G  
+
+,oH  
+˛+r— p(/  oI  
++8oJ  
+u  (K  
+,oL  
+-oM  
+˛+r— p(/  oN  
+-ø˛   â  }D    }E   †  }F   ˇ }G      ç4  éiéio      ($  (0  ,	_˛+r˝ p(/    _˛r- p(/  * 0 ÿ    ,3{ì  ,+{î  ,#{ï  ,{ñ  ,{ê  -{ó  ˛+rc p(/  {  ˛rß p(/  r◊ p Å  (2  
+r◊ p(9  {P  (+  
+,{S  j3{Q  (+  
++rW p(/  (;  (<  (+  
+ru p(/  (K  (K  {R  (L  ˛rï p(/  rµ ps9  
+(G  
+%oO  
+ç4  oP  
+(  
+éio  %{  X}     Ä~  
+~  
+(  
+~  
+(#  
+
+,
+s  
+zﬁ&o	  ˛(  
+‹r◊ p(9  {R  sF  
+	{P  {P  (+  
+,B{S  j37{Q  (+  
+,'{Q  {Q  (Q  
+,	oR  
+    _˛+r‚ p(/  o  joS  
+(<  (+  
+r
+	 p(/  {R  (M  {R  	(M  sk  %}V  %{P  }W  %{Q  }X  %{Q  }Y  ﬁ> 	˛(3  ﬁ. ˛(3  ﬁ,˛(3  +˛(3  ‹‹‹*A|      5  M   Ç  	        5  V   ã            ß     µ            ò     ¶  .          r   %  ó  >       0 w     ,(o  
+- o  
+-~   oT  
+,	{T  .	(7  +{U  (+  
+,(6  (1  (+  
++r,	 p(/  o  (  (0  * 0 \     ~  
+3*
++3Z(U  
+—-*oV  
+,(W  
+(W  
+.*X
+oX  
+2ƒoX  
+Z(U  
+˛*R~  
+.
+(Y  
+˛**   0 ç     sZ  
+
++LZ(U  
+—	-Y.<	,o[  
+ ˇ  /	(\  
+˛+rL	 p(/  	(]  
+	o^  
+X2∞o[  
+1˛+rL	 p(/  o_  
+ﬁ	&o`  
+˛*        {Å 	  0 ≠       {a  no  {[  ˛rt	 p(/  {a  .{a  ˛+r¨	 p(/  {b  -{]  (S  ,{d  (S  +rÚ	 p(/  {\  r&
+ p(R  rf
+ p(/  {e  (a  
+rú
+ p(&  
+(R  r∏
+ p(/  *   0 O    (b  
+3(  +P3r&
+ p('  
++rÍ
+ p(/      o  o  ~  
+
+˛  r&
+ p (P  %-(  
++-	s  
+z~  
+˛˛r p(/  (  +(U  {`  ~  
+.#{_  6{_      5{_  _˛+rL	 p(/  {`  {_  [(T  ﬁ` ~  
+.H{`  ~  
+.2{_    
+  5%+{`  (d  
+Xj{_  n2‡ﬁ(Q  ‹ﬁ&,o`  
+˛‹* (   ı A6      Ì R?   R öÏ `    0 :      ˛    â  }D     }E    †  }F    ˇ }G  *  0 ∏      (6  (  
+
+~  
+([  o   (  
+~  
+~  
+(X  (0  o  (Z  	6	    ˛˛+rJ p(/  	ç4  	(e  
+ﬁ* ~  
+.o  (Y  (0  ﬁ (  
+‹‹*   å  ¨       wã *    0 °   !  sF  
+
+of  
+(g  
+,oh  
+(g  
+,oG  
+˛+rÇ p(/  oi  
+oX  
+    ˛˛r¶ p(/  sl  %(1  }f  %éi}j  %}g  %of  
+oD  
+}h  %oh  
+oD  
+}i  *   0
+ œ  "  
+(j  
+jjjjou  rÃ p(/  o  r˛ p(a  
+	 (W  		-(  
++
+	˛
+jjjjou  &	-
+s  
+zﬁ	(k  
+‹r p(G  (K  (K  (\  (\  sF  
+rµ ps9  
+%of  
+ol  
+%oh  
+om  
+%o:  
+ç4  o;  
+(L  -(L  +rt p(/  (M  (L  r¶ p(/  (M  (M  sm  %(]  }k  %(]  }l  %(]  }m  {k  {f  {l  {f  (Q  
+r‘ p(/  ﬁ! (3  ﬁ (3  ﬁ	(3  ‹‹‹* Ad        t   Å             ∑  
+   ¡  	          ¨  
+   ∂               •  ´  !       0 u   #  
+o   ~  
+(  (0  -+o  (  (0  sí  %-+}°  %}¢  ﬁ&(3  ﬁ	(3  ‹˛	*      ^ 
+h 	       Y]   0	 #  $  r p(A  (  
+
+rD p(&  
+˛  (  +})   (  
+}*  o  %  @-+ Ä    à  (  o  
+˛(0  ˛  (  +})  }+  o      @~  
+(  o  
+˛(0  sn  
+sì  %}£  %}§  ﬁ1&(3  ﬁ,o  
+,o  
++(3  ‹˛ (  
+‹* AL        
+   ˙                 ⁄   Ô   )                      0 Ù   %  {ò  ,&{ô  -{ö  -,o  
+-o  
+˛+rX p(/  o
+  o  }ö   ˛   (  -(  
+}õ  o  
+o  (  ˛rz p(/   o  |í  (  (0  o  |ê  (  (0  {ë  3{í  ˛˛+r™ p(/  }î  *0
+ P   &  so  
+
+op  
+rπ psq  
+ õ sr  
+os  
+o  -+    @0(t  
+*0
+ ñ  '  ,o  
+-o  
+˛+r‰ p(/  ˛  ˛  (  +},  }>  
+~u  
+(b  
+o  ~  
+('  -((  
+z3()  
+j6()  
+    j˛˛+r p(/  ()  
+i(  
+~  
+(b  
+(  
+(b  
+o  ('  (0  	o   
+(v  
+o      sw  
+	(b  
+sw  
+~  
+~  
+((  (0   }?  o  %{  X}  ~  
+~  
+    `rF p (&  (  
+Tﬁ,()  	~  
+.	(  
+(  
+‹*     ∑ Ωt    0 
+  (  sî  
+}•  }¶  rû p(+  
+-rº p(+  
++-rÿ p(+  
+-rÊ p(+  
++r¯ p(/  r p(+  
+,oX  
+    /{¶  {  ˛+rÑ p(/  së  %rÿ p(+  
+}ì  %{•  }û  }©  }™  }ß  }®  só  		}¨  
+˛  oX  
+ ˛r™ p(/  +<oV  
+0291a2f˛˛++r™ p(/  XoX  
+2πrÃ pr‚ p(x  
+,Y	{¨  	{¨  {¶  rÊ p(&  
+(e  }ß  	{¨  	{¨  {¶  rÏ p(&  
+(e  }®  8◊   	{¨  	{¨  {¶  rÊ p(&  
+(c  }©  	{¨  	{¨  {¶  rÏ p(&  
+(c  }™  	{¨  {¶  (b  ˛  (  +},      }7  	{¢  o   
+};  	{¨  {©  {§  o   
+}<  	{¨  {™  {§  o   
+}=  
+	|´  ˛  rÚ p(y  
+  ,-	{¨  {¶  sz  
+	|´  (f  +w(j  
+	{¨  {¶  o  	{¨  {¶  %{  X}  r˛ p(a  
+sz  
+rF p
+	|´  (%  (  
+ﬁ(k  
+‹ﬁ(  
+‹	|´  {@  ~  
+.	|´  {@  s{  
+	|´  {A  ~  
+.	|´  {A  s{  
+	|´  {B  }è  -s  
+z,,o  
+-o  
+˛+r+ p(/  	{¨  {¶   o  |ë  |í  (  (0  {ë  j1%{í  -	{¨  {¶  (H  ('  
++rG p(/  }ò  -x	{¨  {¶  	{¨  {©  {§  (3  	{¨  {¶  	{¨  {™  {§  (3  	{¨  {¶  	{¢  (3  	{¨  {¶  	{°  (3  +7	{¨  {¶  o  ~  
+(*  (0  ˛r_ p(/  	{¨  {¶  o  
+(  (0  	{¨  {¶  -r p+rπ p(G  rû p(+  
+-#rÿ p(+  
+-rÊ p(+  
+-+++	{¨  {¶  	|´  {B  {ë  oy  	{¨  {¶  o  ,*	˛ò  s|  
+(}  
+	˛ô  s|  
+(}  
++2	{¨  ˛ï  s|  
+(}  
+	{¨  ˛ñ  s|  
+(}  
+	{¨  {¶  o  }ô  (  ˛rÖ p(/  	{¨  {¶  (3  	{¨  {¶  o  	{¨  {¶  o  (  %   3r° ps  
+z˛rÀ p(/  	{¨  {¶   o  |í  (  (0  	{¨  {¶  o  |ê  (  (0  {ë  3{í  {ë  ˛˛+r p(/  }î  	{¨  {¶  o  ç  %¢%¢	{¨  {¶  o  (~  
+-r% ps  
+z	{¨  {•  oÇ  ,	{¨  {•  oÉ  +rG p(/  	{¨  {•  oÄ  ˛rk p(/  {ì  ,}ü  ›  u  -o  
+oÄ  
++rõ poÅ  
+(Ç  
+(&  
+}ù  u+  ˛}ó  {¶  o	  {ò  ,&{ô  -{¶  (d  ﬁ&r© p}ù  ﬁ ›Ç  {•  oà  {•  oÇ  }ï  {•  oÉ  }ñ  }†  ,oÉ  
+˛+,oÉ  
+˛+˛-+`}ú  {ú  ,rÁ p}ù  
+ç  %¢%¢%	-+	{°  ¢%	-+	{¢  ¢%{©  %-&+{§  ¢%{™  %-&+{§  ¢%-{©  %-&+{£  +¢%-{™  %-&+{£  +¢%-{ß  +¢%	-{®  +¢+>ö{¶  {ù  ˛(3  ﬁ&r p}ù  {¶  o	  ﬁ Xéi2∫‹*   Aî     ˚  f   a            ª  ∞   k             r     Ç           ﬂ   +  
+  ã         ◊	     Ô	          ﬂ   ∂  ï  Ç      .sÑ  
+Ä  *(  
+*V(  
+}T  }U  *(  
+*(  
+*(  
+*6(o  *0 ≠   )  0ç4  }u  (  
+}s  }t  }|  ˛}{  {{  ,oÖ  
+r= p(/  +-o  oÜ  
+(_  (0  nj˛rq p(/  o  oÜ  
+ (_  (0  nj˛rq p(/  *   0 û   *  {{  ,{|  ˛+r£ p(/  o   @  (  
+o  
+˛(0   o  (  (0  3-(H  ('  
++r€ p(/  }z  ﬁ&(3  ˛*      C Mê   0 k     {z  ,{z  o  
+˛+r˝ p(/  o  {z  
+ (  (0  rπ p(G  ﬁ&(3  ˛(3  (r  *     A P   ö{{  -o  {s  oá  
+}w  * 0 Ë   +  {u  (	  +
+ 4R2C(â  
+ (ä  
+(â  
+{v  X	}v  	 (ä  
+(â  
+ (ä  
+(â  
+ (ä  
+(ã  
+ (ä  
+(ã  
+  (ä  
+(ã  
+ ((ä  
+(ã  
+(x  o  så  
+{s  {u  {u  éioç  
+oé  
+oè  
+(ê  
+ﬁ
+,o"  
+‹	*   ™ 2‹ 
+    0   ,  (x  {u  éio  så  
+{s  {u  {u  éi	oç  
+oë  
+oí  
+(ì  
+
+ﬁ
+	,	o"  
+‹{u  (	  +{u  éi3?(?  
+(î  
+ 4R2C3-(ä  
+(?  
+(î  
+e3(ä  
+(?  
+(î  
+˛+r% p(/  (ä  
+(?  
+(î  
+{w  ,){s  oï  
+rO p(/  ,˛+ry p(/  *      1Q 
+    0	 e   -  	(s  
+-*	(t  {w  ,2+({u  (
+  +(?  
+(ó  
+j˛ry p(/  X02”˛*   0 v   .  {w  ,"{y  -{v  --+(X  
+0˛+r° p(/  ‡˛sò  
+
+ (ô  
+(ö  
+(	  +(?  
+(  +˛rÕ p(/  }y  *  0	 Ó  /  {w  ,{v  -{y  ,{x  ˛+rÔ p(/  }x  {y  (	  +
+(?  
+(ó  
+ (ä  
+(?  
+(ó  
+ (ä  
+(?  
+(ó  
+j(s  (t  3{u  (  +(?  
+(  ++r p(/  {u  (
+  +(?  
+(ó  
+j˛r? p(/  (ú  
+	s{  
+8o  8(a  -83{o   Ñ  ˛+rk p(/  ç4  o  (  (0  (	  +(?  
+(  +ró p(/  o  (  (0  (
+  +(?  
+(ó  
+  Ä j3ë-
+ë˛+r≈ p(/  ﬁ,o"  
+‹	s{  
+(;  	ﬁ&(3  ˛	*     Ï “æ      ”ﬂ  0 Q   0  -{  +{  
+(
+  
+˛r˚ p(/   –  jjYj~  
+ Ë  j[(  
+[(  
+(  
+i*   0
+ ï   1  {z  ,{z  o  
+˛+r p(/  o  sù  
+{z      (`  (0  ~  
+. (û  
+j˛˛+r9 p(/   (û  
+jj(u  rY p(/  *   0
+ >       
+..˛+rã p(/  jjjj
+˛(u  r≠ p(/  *  0
+ Ç   2  
+u  -uY  -u+  -oü  
+,oü  
+
+u  -/uY  -$u+  -uZ  -u(  -++
++++jo†  
+jjj(u  &ﬁ&ﬁ *      b ~   0
+ O       1éi0 .  ˛˛+r€ p(/  (j{  jjj(u  r p(/  (~  * 0
+ e         Ä j2!    Yj01 `É 0
+éi ˛+r/ p(/  (j{  jj(u  r[ p(/  éi(~  *   0 E   3  o  (x  så  
+
+{t  oç  
+oé  
+oè  
+(ê  
+ﬁ
+,o"  
+‹*       #: 
+    2{à  {≠  *2{à  {∞  *2{â  {≠  *2{à  {≥  *2{â  {≥  *   0 è     {Ñ  
+(	  
+{ã  ,{à  {¥  -{â  {¥  ˛+rç p(/  {à  oö  {â  oö  }ä  }ã  }å   8  }ç   .  }é  ﬁ
+,(  
+‹*    	 {Ñ 
+    0 é     {Ñ  
+(	  
+{å  ,V{û  3M{ã  -E{ä  ,={î  ,5{ï  ,-{ñ  ,%{ù  -{à  {¥  -{â  {¥  ˛+r≠ p(/  }ã  ﬁ
+,(  
+‹*     	 zÉ 
+    0 ≈   4  {Æ  X
+{Æ  X 8  . XU + ¨*  ˛˛r› p(/  {Ö  r˜ pc(V  
+“ú{Ö  Xr˜ p_bc`(V  
+“ú{Ö  X0=+r˜ p_bc`(V  
+“ú{Ö  X0=+r˜ p?_(V  
+“ú%{Æ  X}Æ  *   0 r   5  
++YXë{Ø  -}±  }Ø  +6{Ø  3}≤  }Ø  +{±  {≤  (Ü  }Ø  X
+2¢%{≠  X}≠  *  0 ‘     {Ñ  
+(	  
+{ä  ,›µ   }ä  {à  {Ø  ,D{à   8  {à  {±  {à  {Ø  .+{à  {≤  {à  {Ø  (Ü  {â  {Ø  ,D{â   .  {â  {±  {â  {Ø  .+{â  {≤  {â  {Ø  (Ü  ﬁ
+,(  
+‹*   	 ¿… 
+    0 à   6  o  så  
+
+o  oç  
+o°  
+oè  
+(ê  
+o  oÜ  
+(+  (0  nj˛rz p(/  oç  
+(å  ﬁ
+,o"  
+‹ﬁ	&o	  ˛*    fr 
+        ~~ 	  0 8   7  o  så  
+
+oç  
+(å  ﬁ
+,o"  
+‹ﬁ	&o	  ˛*    " 
+        .. 	  R(¢  
+(å  *   0 T  8  -{â  +{à  
+-    +     - .  + 8  -{á  +{Ü  	(  
+8’  {Ñ  (	  
+{ä  ,›Ÿ  X{≠  Y(3  
+-+{≠  1X	éi˛˛+r† p(/  o  }¥  ﬁ,(  
+‹ -((  
+(£  
+~  
+(  
+(  
+	+1	(  +o•  
+(¶  
+oí  
+(ì  
+
+	{Ñ  (	  
+{ä  ,›˙   2˛˛+rƒ p(/  {≠  Y1%{∞  X}∞  	(3  
+(á  --
+
+-	m3}≥  ›ë   
+-	s  
+z˛rÏ p(/  1r& ps  
+zﬁ,(  
+‹ﬁ*{Ñ  (	  
+}¥  ﬁ,(  
+‹‹X?"˛ˇˇr& ps  
+z&o	  ˛(  
+‹*Aî     d   k   œ             C  ≠               	                 ‹   "  ˛  *           Q   Ò  B  	        Q   ˙  K         0 m   4  ,+éi2%éi0ë{3éiYë}3éiYë
+˛+rP p(/  
++"ë 2ë~˛˛+rP p(/  X
+éiY2÷éiY*   0 ,   9  
++oV  
+{Ö  %X“úXoX  
+2‹*0 	  :  {Ñ  
+(	  
+{ä  ,{ã  ˛+rj p(/  {Ö  {é  {Ö   .  {â  {Æ  (ß  
+{Ö  {ç  {Ö   8  {à  {Æ  (ß  
+ 8  }ç   .  }é   @  (ç  , @  (ç  +rñ p(X  
+X,	r∫ p(X  
+X+X{à  {Æ  Xr‡ p(X  
+X{â  {Æ  X 8  0 .  0X{Ö  éi˛˛+r p(/  {Ö   8  {Ö  {à  {Æ  (ß  
+{Ö   .  {Ö  {â  {Æ  (ß  
+,{Ö  	(ß  
+	r∫ p(é  {Ö  (ß  
+Xrñ p(é  &{à  {Æ  Xr‡ p(é  &}ç  }é  ,r, p+r6 p(é  ﬁ
+,(  
+‹*   A     	   Û  ¸  
+       0 u       s  
+}Ñ   `É ç4  }Ö      ç4  }Ü    @  ç4  }á  sõ  }à  sõ  }â  }ã   8  }ç   .  }é  (  
+*(  
+*(  
+*(  
+*(  
+*í{•  {¶  {©  {£      oä  *í{•  {¶  {™  {£    @  oä  *(  
+*Ê{¨  {•  {¨  {¶  {¨  {ß  |´  {B      oâ  *Ê{¨  {•  {¨  {¶  {¨  {®  |´  {B    @  oâ  * 0 C   ;  %
+}∞  %
+}Ø  %
+}Æ  }≠  %}≤  }±  %}¥  }≥  *(  
+* BSJB         v4.0.30319     l   X$  #~  ƒ$     #Strings    ‰C  @  #US $^     #GUID   4^  ú  #Blob         Wù¢	
+   ˙3      \      ¥   õ   “  ß   6   	      ;                  *                 Ï      É∏ £∏ WP Â   k∏ K‹ <∏ ´ ∏ !'
+ 4' 4·  ô Î‹ Ü, %, ¬ ﬂ ˘ﬂ OR ÑR SR ﬂR ï£
+ úS
+ ≥S
+ /S Ka  ‹ ∂ Í	‹ #c
+ øS Ÿ ‹ ] ‹ ‘M “∏ d ∏ ôM I a Ï‹ ˙P ≠M ‹ 1‹ nô ˇ ¬ Ú‹ »‹ *‹ ›	ô ô Œ‹ ‹ ;‹ ~‹ ‹ ^· 	¬ Œ, ≈R ú‹ U ‹ Éﬂ uﬂ ºﬂ  R ;R FR vR 5R ‹ B‹ ≠R
+ wS ÊR
+ „S
+ ∂S Ù	R
+ 6S
+ √S Ñ, ^‹ 
+‹ Pe ò ‹
+ ëS  # N a ≈, —‹ r ‹ d‹           cñ   Å Ôñ      y ) i  ˝  y , i  2  y > i  [  y @ i  Ö  y D i    y H i  Ã  y J i  R  y L i  õ   P i  ˛   T j  ∆   V k  ‘  y Z l  û
+   f l  ˙   k m  …  y n n  c   r n  Y	   }   π   è ë  Œ   ° í  √   £ ì      • î  %    ´ ó  ï   ≠ ö ! ”
+p	! Ñs	! "v	 Èv	 “v	 ©	  •	  çs	 ìs	 ès	 âs	 ès	 ãs	 ÿs	 s	 — VÄÑy	SÄ◊s	QÄÈs	VÄ¥y	VÄÍy	QÄ®y	QÄóy	QÄäy	QÄñ|	QÄ|	QÄä
+|	QÄ@|	QÄ
+|	1 	QÄjy	QÄ≥|	QÄ	|	QÄá	|	QÄùs	QÄÔs	VÄŸs	QÄ|	QÄ6|	QÄQ|	 ¨s	 Ín  ¿s	 $s	  y	 Øy	 œy	 |	 |	 |	 |	 ◊|	 ﬁ|	 |	 G|	 ˇâ	 ˝â	 ¬ n  
+n  mn   n  ^
+å	 ¡n  ãn  √n  zs	 £s	 ∏|	 |	 ¡|	 ƒ|	 n  R¨ ˚|	 s	 ®|	 v|	 ”ê	 ¡|	 Éy	 ´y	 Íî	 ¨ # ∏ò	# Éy	 	v	 Éy	 ûy	 Üy	 G|	 
+|	 tn  :n  ·ú	  |	 ®n  V|	 í|	 ¡n  :n  1	n  y	 uy	 ∏y	 Òy	 ¨s	 g†	 Í†	 Í†	 ¡|	 |	 Ü|	 °|	QÄ≠s	! ~§	! —§	! _	î	 Às	 Ùv	 –v	 3î	 Y©	! .v	! Zs	QÄs	QÄDs	QÄ;s	QÄzs	QÄm	s	QÄe	s	QÄZy	! åp	& .
+î	& óî	! Ôî	! û≠	! ≠	 Ìv	 ˜v	 ·v	 s	 
+s	 zs	 |	 z  ∫  Òv	 Æv	 Fv	 ;v	 dv	 v	 ˇv	 v	 ã s	 Çs	 9y	 V
+±	 ´©	 i©	 b©	 #©	 $µ	 Ò©	 _	±	 ´ò	 ≥µ	 4µ	 —π	 ?π	 ÿΩ	 { ¡	 ®s	 ›s	 ds	 ms	 ^≈	 	≈	 Iv	 9v	P     ÉÏñ  X     Üá\ `     É©s l     Ü†»	 !    Ü 5s r!    Ü ›Œ	 Ä!    É ?	ö	 ê!    Å <
+÷	
+ <#    Ü ?  Ä#    É º  ‹#    É ôﬂ	 ($    Ü wﬂ	     Ä ë Ü„	     Ä ë CÔ	     Ä ë ª	Ù	     Ä ë ≠ 
+     Ä ë È
+#     Ä ë 5
+*     Ä ë Ü%
+-     Ä ë y0
+2     Ä ë C8
+5     Ä ë íF
+:     Ä ë Q
+>     Ä ë ó[
+B     Ä ë lh
+G     Ä ë Ωr
+K     Ä ë Xx
+L     Ä ë 0
+N     Ä ë EÜ
+P     Ä ë é
+R     Ä ë ∑î
+S     Ä ë !û
+V     Ä ë J´
+\     Ä ë ›∑
+a     Ä ë g√
+f     Ä ë œ
+m     Ä ë ‡„
+u     Ä ë ˜
+Ä     Ä ë /
+ä     Ä ë "é     Ä ë ö ï     Ä ë äñ     Ä ë j'ô     Ä ë æ/õ     Ä ë ¯8û t$    ñ ·
+B° Ô$    ë ÂI£ ˚$    ë ¯O• %    ñ W ¶  %    ë ‹Tß  &    ñ |
+bÆ d&    ë 5k± ú&    ë 	s≥  '    ë Í|∂ l'    ë ,Ö∏ ®'    ë ∏ç∫ <(    ñ °óΩ 8)    ñ M•ƒ x*    ë ≤∞… Ñ*    ë ™πÀ ,+    ñ è¬Œ F+    ñ èÕ” X+    ñ è⁄Ÿ ,    ñ ŸË‡ x,    ë u#‚ †,    ñ Ô„ ,    ñ l˘Á a-    ñ Ï o-    ñ b ê-    ë ¯Ú º-    ë  ı P.    ë ˚Ö˘ î.    ñ »*˚ x/    ñ £4ˇ ú0    ë ÖAÃ0    ë )JL1    ë ßU
+h2    ñ +_»5    ñ Bp    Ä ë bz    Ä ë ëö L6    ë <É¥6    ë eÔ	!Ã6    ë éä"x7    ë Jë$48    ñ vô&    Ä ë ¯°(    Ä ë <≠.    Ä ë ¿Ω6    Ä ë d√7∏9    ë Å»8 :    ë µÕ8‡:    ë ®
+ÿ;ê;    ñ 2ﬂ<    Ä ë N'B    Ä ë OD    Ä ë D˛K–=    ë ¡	Pp>    ë øRÏ?    ë UÏ@    ë u	&XHA    ë 9/[¸B    ñ ËAc∏M    ë¶TlƒM    Ü† lÃM    É†Xl‚M    Ü† nÍM    Ü† nÚM    Ü† n˙M    Ü†_nN    Ü†lrƒN    Ü *ÉwÄO    Ü Eç{P    Å >ç|0P    Å "ì}4Q    Å ﬁ†ÖTR    Ü ©â»R    Ü À íLS    Ü ∑∑ìdU    ë SæîƒU    Ü ^≈ñhV    Ü √–õ¥V    Ü ’◊ùTW    Ü $‡†∞W    Ü dÈ£$X    Å ™‡ßàX    Üëá™ïX    Ücá™¢X    ÜÄá™ØX    ÜBñ ™ºX    Ü7ñ ™ÃX    Ü  ™xY    Ü n
+Û™$Z    Å ˘´¯Z    Å π±x[    Ü ˆ ∂h\    Ü Ù∂]    É ìºx]    Ü ∏&¡ê]    Å 3
+1∆Ñ`    ë ≥AÕ a    Å 
+Hœ8a    Ü WN—lc    Ü† ”Ìc    Ü† ”ıc    Ü† ”˝c    Ü† ”d    Ü† ”d    É û  ”2d    É Ã  ”Wd    Ü† ”_d    É   ”ôd    É <  ”‘d    Ü å ”#e    Ü† ”   È   X ˛   Ï ì Ã  ≥   ≥   ì   Ã      ≥   R	   6   0   (
+   ı   å   M   ÿ
+     Ã     %   +   :	   &      ÿ         •   Ã   :	   H   A   Ã   ™   M   ÿ
+   √   P   È   √   k   Æ     6   0   »   »   √  Ç  ¡  ù  Õ   √   M   :	   +   √     w   +   √  |  w   +      √  :	   +   M       ì   á   √   ô   √  á   Æ   ì   0  ÷   ÷   0   %   §   #
+  î
+   ÷     È   +  ]   Æ   ı  w   +  ]      
+   w   æ   ˜   k   p   ı   ÷   «   ç     +  »  1   Õ   ¸   &   B   µ       M   N  	 Z  
+ €  ÿ   µ       ∫   ©   »   M   N   Z  	 € 
+ ÿ   Q   Æ   M   +   Q   M   æ   È   +   ﬂ   -   Q   ì   ô     ∆	  »   „   :	  È   ÷   ı  Ò   ´   ÷   È   4   2   ´   ´   6   0   (
+   Z å ı   ´   È ≥   ´   √   ´   √   6   ´   √   ´   √   ´   √ Z   ´   √   6   Z ı ! À	   ´   6   Œ   /   ‹   √   å   ´   ’   ≥   ´   6   ≥   !   µ   ´   6   ≥   !   µ  Œ   ´   6   ≥   !   µ     Œ   ´   6   Ì   ´   6   z Æ   ´   ’      Æ ≥   ´   ’    ≥      Æ   ´   √      ´   ÷   ~ ä   ´   ì   ´   N   r   ö   ´   »   r   ö  ÷   ´   Ï   ´   0   ÷   «   ´   /   ÷   ´   ¯   H   j         ¶   í   ´   &   Œ   /   {   #
+   M  ù   ù   1   °   c
+   1   ≠       ´      ´   {   Õ   ¸   &   
+   +  ÷   i   r  Ò   
+   Z   »   ÷   ç   ı   ı   ´   i   j   ˜   ´   l   &   H   o   ô   ∆	  »   7   	   Ö  r   0   »   œ        w   +  ]   ´   w   ´   :	   ª   ´   ì   —   ´   :	   ª   ´   i   µ   Ú   M   N  ÿ  ?   ´   l   _	   v
+   µ   Ú   Z   &  	 !   æ   Œ   ´   ~   —   p   ´   ~   —   p   p   ´   »   Ç   µ   ´   ´   ´      á   q         0   ≥   ´      Œ   ≥   ´    á q   0 Ù	 ≥   E   ´   ´   ≥   ´   v
+   ì   »   Ç   ´      ´   ,   *   ´      Æ   ´   í   Æ   
+   ´      Æ   —      Ç	   q   ´   0   Æ      Ç	      í   Æ   ´   Ï   B   ï   ≥   ,   ´   Ï   ï   ≥   ,   ´   ≠   ï   ≥   ,   ´   ≠   ˛   ï   ≥   ,   ∑      ^      Ì   v
+   ®	 †  †  †
+ ) † 9 † 1 † A† I† Qˇ# Iñ* Y† Q–. aZ< aÙ< i"L È † q3P y√W Å] ân a q i0z a Ñ iUà iç ô∫ñ ôÇ
+ ibö a bñ a ï ôPñ ô_Ñ ôß i Ç
+ ©ï © Y † 1 ¢] Å∂ Åxº π)À ¡‡ ‚ ©È Ô ÅjÅ∫…D…´Åœ Ÿ,q †4aZIaÙI—˚ OÅ 	UŸ∏]Å (eÅ Çm± † ·¢á·¸ãŸeq +öÈtü ß∂q3«â †ﬁë †„â ƒÈ”] ë ≥Ô± †ã± V4|áí9° p>vD!Èñ !rN° ÿñ ¢á¸ãÅv·1mŸùs ›}iÒ åÅÂí9óÅMáiÒ úπ † π Má9…
+´9π
+´π ∞π ﬂ π Ç
+ A	µâL iG
+ i…—iÍ·™È˘v˘·„È·ik"iPö ·¥(·Ì(¡ †M… † YÖf˘† a†l… ’yy≤
+Ä¡¨i%Ø¡†µÅÏi≈˘Y † I †˛ë†Ÿ L
+Ÿ ¿· 
+°Ú] È Ûá©¢] Ÿ ™ñ  †  ‰0±09±IÈt`π&n ]yπSÑ† {èŸÓïŸ ﬁ°!Á Ÿ‰ª$ ﬁ“, Á„πË±Ù
+ñ Èt¯π= †  yµ#È)â†sâ† âÈ \· f· €á¡ ˘á1≤	ïâŸªÈQ¡Ÿ‰—4 IÍ·  Y	  ë  [	  [	 ! Y	 D + H t L y P ~ T ’ X T \ É ` ﬁ	 d 9	 h >	 l C	 p H	 t M | R	 Ä ë	 Ñ ë	 à ñ å õ ê † î •	 ò ™	 ú Ø	 † ¥ »π Ùæ ¯√ ¸»  Õ æ “ ◊	 ±`	 µ[	 ¡Y	 ÒY	 e	 	e	 e	 ôY	 ≠Y	 ΩY	 ·Y	 -[	
+ 1g	
+ 5g	
+ 9g	
+ =g	 AY	 EY	' # ì.  b.  k.  ä@ + ë` + ë+ ë+ ë#+ ë  8      3 8 B a ü § ∞ ≈ Ÿ Ê ˆ >rvÅí“◊ˆ¸
+"TxÜ°πÿ›Û
+/:X_ô∫ >OßÚ<SX`ktx}èõÙ˙      V  ≠Z  ï^  g^  Ñ^  FV  ;V             Ä 	  Å   Ç   É  ’‚»#Ø%À‹„E Ü @ C @ ª	 E! ≠ E# Ü @% 5 @' Ü @) y @+ C E- í @/  1 ó E3 l @5 Ω @7 X @9 0 @; E @=  @? ∑ @A ! @C J @E › @G g @I  EK ‡ EM  @O / @Q "  S  @U ä @W j EY æ @[ ¯ E° b £ ë EØ ¯ @± < @≥ ¿ @µ d @ø N @¡ O  √ D Ä                t  	           s    	           "S    	           "¬    	           "Ë    	           "R              	  
+                                  -  3  Q ’ } ’ - ≈« ≈- ß- Ù’ -’ 7’ I’      <>c__DisplayClass131_0 <Launch>b__0 <>c__DisplayClass131_1 <Launch>b__1 ValueTask`1 ReadOnlySpan`1 TaskAwaiter`1 Memory`1 CS$<>8__locals1 StopWin32 ToUInt32 <Launch>b__2 ConditionalWeakTable`2 Reserved2 <Launch>b__3 Func`3 ToUInt64 ToInt64 ReadInt16 get_SHA256 <Module> SA CREATE_SUSPENDED FILETIME System.IO CREATE_UNICODE_ENVIRONMENT CREATE_NO_WINDOW CredReadW GetFinalPathNameByHandleW CreateFileW QueryFullProcessImageNameW CreateNamedPipeW LookupPrivilegeValueW CredentialW CreateProcessWithLogonW LogonUserW CreateProcessW X Y fixtureSha sha sa AppendData HashData MatchMetadata ValidateCredentialMetadata EmptyMetadata System.Private.CoreLib IsProcessInJob job MaxProviderBlob Magic CredentialTypeGeneric JournalObjectBasic maySync ReadAsync WriteAsync WaitForConnectionAsync Alloc expectedId evidenceId FileId expectedJournalId masterId GetNamedPipeServerProcessId GetNamedPipeClientProcessId PublishedSd publishedSd StageSd stageSd supervisorRead ResumeThread thread payload Add Encoded Need Published ReadNamed named BirthConfirmed StopKnownUnresumed pinned returned overlapped shared desired get_IsClosed used get_IsAllocated expectedCreated created elevated ReadConnected expected get_IsCompleted Exited exited granted journalAttempted started workAborted requested ResumeIssued StopIssued received Reserved Allowed allowed Borrowed expectedPid approvedPid expectedSupervisorPid supervisorPid expectedSid CustodianSid OrdinarySid Tid SetHandleAsInvalid get_IsInvalid pid Luid <CredentialObservedPersistence>k__BackingField cmd kind Second WriteRecord NewRecord password sd Describe GenericAce QualifiedAce CommonAce Slice Evidence evidence IdentityReference get_CredentialObservedPersistence set_CredentialObservedPersistence sequence CancellationTokenSource source get_NativeErrorCode ExitCode set_ReadMode pipeMode openMode PipeTransmissionMode get_Unicode ZeroFreeGlobalAllocUnicode SecureStringToGlobalAllocUnicode mode CredFree expectedImage DesktopImage image message CredentialStage Privilege Charge Invoke IDisposable reusable GCHandle sourceHandle SafeHandle SafeFileHandle get_SafePipeHandle CloseHandle DuplicateHandle DangerousGetHandle targetHandle handle ReadFile PinFile NtQueryInformationFile file IsInRole WindowsBuiltInRole Title AddAccessRule PipeAccessRule get_Name ImageName get_MachineName CheckName HashAlgorithmName UserName name ChargeControlFrame controlFrame frame ErrLane OutLane OrdinaryLane lane CredentialPersistLocalMachine TailDeadline get_None CreatePipe pipe verifyNameAndType GCHandleType ValueType AccessControlType logonType objectType GetType type share Wire ReadCore ChargeCore PtrToStructure Capture Base ignoreCase Release phase Close Dispose NoReparse duplicate DescriptorCandidate Create IsHighSurrogate IsLowSurrogate template RequireImpersonate get_IsMessageComplete GenericWrite write Note UpdateProcThreadAttribute CompilerGeneratedAttribute DebuggableAttribute RefSafetyRulesAttribute CompilationRelaxationsAttribute RuntimeCompatibilityAttribute Execute WriteByte get_Value TryGetValue value Native Freeze Reserved2Size XSize YSize get_Size BlobSize Resize SizeOf get_ErrEof get_OutEof System.Threading Encoding Staging staging Remaining FileMapping mapping SecureString ToString GetString FromHexString ToHexString Substring RequireMissing Launch errScratch Stopwatch High CreateHash IncrementalHash Finish Flush Math path ErrWidth OutWidth get_Length probeLength GetSecurityDescriptorLength get_StderrLength get_StdoutLength get_BinaryLength length StartsWith StringToHGlobalUni pi si ReceiveAck get_IsCallback PrivilegeCheck AccessCheck IoStatusBlock singleLink chunk ok StartWork AbortWork AsTask mask AllocHGlobal FreeHGlobal Marshal ReadAdmissionCredential CopyCredential credential final Terminal AcceptSharedJournal BindApprovedJournal System.Security.Principal WindowsPrincipal Literal SequenceEqual GenericAcl PublishAcl NamedPipeServerStreamAcl RawAcl get_DiscretionaryAcl dacl sacl Sddl sddl System.ComponentModel Channel kernel level SendTail tail FileAll WaitAll advapi32.dll kernel32.dll ntdll.dll CC02RunnerNativeV25MessageStdout.dll Fill ReadControl SendControl preboundControl ConfigureRunControl System.Security.AccessControl verifyControl control FileStream PipeStream NamedPipeServerStream OpenAsStream NamedPipeClientStream stream System system Claim GetSddlForm GetBinaryForm StdIn ReadInt32LittleEndian WriteInt32LittleEndian ReadInt64LittleEndian WriteInt64LittleEndian custodian AsSpan get_Token IdentificationToken CancellationToken WriterToken OpenProcessToken OrdinaryToken token Open LastWritten frozen Min Win domain Begin CredentialPersistSession admission location SetHandleInformation GetTokenInformation Action System.Reflection PipeDirection SetAccessRuleProtection set_Position disposition Win32Exception IOException OperationCanceledException InvalidOperationException get_InnerException TimeoutException exception reason StringComparison Run MemberInfo ProcessInfo SetSecurityInfo info io Zero readCap ownership GetTimestamp BindOrdinaryDesktop stop EnterPreResumeCleanup preResumeCleanup get_Group set_Group group Startup Clear AppendChar member Header Reader provider StringBuilder SyncFolder PinFolder Render Offer Buffer buffer get_AceQualifier SecurityIdentifier CC02SyntheticRunner get_Owner set_Owner owner get_User user TaskAwaiter GetAwaiter OpenPipeWriter writer Enter StatusOrPointer BitConverter GetLastWin32Error namedError error VerifyRunSupervisor supervisor FinishLocator creator Separator AceEnumerator GetEnumerator .ctor .cctor Monitor ChildDescriptor GenericSecurityDescriptor RawSecurityDescriptor descriptor StdErr stderr StructureToPtr UIntPtr WriteIntPtr ptr Attr Alias BackupSemantics System.Diagnostics get_StdoutDataReads childReads PendingReads TailReads System.Runtime.InteropServices System.Runtime.CompilerServices maxInstances DebuggingModes runControlMessages privileges syncFolderIdentities Microsoft.Win32.SafeHandles GetProcessTimes System.IO.Pipes System.Runtime.InteropServices.ComTypes TailWrites FileReadAttributes threadAttributes processAttributes attributes ControlFrameBytes AdmissionWorkControlBytes inputBytes outputBytes bytes BinaryPrimitives get_ControlFlags logonFlags flags ControlMillis System.Threading.Tasks Equals DaclCalls TailCalls calls ms MemoryExtensions AccessControlSections PipeOptions options XChars YChars get_Chars MaxPasswordChars chars FlushFileBuffers GrantedAccess FileAccess access sourceProcess GetExitCodeProcess TerminateProcess OriginalProcess OpenProcess targetProcess process ObjectFacts ReleasedRights PipeAccessRights rights Endpoints Starts previous System.Security.Principal.Windows errAt outAt Concat AddrOfPinnedObject WaitForSingleObject NtQueryObject PrivSet Alphabet Budget CredentialTarget target GetHashAndReset offset PreResumeWait op_Implicit limit Commit Inherit inherit Exit Fault get_HResult GetResult result TokenInt ToUpperInvariant ToLowerInvariant Client SelectRecipient Comment Environment environment ordinaryParent parent get_Current get_Count HandleCount AttributeCount PointerCount count Root PhaseReceipt AclReceipt receipt SharedJournalStart start Convert AdmissionReport digest DeleteProcThreadAttributeList InitializeProcThreadAttributeList list Persist First TimedOut StdOut CC02RunnerNativeV25MessageStdout isStdout stdout timeout input namedOutput OpenCustodyOutput output MoveNext System.Text text argv raw Low Show GetFileInformationByHandleEx DuplicateTokenEx StartupEx CreatePrivateObjectSecurityEx Max max ShaPrefix WriteRecordPrefix Array CredentialPersistencePolicy Frequency HashBody ObjectBody key System.Security.Cryptography MakeReadOnly get_AdmissionOnly admissionOnly BlockCopy CheckPrimary System.Buffers.Binary CreateOrdinary ordinary AsMemory directory Carry op_Equality op_Inequality HandleInheritability authority System.Security PipeSecurity DestroyPrivateObjectSecurity GetKernelObjectSecurity security FolderIdentity WindowsIdentity z   -C L O C K _ A L R E A D Y _ A D M I T T E D  'W O R K _ P R E F I X _ S T O P P E D  %A D M I S S I O N _ D E A D L I N E  #O U T E R _ T A I L _ B U D G E T  #O U T E R _ W O R K _ B U D G E T  1P R E _ R E S U M E _ C L E A N U P _ S C O P E  /P R E _ R E S U M E _ C L E A N U P _ L A T E  W O R K _ T I M E O U T  -S e I m p e r s o n a t e P r i v i l e g e  =I M P E R S O N A T E _ P R I V I L E G E _ D I S A B L E D  	\ \ ? \  H A N D L E _ P A T H  !D E S C R I P T O R _ B O U N D  9F I L E _ A L L _ I N F O R M A T I O N _ U N K N O W N  ;F I L E _ A L L _ I N F O R M A T I O N _ U N U S A B L E  -O B J E C T _ K I N D _ O R _ R E P A R S E  7F I L E _ L I N K _ O R _ D E L E T E _ P E N D I N G  C : \  #F O L D E R _ I D _ O R _ D A C L  7D I R E C T O R Y _ V O L U M E _ N A M E _ S C O P E  ;F O L D E R _ V O L U M E _ N A M E _ I D _ O R _ D A C L  S H O R T _ R E A D  P I N N E D _ L E N G T H  )P I N N E D _ F I L E _ I D _ S C O P E  P I N N E D _ D I G E S T  )P R E P A R E D _ N A M E _ I N _ U S E  )R E C O R D _ P R E F I X _ L E N G T H  #R E C O R D _ F L U S H _ L A T E  'P R I M A R Y _ T O K E N _ S C O P E  3A P P R O V E D _ O R D I N A R Y _ P R O C E S S  [S - 1 - 5 - 2 1 - 3 9 9 9 7 9 1 7 2 5 - 3 0 0 4 7 8 9 6 2 9 - 8 4 4 0 0 9 9 6 5 - 1 0 0 1 /C : \ W i n d o w s \ e x p l o r e r . e x e  -O R D I N A R Y _ D E S K T O P _ I M A G E  3O R D I N A R Y _ D E S K T O P _ I D E N T I T Y  )O R D I N A R Y _ D E S K T O P _ J O B  +P U B L I S H E D _ D A C L _ D O M A I N  /P U B L I S H E D _ R E A D _ R E Q U I R E D  5P U B L I S H E D _ M U T A T I O N _ G R A N T E D  CW R I T E R _ E X I T _ A N D _ B O T H _ E O F _ R E Q U I R E D  /D A C L _ A L R E A D Y _ D I S P A T C H E D  C : \ P r o g r a m D a t a \ G 2 - C C 0 2 - S l o t Q u a l i f i c a t i o n - V 1 \ p u b l i s h e d \ S Y N _ A . r a w P R E S E A L _ O B J E C T  P R E S E A L _ F I X T U R E  S T A G I N G _ E X P O S E D  Å+D : P ( A ; ; F A ; ; ; S Y ) ( A ; ; F A ; ; ; B A ) ( A ; ; R C ; ; ; O W ) ( A ; ; F R ; ; ; S - 1 - 5 - 2 1 - 3 9 9 9 7 9 1 7 2 5 - 3 0 0 4 7 8 9 6 2 9 - 8 4 4 0 0 9 9 6 5 - 1 0 0 1 ) ( A ; ; F R ; ; ; S - 1 - 5 - 2 1 - 3 9 9 9 7 9 1 7 2 5 - 3 0 0 4 7 8 9 6 2 9 - 8 4 4 0 0 9 9 6 5 - 1 0 0 8 ) 'P O S T S E A L _ I D _ O R _ D A C L  !P O S T S E A L _ F I X T U R E  S Y N C _ F O L D E R _ P I N  'C R E D E N T I A L _ E N C O D I N G  7C R E D E N T I A L _ G E N E R I C _ R E Q U I R E D  EC R E D E N T I A L _ P E R S I S T E N C E _ U N S U P P O R T E D  3C R E D E N T I A L _ E X T R A _ M E T A D A T A  ?G 2 / C C 0 2 / D e s c r i p t o r / G 2 C C 0 2 S l o t V 1  5C R E D E N T I A L _ T A R G E T _ M I S M A T C H  \ G 2 C C 0 2 S l o t V 1  1C R E D E N T I A L _ U S E R _ M I S M A T C H  /C R E D E N T I A L _ T A R G E T _ S C O P E  /C R E D E N T I A L _ I T E M _ M I S S I N G  7C A N D I D A T E _ D E S C R I P T O R _ L E N G T H  #I N V A L I D _ C A N D I D A T E  %C A N D I D A T E _ S D D L _ C A P  1L O G O N _ C O M M I T _ A C K _ U N K N O W N  G 2 C C 0 2 S l o t V 1  [S - 1 - 5 - 2 1 - 3 9 9 9 7 9 1 7 2 5 - 3 0 0 4 7 8 9 6 2 9 - 8 4 4 0 0 9 9 6 5 - 1 0 0 8 1S T A G I N G _ C A N D I D A T E _ A C C E S S  -C L A I M _ C A N D I D A T E _ A C C E S S  7C A N D I D A T E _ P I N S _ N O T _ D I S T I N C T  7D : P ( A ; ; G A ; ; ; S Y ) ( A ; ; G A ; ; ; B A )  \ \ . \ p i p e \  !S T O P _ O W N E R _ S C O P E  /P R E _ R E S U M E _ S T O P _ U N K N O W N  9P R E _ R E S U M E _ T E R M I N A L _ I D E N T I T Y  1O R D I N A R Y _ P A R E N T _ R E Q U I R E D  /O R D I N A R Y _ A T T R I B U T E _ S I Z E  WC : \ P r o g r a m D a t a \ G 2 - C C 0 2 - S l o t Q u a l i f i c a t i o n - V 1 O b s e r v e r B e f o r e  O b s e r v e r A f t e r  W r i t e r  R e c o v e r y  P H A S E _ S C O P E  sC : \ W i n d o w s \ S y s t e m 3 2 \ W i n d o w s P o w e r S h e l l \ v 1 . 0 \ p o w e r s h e l l . e x e  %E X A C T _ L A U N C H _ S C O P E  !P H A S E _ C A P T U R E _ I D  c c 0 2 - s l o t - - - 1 - 2 Å7P A T H = C : \ W i n d o w s \ S y s t e m 3 2 ; C : \ W i n d o w s   P S M o d u l e P a t h = C : \ W i n d o w s \ S y s t e m 3 2 \ W i n d o w s P o w e r S h e l l \ v 1 . 0 \ M o d u l e s   S y s t e m D r i v e = C :   S y s t e m R o o t = C : \ W i n d o w s   W I N D I R = C : \ W i n d o w s    B I R T H _ H A N D L E S  B I R T H _ S C O P E  %O R D I N A R Y _ P H A S E _ J O B  S U S P E N D _ S T A T E  )P R O C E S S _ W A I T _ T I M E O U T  5P R O C E S S _ W A I T _ N O T _ C O N F I R M E D  #T E R M I N A L _ I D E N T I T Y  !P I P E _ E O F _ T I M E O U T  #B O T H _ E O F _ R E Q U I R E D  /S T D O U T _ M E S S A G E _ B O U N D A R Y  W I N 3 2 _  =P R E _ R E S U M E _ C U S T O D Y _ U N C O N F I R M E D  -P I P E _ O W N E R S H I P _ U N K N O W N  'C L E A N U P _ U N C O N F I R M E D  3E V I D E N C E _ P R E B O U N D _ C O N T R O L  1E V I D E N C E _ S E R V E R _ I D E N T I T Y  7E V I D E N C E _ P R E B O U N D _ R E C I P I E N T  !R E C I P I E N T _ O R I G I N  'R E C I P I E N T _ N O T _ B O U N D  )E V I D E N C E _ A C K _ U N K N O W N  )E V I D E N C E _ A C K _ M E S S A G E  'E V I D E N C E _ A C K _ F I E L D S  +S H A R E D _ I D E N T I T Y _ O R D E R  !S H A R E D _ M A S T E R _ I D  )S H A R E D _ J O U R N A L _ O R D E R  %S H A R E D _ J O U R N A L _ A C K  +S H A R E D _ J O U R N A L _ H A N D L E  +S H A R E D _ J O U R N A L _ A C C E S S  -S H A R E D _ J O U R N A L _ F I L E _ I D  5S H A R E D _ J O U R N A L _ R E S E R V A T I O N  #E V I D E N C E _ D E A D L I N E  N O _ R E C I P I E N T  T R A N S F E R _ H A N D L E  1R E C I P I E N T _ R E F U S E D _ H A N D L E  !C R E D E N T I A L _ S T A G E  -C R E D E N T I A L _ A C K _ U N K N O W N  'I N L I N E _ R E P O R T _ B O U N D  +R E C E I V E R _ R O O M _ U N K N O W N  +J O U R N A L _ L O C A T O R _ B O U N D  1J O U R N A L _ L O C A T O R _ R E J E C T E D  F R A M E _ O W N E R S H I P  /F R A M E _ R E U S E _ U N C O N F I R M E D  E N C O D I N G _ C A P  ÄÅA B C D E F G H I J K L M N O P Q R S T U V W X Y Z a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 + /  %C A P T U R E _ P E E R _ B I R T H  #P I P E _ B O R R O W _ R A N G E  'P I P E _ R E C E I P T _ L E N G T H  9Z E R O _ B Y T E _ S U C C E S S _ I S _ N O T _ E O F  )C H A N N E L _ P R E F I X _ L I M I T  A S C I I _ H E A D E R  +F R A M E _ F R O Z E N _ R E Q U I R E D  #, " s t d o u t B a s e 6 4 " : "  %, " U n s e a l e d P r e f i x " :  %" , " s t d e r r B a s e 6 4 " : "  %F R A M E _ M E T A D A T A _ C A P  	" } } 
+  " } 
+    |˝ÓŸ˘M§f¶˚¬qå     
+ 
+   
+ 
+ 
+
+
+	(,,      1%% 1Ä… 
+       % 	-	  ÄŸ		 
+$	  0	 
+%0%  ÄŸ  ÄÂ  !%4  	 %=
+A   ÄÈ AÄÈ    
+%909%   	%9 Äâ  Äâ Ä˘ Äâ 
+ Ä˘EI  E  Ä˝ Å-%%
+
+
+
+%%
+
+
+
+% 		 	M 		QU   M  Q  Å	 ÅÅ  Å%9%%010Y	8  Å 
+4      	]]    <]]
+<   1 	 Y	 Ä˝Ä˝ Å%%%%YDD ] Ä˝
+%%%X1)%a\
+ Å))	
+
+
+ei  ÅÅ5Å9 Å1 
+aÅ)iÅAeÅEÅ5
+  	1`TX%%%mmd
+
+	qu55 
+    mÅI m  ÅM		
+ÄÖÄÅ    )
+%
+
+
+
+% iÄâÄçÄëÄâ  
+ Äâ
+ Äâ 
+ Äâ
+  Äô mÄô  ÄëÄâÄçÄï ÅaÄôÅa	  Äï Äï   	 Ä˘Äâ  	 
+Ä˘
+Äâ  Äâ Ä˘ 
+Äâ
+%%H9
+
+  
+q  qÄçÄë	Äç	Äë mÄôÄç  Äôh1ÄùÄï Åm   ÄùÅmÄôÄù	  Åa 	 Ä›Ä›|ÏÖ◊æßyé∞?_’
+:HS E S S I O N _ O R _ L O C A L _ M A C H I N E _ S A M E _ W O R K E R 0      VC : \ P r o g r a m D a t a \ G 2 - C C 0 2 - S l o t Q u a l i f i c a t i o n - V 1 ~C : \ P r o g r a m D a t a \ G 2 - C C 0 2 - S l o t Q u a l i f i c a t i o n - V 1 \ p u b l i s h e d \ S Y N _ A . r a w .C : \ W i n d o w s \ e x p l o r e r . e x e ZS - 1 - 5 - 2 1 - 3 9 9 9 7 9 1 7 2 5 - 3 0 0 4 7 8 9 6 2 9 - 8 4 4 0 0 9 9 6 5 - 1 0 0 1 ZS - 1 - 5 - 2 1 - 3 9 9 9 7 9 1 7 2 5 - 3 0 0 4 7 8 9 6 2 9 - 8 4 4 0 0 9 9 6 5 - 1 0 0 8 Ä                @>G 2 / C C 0 2 / D e s c r i p t o r / G 2 C C 0 2 S l o t V 1        
+  ˇ   Ä          4R2C8  ¨*  XU     .  ÄÄA B C D E F G H I J K L M N O P Q R S T U V W X Y Z a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 + /                 		!%4(}@ÄÅ%hPa\`     	 %				  %%	 )						 %				 %		
+ %	 %	 %
+
+
+
+
+ %	-	 %	 %$		 	%-		 	% %	 	%	 %	 %	 %	% %	% % %			 	%	 %	 		 	-	 
+-	 
+  % )	 (	 ,    %			 5 	% % % %	 % 0%
+ % 9%= 9
+ 9 9 9 	 9 9
+ 9  %	 %	 %
+ %
+% %%
+ %		 % 8T%%	 % 		  ] < ] % 	%   	   
+ %% @ DL]%%% %%		 %H X \	 %T a %-	 	TLP%]    ÄÅÄÅ ÄÅÄÅÄÖÄÅ	 %
+  
+
+
+
+  	
+
+
+
+ 9 
+ %
+  q 	 
+ T
+ h
+ h a
+ a
+ % %aÄô   ( ( 
+(         TWrapNonExceptionThrows                                       @“          Z“                          L“            _CorDllMain mscoree.dll     ˇ%                                                                                                                                                                                                                                                                                                                                                                                                                    –     l2                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      $ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$work=[long]'@@WORK_DEADLINE@@'
+$expectedSupervisor=[int]'@@SUPERVISOR_PID@@'
+if ([Environment]::ProcessPath -cne '@@WORKER_IMAGE@@' -or [Diagnostics.Stopwatch]::GetTimestamp() -ge $work) {
+    throw 'SOURCE_BOOT_HOST_OR_DEADLINE'
+}
+$bootPipes=[Collections.Generic.List[IO.Pipes.NamedPipeClientStream]]::new()
+try {
+    foreach ($entry in @(@('raw',[IO.Pipes.PipeDirection]::Out),@('ctl',[IO.Pipes.PipeDirection]::InOut))) {
+        $left=$work-[Diagnostics.Stopwatch]::GetTimestamp()
+        if ($left -le 0) {throw 'SOURCE_BOOT_CONNECT_LATE'}
+        $pipe=[IO.Pipes.NamedPipeClientStream]::new('.','cc02-slot-@@EVIDENCE_ID@@-'+$entry[0],$entry[1],
+            [IO.Pipes.PipeOptions]::Asynchronous,[Security.Principal.TokenImpersonationLevel]::Identification)
+        $bootPipes.Add($pipe)
+        $pipe.Connect([int][Math]::Min(2000,[Math]::Max(1,[Math]::Floor(1000.0*$left/[Diagnostics.Stopwatch]::Frequency))))
+    }
+    $first=$bootPipes[0]
+    $bootPipes[0]=$bootPipes[1]
+    $bootPipes[1]=$first
+    $first=$null
+    $control=$bootPipes[0]
+    $control.ReadMode=[IO.Pipes.PipeTransmissionMode]::Message
+    $length=9216
+    $packet=[byte[]]::new($length+8)
+    $left=$work-[Diagnostics.Stopwatch]::GetTimestamp()
+    if ($left -le 0) {throw 'SOURCE_BOOT_READ_LATE'}
+    $stop=[Threading.CancellationTokenSource]::new([int][Math]::Min(2000,[Math]::Max(1,[Math]::Floor(1000.0*$left/[Diagnostics.Stopwatch]::Frequency))))
+    try {
+        $got=$control.ReadAsync($packet,0,$packet.Length,$stop.Token).GetAwaiter().GetResult()
+        if ($got -ne $packet.Length -or !$control.IsMessageComplete) {throw 'SOURCE_BOOT_MESSAGE_BOUNDARY'}
+    } finally {$stop.Dispose()}
+    if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $work) {throw 'SOURCE_BOOT_FRAME_LATE'}
+    $binder=[byte[]]::new($length)
+    [Buffer]::BlockCopy($packet,0,$binder,0,$length)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($binder)).ToLowerInvariant() -cne
+        '0103223ee4465b93803fbd6d233d8c523501b1ddc7e34ae5f22dd9d5b4fcde7b') {throw 'SOURCE_BOOT_BINDER_SHA'}
+    $null=[Reflection.Assembly]::Load($binder)
+    $binder=$null
+    $offer=[IO.MemoryStream]::new($packet,$length,8,$false)
+    try {
+        $picked=[CC02ShortSourceBinderV3]::Read($control,$expectedSupervisor,$offer,'@@FILE_ID@@','@@CATALOG_SHA@@',
+            '@@SCOPE_SHA@@','@@RUNNER_SHA@@','@@NATIVE_SHA@@')
+    } finally {$offer.Dispose();$offer=$null;$packet=$null}
+    if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $work) {throw 'SOURCE_BOOT_MEMBERS_LATE'}
+} catch {
+    foreach ($pipe in $bootPipes) {$pipe.Dispose()}
+    $bootPipes.Clear()
+    throw
+}
+MZê       ˇˇ  ∏       @                                   Ä   ∫ ¥	Õ!∏LÕ!This program cannot be run in DOS mode.
+$       PE  L dB´Ù        ‡ " 0            >?       @                           `          @Ö                           Ï>  O                            @     –>                                                               H           .text   X                            `.reloc      @      "              @  B                                                         ?      H     (  ƒ                                                         2	  s  
+*.-s  
+z*   0 9     E      
+      +     
++  Ä  
++    
++r  ps  
+z*"(ZX*: (	  
+(
+  
+*> (  
+(  
+*ûéio  (  
+j(  
+éi˛r  p(  *   0 ¨    éi3éi˛+r3  p(  
++}	ö	ö,"é,éi	(  0-+éi ˛+r[  p(  éiX
+ x? ˛˛rÉ  p(  (  
+(  
+(  
+(  
+rµ  p(  	X	?|ˇˇˇo  (  
+j˛r€  p(    @ ç  (  (  
+(  
+(  
+(  (  
+  Ä (   à   +Z(  (  
+  @  X(  (  
+Xöéi(  öXo  
+öo  
+öéiXX2° à   (  +(  
+(  
+éio  (  
+  @  j(  
+%{  X}  (  
+*0 D     -˛  +(  
+s  
+
+Z (  
+˛ (  
+_-r ps  
+z(  
+*0 =    1(  
+.o   
+-rO ps  
+zo!  
+-rÉ ps  
+zs  
+o  o"  
+(  ,.rO ps  
+z(   (   (   (   (  ‡˛s#  
+o$  
+(  
+(%  
+%j0rΩ ps  
+zs&  
+s'  
+	s  	o(  
+s'  
+
+	(  	(  	(  s  ﬁ
+,
+o)  
+‹,o)  
+‹*      È 9"     Œ `.    ≤o  %(  
+(  
+(  
+(  
+-rÂ ps  
+z*Æ{  X}  {  X}  {  X}  *Æ{  X}  {  X}  {  X}  *(*  
+*   0 Ë    (*  
+,éi3-+éi ˛+r p(  8o   8(  -83{   Å  ˛+rC p(  ç  éio  éi(  -(+  
+s,  
+z(  
+(  
+(  
+rm p(  o  (  
+  Ä j˛rã p(   à   ç  }  {    @  (	  {  (  
+(  
+(  
+(  
+r√ p(  {  (  +(  (  +,/{  (  
+(  3{  (  
+(    Ä ˛+rÔ p(   à@  +o(  {  (  
+(  {  (  
+X(  	3!1(  0  Ä Y˛˛+r p(  	XX2å}  *0 v     (  &(  
+{  (  
+X(  ç  {  {  (  
+(  (	  (  
+(  
+{  X (  +(  
+(  
+rG p(  *  0 ^     s  
+}  }   (*  
+}  }  }  {  }  {  }  ˛  s.  
+}  *(*  
+*n{  3{   3o!  
+**  BSJB         v4.0.30319     l   Ä  #~  Ï  P  #Strings    <  t  #US ∞     #GUID   ¿    #Blob         Wù¢=	
+   ˙3      #             :   .                                                        ﬁ >ﬁ Ú¨ ˛   ﬁ 1Ä I Ä V Q Ä èÄ üÄ
+ i > Ä
+ j) y* ó Ä ◊ﬁ * Ä b# „* û ˙ µ˙ \Ä ÙÄ §Ä îÄ ÆÄ sÄ
+ _) •Ä Kø ?Ä “ø ÙÒ    ¡       Ä "      Å     	          	    D  ) 
+   n      é  -    °      ˚       •   -          SÄòÔSÄ§ÔQÄíÔQÄÌÔQÄ9ÔQÄDÔQÄ›ÔQÄ?Ú3È ı4ÔVÄê˘VÄ`˘VÄz˘ ÉÔ Ô ôÔ Ô ¬Ô 9Ú ’Ú Ú ãÚ! 1˝! R& ì& `& z& çÔ& ¸Ô& I W ÔP     ëÑ     Ä ë *     Ä ë Ã( ]     ë Ï2
+ l     ë á8 ±     ë @8 ∫     ë 8= …     ë <G Ÿ     ë  R !    ì Ò]     Ä ë ºl º"    ë 8t #    ñ ÿ{ t$    ë @ä' °$    É ÿ + Õ$    É — , ˘$    Üü - %    Éüó- ¯&    É ÿ£1 |'    Éü¨3 Ê'    Üü 9 Ó'    É  ª9    ƒ   &  ;   à  ˆ   ƒ   &  ﬁ   à   Í   t   K   K   Y      Y      n   t   ⁄   l   G   t   ⁄   Õ      ã  "   È   \   W   å   Q   ß   O   <   Z   E   ©   t   K   ∂   ƒ   ƒ   t   1   ö   õ   t   K   ô   g   Å   t   W      ±   "	 ü  ü  ü
+ ) ü â ü  ü ë ü ô ü  +& ° î0  +? ° ™I  NS © ÿ_ ± d~  NÖ π së © ºü  4• … 4Ø — ◊∂  N… ± dÿ © —‚ © ∆Ó Ÿ ± ü Z a· çÈ ÆDÒ Ò ªÒ eH ü y M° ¡V˘ ü_A üdxj	© 1 ü zDü — „{$ ü†  ∏  Ω  ¬  «  Ã  —  ÷	   € , ‡ 0 Â 4 Í' # ˚.   .  ”.  ÚÉ + Âc+ Â  8     	   
+ " k Ù !nåí    à¬   ? 9 ó  * @ Ã @ º H?  	 Ä                X   	           ¶m    	           Ø)    	           Ø˙            	  
+   	 + ≈ [ ≈    <>c__DisplayClass6_0 <.ctor>b__0 CC02JournalSourceEnvelopeV1 Nullable`1 ReadOnlySpan`1 CC02_FOUR_PHASE_SHORT_SOURCE_BINDER_V3 CC02ShortSourceBinderV3 Func`3 SHA256 __StaticArrayInitTypeSize=9 <Module> <PrivateImplementationDetails> 0B7EC11614B9C8EE09727A2FD1FD2422BC26287818622F90DE6AD6C754A7D36A System.IO value__ scopeSha nativeSha catalogSha runnerSha HashData System.Private.CoreLib get_Magic ObjectBasic expectFileId fileId get_ProcessId GetNamedPipeServerProcessId Read MaximumPayload Need Seed used Selected get_IsConnected supervisorPid pid kind Slice source Decode IDisposable SafeHandle SafeFileHandle get_SafePipeHandle DangerousGetHandle pipe RunScope scope ValueType Dispose candidate get_IsMessageComplete Write CompilerGeneratedAttribute DebuggableAttribute RefSafetyRulesAttribute CompilationRelaxationsAttribute RuntimeCompatibilityAttribute Byte get_HasValue value issue Native native size FromHexString expectCatalog catalog get_Length GetLength FlushToDisk Marshal original SequenceEqual System.ComponentModel kernel32.dll CC02_FOUR_PHASE_SHORT_SOURCE_BINDER_V3.dll ntdll.dll VerifyControl control PipeStream NamedPipeClientStream System Maximum Enum ReadInt32LittleEndian WriteInt32LittleEndian ReadInt64LittleEndian AsSpan information condition Win32Exception InvalidDataException ArgumentOutOfRangeException CopyTo info ReadMember member header buffer Runner runner Meter meter GetLastWin32Error expectedSupervisor .ctor IntPtr System.Diagnostics System.Runtime.InteropServices System.Runtime.CompilerServices DebuggingModes Microsoft.Win32.SafeHandles System.IO.Pipes Attributes CatalogBytes offerBytes bytes BinaryPrimitives FixedTimeEquals ReadCalls SourceCalls WriteCalls MemoryExtensions CryptographicOperations members GrantedAccess RandomAccess commitments SourceReadRequests WriteRequests at ReadExact NtQueryObject Get Set Offset offset op_Implicit GetValueOrDefault result Environment HandleCount PointerCount SourceStart BodyStart Convert commandDigest request GetFileInformationByHandleEx hex Prefix Array System.Security.Cryptography ReadExactly System.Buffers.Binary Entry ReadCapability    m e m b e r  #S O U R C E _ S H O R T _ R E A D  'S O U R C E _ M E M B E R _ C O U N T  'S O U R C E _ M E M B E R _ W I D T H  1S O U R C E _ R E S E R V A T I O N _ W I D T H  %S O U R C E _ S E E D _ D I G E S T  ?S O U R C E _ S E E D _ R E Q U I R E S _ N E W _ O B J E C T  3S O U R C E _ C O M M A N D _ B I N D _ W I D T H  3S O U R C E _ C O N T R O L _ S U P E R V I S O R  9S O U R C E _ C O N T R O L _ M E S S A G E _ S T A T E  'S O U R C E _ O F F E R _ H A N D L E  9S O U R C E _ C O M M A N D _ M E M B E R _ D I G E S T  #S O U R C E _ B I N D _ W I D T H  )S O U R C E _ H A N D L E _ R I G H T S  S O U R C E _ F I L E _ I D  7S O U R C E _ P H Y S I C A L _ R E S E R V A T I O N  +S O U R C E _ C A T A L O G _ D I G E S T  -S O U R C E _ C A T A L O G _ V E R S I O N  )S O U R C E _ C A T A L O G _ R A N G E  )S O U R C E _ M E M B E R _ D I G E S T     úªÍòGGß£7|~+˜;       	   %	 % 	 % %   !%
+	      
+!	 %  e%  
+  % 	  !
+ !555          "	%! !$    1 % 
+ 
+   %  ,A9 |ÏÖ◊æßyé∞?_’
+: @   Ä       (   à   x? Å            	(!	A99   !	 !  	 
+ %
+ ! ! 1	  $9=   !  9 9         TWrapNonExceptionThrows                                       ?          .?                           ?            _CorDllMain mscoree.dll     ˇ%       CC02SRC1                                                                                                                                                                                 0     @?                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      

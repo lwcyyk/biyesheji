@@ -1,0 +1,58 @@
+"""Render conservative source-position stacks; execute zero original Native calls."""
+from pathlib import Path
+from _sha2 import sha256
+import ast,json,types,copy,traceback,sys
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+plan=json.loads((R/'G2_GOOD_STACK_PLAN_ACTUAL_V1.json').read_bytes())
+SOURCE=Path(plan['source']['path']);raw=SOURCE.read_bytes();assert sha256(raw).hexdigest()==plan['source']['sha256']
+assert sys.version_info[:3]==(3,12,14)
+tree=ast.parse(raw);symbols={}
+for n in tree.body:
+ if isinstance(n,ast.FunctionDef):symbols[n.name]=n
+ elif isinstance(n,ast.ClassDef):
+  for m in n.body:
+   if isinstance(m,ast.FunctionDef):symbols[n.name+'.'+m.name]=m
+ns=dict(json=json,traceback=traceback,error=2**32-1,name=plan['longest_native_api'])
+selected=[symbols[name]for name in ('canonical','diagnostic')]
+exec(compile(ast.Module(body=selected,type_ignores=[]),str(SOURCE),'exec'),ns)
+raise_node=next(n for n in ast.walk(symbols['Native.good'])if isinstance(n,ast.Raise))
+empty=lambda:ast.arguments(posonlyargs=[],args=[],kwonlyargs=[],kw_defaults=[],defaults=[])
+def install(key,original,body):
+ fn=ast.FunctionDef(name=key,args=empty(),body=body,decorator_list=[])
+ ast.copy_location(fn,original);ast.fix_missing_locations(fn)
+ exec(compile(ast.Module(body=[fn],type_ignores=[]),str(SOURCE),'exec'),ns)
+ code=ns[key].__code__.replace(co_name=original.name,co_qualname=original.name)
+ ns[key]=types.FunctionType(code,ns,key)
+rows=[]
+for index,path in enumerate(plan['paths']):
+ nextkey='_g2_stack_'+str(index)+'_leaf'
+ install(nextkey,symbols['Native.good'],[copy.deepcopy(raise_node)])
+ for level in range(len(path['edges'])-1,-1,-1):
+  edge=path['edges'][level];parent=symbols[edge['caller']]
+  call=ast.Call(func=ast.Name(id=nextkey,ctx=ast.Load()),args=[],keywords=[])
+  call.lineno=edge['line'];call.col_offset=edge['col'];call.end_lineno=edge['end_line'];call.end_col_offset=edge['end_col']
+  ast.copy_location(call.func,call);ret=ast.Return(value=call);ast.copy_location(ret,call)
+  key='_g2_stack_'+str(index)+'_'+str(level)
+  install(key,parent,[ret]);nextkey=key
+ try:ns[nextkey]()
+ except OSError as error:
+  # Drop only this auxiliary invocation frame; source-position stack stays whole.
+  error=error.with_traceback(error.__traceback__.tb_next)
+  record=ns['diagnostic'](error);assert record['complete']
+  frames=[];tb=error.__traceback__
+  while tb is not None:
+   frames.append(dict(name=tb.tb_frame.f_code.co_name,line=tb.tb_lineno,filename=tb.tb_frame.f_code.co_filename));tb=tb.tb_next
+  assert len(frames)==len(path['functions'])and all(x['filename']==str(SOURCE)for x in frames)
+  rows.append(dict(case_id=path['case_id'],root=path['root'],functions=path['functions'],frames=frames,diagnostic=record,
+   canonical_bytes=len(ns['canonical'](record)),traceback_utf8_bytes=len(record['full_traceback'].encode('utf-8'))))
+ else:raise AssertionError('EXPECTED_SYNTHETIC_GOOD_OSERROR')
+maximum=max(rows,key=lambda x:x['canonical_bytes'])
+result=dict(schema='g2-fixed-good-source-position-stack-renderings/1',state='PASS_63_GOOD_OSERROR_SOURCE_POSITION_STACKS',
+ source=plan['source'],paths=len(rows),max_frames=max(len(x['frames'])for x in rows),maximum=maximum,rows=rows,
+ evidence_class='Source callgraph overapproximation and exact original good() raise/diagnostic; surrogate frames carry original call coordinates, no original caller bodies execute',
+ path_reachability_proved=False,implicit_builtin_or_callback_errors_included=False,reader_failure_family_included=False,
+ original_controller_or_cleanup_body_invocations=0,original_Native_instance_runs=0,original_ABI_or_Win32_calls=0,
+ full_P4_module_imports_or_executions=0,formal_Native_starts=0,Root_S_P_H_L_W_starts=0,Job_creates=0,new_research_mechanisms=0)
+b=json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n';assert len(b)<=4*1024*1024
+with(R/'G2_GOOD_STACK_RENDER_ACTUAL_V1.json').open('xb')as f:assert f.write(b)==len(b)
+print(json.dumps(dict(state=result['state'],paths=len(rows),max_frames=result['max_frames'],maximum_json_bytes=maximum['canonical_bytes'],maximum_functions=maximum['functions'])))

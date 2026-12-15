@@ -1,0 +1,465 @@
+using System;
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+internal sealed class CC02OuterTerminalWitnessV6
+{
+    internal const int RecordBytes=256,ReservedInnerEligibleTailOperations=9,ReservedOtherTailOperations=8;
+    const int OuterAt=CC02ArmedSourceEnvelopeV4.OuterResultStart;
+    const int ReceiverHeader=984, ReceiverInline=11784, PeakAt=864;
+    const ulong PeakLimit=268435456;
+
+    internal enum State { Unknown, SupervisorFailed, EvidenceReady }
+
+    internal enum ReapPrefix { None, Signaled, ExitTimeVerified }
+
+    internal sealed class Result
+    {
+        internal State State;
+        internal ReapPrefix OriginalReapPrefix;
+        internal string Issue,ReceiptSha;
+        internal CC02OuterRawCaptureV1.Observation RawCapture;
+        internal bool CompactRawAttached,ExtendedRawAttached,StreamedPending;
+        internal bool Terminal,PeakKnown,InnerRead,WriteIssued,SyncIssued,ReadBack;
+        internal bool OuterPeakKnown,FourRoleOverlapWithinLimit;
+        internal ulong OuterWorkingSet,OuterCommit;
+        internal long OuterSampleTicks;
+        internal uint Exit=uint.MaxValue;
+        internal long Exited;
+        internal ulong PeakWorkingSet,PeakCommit;
+        internal int Calls,ReadRequests,WriteRequests,RecordOffset;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Memory
+    {
+        internal uint Width,Faults;
+        internal UIntPtr PeakWorkingSet,WorkingSet,PeakPaged,Paged,PeakNonPaged,NonPaged,Commit,PeakCommit,PrivateUsage;
+    }
+
+    [DllImport("kernel32.dll",EntryPoint="GetProcessTimes",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetSelfTimes(IntPtr process,out long born,out long gone,out long kernel,out long user);
+    [DllImport("kernel32.dll",EntryPoint="K32GetProcessMemoryInfo",ExactSpelling=true,SetLastError=true)]
+    static extern bool ReadSelfPeak(IntPtr process,ref Memory memory,uint width);
+
+    internal sealed class OuterEpoch
+    {
+        internal readonly int Pid;
+        internal readonly long Created;
+        OuterEpoch(int pid,long created){Pid=pid;Created=created;}
+
+        internal static OuterEpoch Capture(CC02ArmedSourceEnvelopeV4.Meter meter){
+            int current=Environment.ProcessId;
+            meter.Read(32);
+            bool observed=GetSelfTimes(new IntPtr(-1),out long born,out long gone,out _,out _);
+            Need(current>0&&observed&&born>0&&gone==0,"OUTER_SELF_CREATION_UNKNOWN");
+            return new OuterEpoch(current,born);
+        }
+    }
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern uint WaitForSingleObject(SafeFileHandle process,uint ms);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetProcessTimes(SafeFileHandle process,out long born,out long gone,out long kernel,out long user);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetExitCodeProcess(SafeFileHandle process,out uint exit);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool K32GetProcessMemoryInfo(SafeFileHandle process,ref Memory memory,uint width);
+
+    readonly FileStream master;
+    readonly SafeFileHandle masterHandle,supervisor;
+    readonly OuterEpoch outer;
+    readonly byte[] fileId,scopeSha,catalogSha,jointSha;
+    readonly int pid;
+    readonly long birth,tailLimit;
+    readonly int sourceEnd;
+    static readonly ConditionalWeakTable<FileStream,object> attempts=new ConditionalWeakTable<FileStream,object>();
+
+    CC02OuterTerminalWitnessV6(FileStream master,SafeFileHandle masterHandle,SafeFileHandle supervisor,
+        byte[] id,byte[] scope,byte[] catalog,byte[] joint,int pid,long birth,OuterEpoch outer,long tailLimit,int sourceEnd)
+    {
+        this.master=master;this.masterHandle=masterHandle;this.supervisor=supervisor;this.outer=outer;
+        fileId=(byte[])id.Clone();scopeSha=(byte[])scope.Clone();catalogSha=(byte[])catalog.Clone();jointSha=(byte[])joint.Clone();
+        this.pid=pid;this.birth=birth;this.tailLimit=tailLimit;this.sourceEnd=sourceEnd;
+    }
+
+    // The creator keeps the original file and process throughout.
+    internal static CC02OuterTerminalWitnessV6 BindPrepared(FileStream master,CC02OuterMasterTransferV4.Target target,
+        CC02ArmedSourceEnvelopeV4.Reservation reservation,byte[] scope,byte[] joint,OuterEpoch outer,long tailLimit=long.MaxValue) {
+        Need(master!=null&&master.CanRead&&master.CanWrite&&target!=null&&reservation!=null&&outer!=null&&
+            outer.Pid==Environment.ProcessId&&outer.Pid!=target.Pid&&scope?.Length==32&&joint?.Length==32&&
+            reservation.MatchesPrepared(master,target.Pid,target.Created,scope,joint)&&
+            !target.OriginalProcess.IsClosed&&!target.OriginalProcess.IsInvalid,"OUTER_PREPARED_REFERENCES");
+        return new CC02OuterTerminalWitnessV6(master,master.SafeFileHandle,target.OriginalProcess,
+            reservation.CopyFileId(),scope,reservation.CopyCatalog(),joint,target.Pid,target.Created,outer,tailLimit,reservation.SourceEnd);
+    }
+
+    static void Need(bool yes,string issue){if(!yes)throw new InvalidOperationException(issue);}
+    static int I(ReadOnlySpan<byte> b,int at)=>BinaryPrimitives.ReadInt32LittleEndian(b.Slice(at));
+    static void I(Span<byte> b,int at,int n)=>BinaryPrimitives.WriteInt32LittleEndian(b.Slice(at),n);
+    static ulong U(ReadOnlySpan<byte> b,int at)=>BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(at));
+    static void U(Span<byte> b,int at,ulong n)=>BinaryPrimitives.WriteUInt64LittleEndian(b.Slice(at),n);
+
+    static void Charge(Result r,long deadline,int read=0,int write=0)
+    {
+        Need(Stopwatch.GetTimestamp()<deadline,"OUTER_DEADLINE");
+        int limit=r.StreamedPending?CC02OuterExtendedRawV1.PendingStreamMaxCoreCalls:
+            r.ExtendedRawAttached?9+CC02OuterExtendedRawV1.ExtraCalls:9;
+        Need(r.Calls<limit,"OUTER_TAIL_LIMIT");
+        r.Calls++;r.ReadRequests+=read;r.WriteRequests+=write;
+    }
+
+    void ObserveSupervisor(Result r,long deadline,bool waitAfterBothEof)
+    {
+        Charge(r,deadline);
+        long remaining=deadline-Stopwatch.GetTimestamp();
+        uint wait=waitAfterBothEof&&remaining>0?
+            (uint)Math.Min(150000,remaining*1000/Stopwatch.Frequency):0;
+        if(WaitForSingleObject(supervisor,wait)!=0){r.Issue="OUTER_SUPERVISOR_TERMINAL_UNKNOWN";return;}
+        r.OriginalReapPrefix=ReapPrefix.Signaled;
+        Charge(r,deadline,read:32);
+        if(!GetProcessTimes(supervisor,out long born,out long gone,out _,out _)||born!=birth||gone<born){
+            r.Issue="OUTER_SUPERVISOR_CREATION_OR_EXIT";return;
+        }
+        r.OriginalReapPrefix=ReapPrefix.ExitTimeVerified;
+        Charge(r,deadline,read:4);
+        if(!GetExitCodeProcess(supervisor,out uint exit)){r.Issue="OUTER_SUPERVISOR_EXIT_UNKNOWN";return;}
+        r.Terminal=true;r.Exited=gone;r.Exit=exit;
+        var peak=new Memory{Width=(uint)Marshal.SizeOf<Memory>()};
+        Need(peak.Width==80,"OUTER_PEAK_ABI");
+        Charge(r,deadline,read:80);
+        if(!K32GetProcessMemoryInfo(supervisor,ref peak,peak.Width))return;
+        ulong working=peak.PeakWorkingSet.ToUInt64(),commit=peak.PeakCommit.ToUInt64();
+        if(working==0||commit==0||working<peak.WorkingSet.ToUInt64()||commit<peak.PrivateUsage.ToUInt64())return;
+        r.PeakKnown=true;r.PeakWorkingSet=working;r.PeakCommit=commit;
+    }
+
+    void ObserveOuterOverlapPeak(Result result,long deadline)
+    {
+        var peak=new Memory{Width=(uint)Marshal.SizeOf<Memory>()};
+        Need(peak.Width==80,"OUTER_SELF_PEAK_ABI");
+        Charge(result,deadline,read:80);
+        if(!ReadSelfPeak(new IntPtr(-1),ref peak,peak.Width))return;
+        ulong working=peak.PeakWorkingSet.ToUInt64(),commit=peak.PeakCommit.ToUInt64();
+        if(working==0||commit==0||working<peak.WorkingSet.ToUInt64()||commit<peak.PrivateUsage.ToUInt64())return;
+        result.OuterPeakKnown=true;result.OuterWorkingSet=working;result.OuterCommit=commit;
+        result.OuterSampleTicks=Stopwatch.GetTimestamp();
+    }
+
+    internal static bool OverlapFits(ulong innerWorking,ulong innerCommit,ulong outerWorking,ulong outerCommit)
+    {
+        return innerWorking>0&&innerCommit>0&&outerWorking>0&&outerCommit>0&&
+            outerWorking<=PeakLimit&&outerCommit<=PeakLimit&&
+            innerWorking<=PeakLimit-outerWorking&&innerCommit<=PeakLimit-outerCommit;
+    }
+
+    static int ValidatedInnerLength(ReadOnlySpan<byte> inner,Result supervisor,out ulong innerWorking,out ulong innerCommit)
+    {
+        innerWorking=0;innerCommit=0;
+        if(I(inner,0)!=0x43325234||I(inner,4)!=9||I(inner,8)!=0||I(inner,12)!=6||I(inner,20)!=40||
+            I(inner,24)!=867||I(inner,32)!=1||I(inner,36)!=0||I(inner,108)!=4)return 0;
+        int body=I(inner,16);
+        if(body<=0||body>ReceiverInline)return 0;
+        for(int phase=0;phase<4;phase++){
+            int terminal=640+56*phase;
+            if(I(inner,terminal)!=1||I(inner,terminal+4)!=0)return 0;
+        }
+        ulong probeWork=0,probeCommit=0,runnerWork=0,runnerCommit=0;
+        for(int i=0;i<5;i++){
+            int at=PeakAt+24*i;
+            ulong working=U(inner,at+8),commit=U(inner,at+16);
+            if(I(inner,at)!=1||I(inner,at+4)!=0||working==0||commit==0||working>PeakLimit||commit>PeakLimit)return 0;
+            if(i==0){runnerWork=working;runnerCommit=commit;}
+            else{probeWork=Math.Max(probeWork,working);probeCommit=Math.Max(probeCommit,commit);}
+        }
+        if(!supervisor.PeakKnown||supervisor.PeakWorkingSet>PeakLimit||supervisor.PeakCommit>PeakLimit||
+            runnerWork+probeWork>PeakLimit-supervisor.PeakWorkingSet||runnerCommit+probeCommit>PeakLimit-supervisor.PeakCommit)return 0;
+        innerWorking=supervisor.PeakWorkingSet+runnerWork+probeWork;
+        innerCommit=supervisor.PeakCommit+runnerCommit+probeCommit;
+        return ReceiverHeader+body;
+    }
+
+    // EOF evidence comes from the independent outer collector's actual two streams.
+    // EvidenceReady is the bounded terminal proof, which the full suite auditor must still join with the run.
+    Result SealCore(bool stdoutEof,bool stderrEof,long deadline,CC02OuterRawCaptureV1.Observation capture,
+        CC02OuterExtendedRawV1.Budget extraRaw)
+    {
+        var result=new Result{RawCapture=capture};
+        if(!Monitor.TryEnter(master)){result.Issue="OUTER_MASTER_BUSY";return result;}
+        try {
+            ObserveSupervisor(result,deadline,stdoutEof&&stderrEof);
+            int rawLength=capture==null?0:CC02OuterCompactRawV1.Length(capture);
+            int extendedLength=rawLength<0?CC02OuterExtendedRawV1.Length(capture):0;
+            bool reservedSlot=rawLength<0&&extendedLength>0&&CC02OuterExtendedRawV1.HasPhysicalReservation(sourceEnd);
+            result.StreamedPending=reservedSlot&&!result.Terminal;
+            Need(!result.StreamedPending||extraRaw.CanStreamPending(extendedLength),"OUTER_PENDING_STREAM_R2_UNRESERVED");
+            bool extendedAllowed=reservedSlot&&(result.StreamedPending||extraRaw.CanStore(extendedLength));
+            bool rawDoesNotFit=rawLength<0&&!extendedAllowed;
+            int slotLength=capture==null?RecordBytes:CC02OuterCompactRawV1.SlotBytes;
+            bool readInner=result.Terminal&&result.Exit==0&&stdoutEof&&stderrEof&&!rawDoesNotFit;
+            int readAt=readInner?0:CC02ArmedSourceEnvelopeV4.ArmStart;
+            int armReadLength=OuterAt+slotLength-readAt;
+            var bytes=new byte[result.StreamedPending?CC02OuterExtendedRawV1.PendingStreamBufferBytes:armReadLength];
+            Charge(result,deadline,read:armReadLength);
+            result.InnerRead=readInner;
+            Need(RandomAccess.Read(masterHandle,bytes.AsSpan(0,armReadLength),readAt)==armReadLength,"OUTER_SLOT_READ_UNKNOWN");
+            Need(CC02ArmedSourceEnvelopeV4.ValidateRecord(bytes.AsSpan(CC02ArmedSourceEnvelopeV4.ArmStart-readAt,
+                CC02ArmedSourceEnvelopeV4.ArmBytes),fileId,scopeSha,catalogSha,jointSha,pid,birth),"OUTER_ARM_CONTENT_UNVERIFIED");
+            Need(bytes.AsSpan(OuterAt-readAt,slotLength).IndexOfAnyExcept((byte)0)<0,"OUTER_SLOT_OCCUPIED");
+            ulong innerWorking=0,innerCommit=0;
+            int inner=readInner?ValidatedInnerLength(bytes,result,out innerWorking,out innerCommit):0;
+            if(inner>0){
+                ObserveOuterOverlapPeak(result,deadline);
+                result.FourRoleOverlapWithinLimit=result.OuterPeakKnown&&
+                    OverlapFits(innerWorking,innerCommit,result.OuterWorkingSet,result.OuterCommit);
+                if(!result.FourRoleOverlapWithinLimit)result.Issue=result.OuterPeakKnown?
+                    "OUTER_FOUR_ROLE_OVERLAP_LIMIT":"OUTER_SELF_PEAK_UNKNOWN";
+            }
+            result.State=result.FourRoleOverlapWithinLimit?State.EvidenceReady:
+                result.Terminal&&result.Exit!=0?State.SupervisorFailed:State.Unknown;
+            if(rawDoesNotFit){
+                result.State=State.Unknown;
+                result.Issue="OUTER_RAW_DURABLE_CAPACITY";
+            }
+            if(result.State!=State.EvidenceReady&&result.Issue==null)result.Issue=result.State==State.SupervisorFailed?
+                "OUTER_SUPERVISOR_NONZERO":readInner?"OUTER_INNER_OR_PEAK_UNKNOWN":"OUTER_EOF_UNKNOWN";
+            byte[] slot=null;
+            if(extendedAllowed){
+                // The old source region was initialized from one source write. Never overwrite an existing annex.
+                result.ExtendedRawAttached=true;
+                if(result.StreamedPending)CheckPendingAnnexEmpty(result,deadline);
+                else {
+                    slot=new byte[CC02OuterExtendedRawV1.ReservedBytes];
+                    Charge(result,deadline,read:slot.Length);
+                    Need(RandomAccess.Read(masterHandle,slot,CC02OuterExtendedRawV1.Position)==slot.Length&&
+                        slot.AsSpan().IndexOfAnyExcept((byte)0)<0,"OUTER_RAW_EXTENSION_SLOT_OCCUPIED");
+                }
+            }
+            result.CompactRawAttached=rawLength>0;
+            result.RecordOffset=result.ExtendedRawAttached?CC02OuterExtendedRawV1.Position:OuterAt;
+            int bodySize=result.StreamedPending?CC02OuterCompactRawV1.TrailerHeaderBytes:
+                result.ExtendedRawAttached?extendedLength:Math.Max(0,rawLength);
+            var record=new byte[RecordBytes+bodySize];
+            (result.ExtendedRawAttached?"CC02ORC6"u8:result.CompactRawAttached?"CC02ORC4"u8:"CC02ORC3"u8).CopyTo(record);
+            I(record,8,result.ExtendedRawAttached?6:result.CompactRawAttached?4:3);
+            I(record,184,1);I(record,12,(int)result.State);
+            I(record,16,(result.Terminal?1:0)|(stdoutEof?2:0)|(stderrEof?4:0)|(result.PeakKnown?8:0)|
+                (inner>0?16:0)|(result.OuterPeakKnown?32:0)|(result.FourRoleOverlapWithinLimit?64:0)|
+                (result.CompactRawAttached?128:0)|(result.ExtendedRawAttached?256:0));
+            I(record,20,pid);I(record,24,unchecked((int)result.Exit));I(record,28,inner);
+            U(record,32,(ulong)birth);U(record,40,(ulong)result.Exited);
+            U(record,48,result.PeakWorkingSet);U(record,56,result.PeakCommit);
+            fileId.CopyTo(record,64);scopeSha.CopyTo(record,88);catalogSha.CopyTo(record,120);
+            if(inner>0)SHA256.HashData(bytes.AsSpan(0,inner)).CopyTo(record,152);
+            I(record,188,outer.Pid);U(record,192,(ulong)outer.Created);
+            U(record,200,result.OuterWorkingSet);U(record,208,result.OuterCommit);U(record,216,(ulong)result.OuterSampleTicks);
+            if(result.StreamedPending){
+                SealPendingAnnex(result,deadline,bytes,record,capture);
+                return result;
+            }
+            if(result.ExtendedRawAttached){
+                var body=record.AsSpan(RecordBytes);
+                CC02OuterCompactRawV1.Write(body,capture,CC02OuterExtendedRawV1.RawMaximum);
+                CC02OuterExtendedRawV1.Digest(record,body).CopyTo(record,224);
+            }else if(result.CompactRawAttached){
+                CC02OuterCompactRawV1.Write(record.AsSpan(RecordBytes),capture);
+                CC02OuterCompactRawV1.Digest(record).CopyTo(record,224);
+            }else{
+                SHA256.HashData(record.AsSpan(0,224)).CopyTo(record,224);
+            }
+            Charge(result,deadline,write:record.Length);result.WriteIssued=true;
+            RandomAccess.Write(masterHandle,record,result.RecordOffset);
+            Charge(result,deadline);result.SyncIssued=true;
+            RandomAccess.FlushToDisk(masterHandle);
+            Charge(result,deadline,read:record.Length);
+            var returned=(slot??bytes).AsSpan(0,record.Length);
+            Need(RandomAccess.Read(masterHandle,returned,result.RecordOffset)==returned.Length&&returned.SequenceEqual(record)&&
+                (!result.CompactRawAttached||CC02OuterCompactRawV1.Valid(returned))&&
+                (!result.ExtendedRawAttached||CC02OuterExtendedRawV1.Valid(returned)),"OUTER_READBACK_UNKNOWN");
+            result.ReadBack=true;
+            result.ReceiptSha=Convert.ToHexString(SHA256.HashData(record)).ToLowerInvariant();
+        } catch(Exception issue) when(issue is IOException||issue is InvalidOperationException||issue is UnauthorizedAccessException) {
+            result.State=State.Unknown;result.Issue=issue.Message;
+        } finally {Monitor.Exit(master);}
+        return result;
+    }
+    void CheckPendingAnnexEmpty(Result result,long deadline){
+        Charge(result,deadline,read:CC02OuterExtendedRawV1.PendingRangeReplyBytes);
+        Need(CC02ArmedSourceEnvelopeV4.PreparedRangeIsUnallocated(masterHandle,
+            CC02OuterExtendedRawV1.Position,CC02OuterExtendedRawV1.ReservedBytes),
+            "OUTER_RAW_EXTENSION_SLOT_OCCUPIED");
+    }
+
+    void WritePendingSegment(Result result,long deadline,ReadOnlySpan<byte> segment,ref int offset){
+        if(segment.IsEmpty)return;
+        Charge(result,deadline,write:segment.Length);result.WriteIssued=true;
+        RandomAccess.Write(masterHandle,segment,offset);
+        offset+=segment.Length;
+    }
+
+    static bool CompareSegment(ref ReadOnlySpan<byte> block,ref int roundOffset,ReadOnlySpan<byte> stable){
+        if(roundOffset>=stable.Length){
+            roundOffset-=stable.Length;
+            return true;
+        }
+        int count=Math.Min(block.Length,stable.Length-roundOffset);
+        bool equal=block.Slice(0,count).SequenceEqual(stable.Slice(roundOffset,count));
+        block=block.Slice(count);
+        roundOffset=0;
+        return equal;
+    }
+
+    void SealPendingAnnex(Result result,long deadline,byte[] work,byte[] header,CC02OuterRawCaptureV1.Observation capture){
+        CC02OuterCompactRawV1.WriteTrailerHeader(header.AsSpan(RecordBytes),capture);
+        var output=capture.Stdout.Prefix.Span;
+        var error=capture.Stderr.Prefix.Span;
+        int width=header.Length+output.Length+error.Length;
+        Need(width<=CC02OuterExtendedRawV1.ReservedBytes,"OUTER_PENDING_STREAM_WIDTH");
+
+        using var hash=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(header.AsSpan(0,224));
+        hash.AppendData(header.AsSpan(RecordBytes));
+        hash.AppendData(output);hash.AppendData(error);
+        Need(hash.TryGetHashAndReset(header.AsSpan(224,32),out int used)&&used==32,"OUTER_PENDING_STREAM_DIGEST");
+
+        int start=result.RecordOffset,offset=start;
+        WritePendingSegment(result,deadline,header,ref offset);
+        WritePendingSegment(result,deadline,output,ref offset);
+        WritePendingSegment(result,deadline,error,ref offset);
+        Charge(result,deadline);result.SyncIssued=true;
+        RandomAccess.FlushToDisk(masterHandle);
+        for(int at=0;at<width;at+=work.Length){
+            int count=Math.Min(work.Length,width-at);
+            var returned=work.AsSpan(0,count);
+            Charge(result,deadline,read:count);
+            Need(RandomAccess.Read(masterHandle,returned,start+at)==count,"OUTER_READBACK_UNKNOWN");
+            ReadOnlySpan<byte> unmatched=returned;
+            int roundOffset=at;
+            Need(CompareSegment(ref unmatched,ref roundOffset,header)&&
+                CompareSegment(ref unmatched,ref roundOffset,output)&&
+                CompareSegment(ref unmatched,ref roundOffset,error)&&unmatched.IsEmpty,
+                "OUTER_READBACK_UNKNOWN");
+            hash.AppendData(returned);
+        }
+        Span<byte> receipt=stackalloc byte[32];
+        Need(hash.TryGetHashAndReset(receipt,out used)&&used==32,"OUTER_PENDING_STREAM_RECEIPT_DIGEST");
+        result.ReceiptSha=Convert.ToHexStringLower(receipt);
+        result.ReadBack=true;
+    }
+
+    internal sealed class Observation
+    {
+        internal readonly bool Completed,Confirmed,EvidenceReady,Terminal;
+        internal readonly string Issue,ReceiptSha;
+        internal readonly uint? OriginalExit;
+        internal readonly ReapPrefix OriginalReapPrefix;
+        internal readonly int? ActualCoreCalls,ActualCoreReadRequests,ActualCoreWriteRequests,ConfirmedRecordOffset;
+        internal readonly CC02OuterRawCaptureV1.Observation RawCapture;
+        internal readonly bool CompactRawAttached,ExtendedRawAttached;
+        internal Observation(Completion completion,bool settled,bool confirmed,string issue){
+            var raw=completion?.Result;
+            Completed=settled;Confirmed=confirmed;Issue=issue;
+            EvidenceReady=confirmed&&raw.State==State.EvidenceReady;
+            Terminal=raw?.Terminal==true;
+            OriginalExit=Terminal?raw.Exit:null;
+            OriginalReapPrefix=raw?.OriginalReapPrefix??ReapPrefix.None;
+            ReceiptSha=confirmed?raw.ReceiptSha:null;
+            ActualCoreCalls=raw?.Calls;
+            ActualCoreReadRequests=raw?.ReadRequests;
+            ActualCoreWriteRequests=raw?.WriteRequests;
+            ConfirmedRecordOffset=confirmed?raw?.RecordOffset:null;
+            RawCapture=raw?.RawCapture;
+            CompactRawAttached=confirmed&&raw?.CompactRawAttached==true;
+            ExtendedRawAttached=confirmed&&raw?.ExtendedRawAttached==true;
+        }
+    }
+
+    internal sealed class Completion
+    {
+        internal readonly Result Result;
+        internal readonly long Finished;
+        internal Completion(Result result){Result=result;Finished=Stopwatch.GetTimestamp();}
+    }
+
+    internal sealed class Attempt
+    {
+        readonly Task<Completion> open;
+        readonly long deadline;
+        int observed;
+        internal Attempt(FileStream master,SafeFileHandle file,SafeFileHandle process,long deadline,Func<Result> seal){
+            this.deadline=deadline;
+            bool fileHeld=false,processHeld=false;
+            try{
+                file.DangerousAddRef(ref fileHeld);
+                process.DangerousAddRef(ref processHeld);
+                open=Task.Run(()=>{
+                    try {return new Completion(seal());}
+                    finally {process.DangerousRelease();file.DangerousRelease();GC.KeepAlive(master);}
+                });
+            }catch{
+                if(processHeld)process.DangerousRelease();
+                if(fileHeld)file.DangerousRelease();
+                throw;
+            }
+        }
+        internal async Task<Observation> ObserveOnceAsync(){
+            if(Interlocked.CompareExchange(ref observed,1,0)!=0)
+                return new Observation(null,false,false,"OUTER_SEAL_OBSERVATION_ALREADY_USED");
+            try{
+                if(!open.IsCompleted){
+                    long left=deadline-Stopwatch.GetTimestamp();
+                    if(left<=0)return new Observation(null,false,false,"OUTER_SEAL_PENDING");
+                    int millis=(int)Math.Min(150000,Math.Max(1,left*1000/Stopwatch.Frequency));
+                    using var timer=new CancellationTokenSource(millis);
+                    try{await open.WaitAsync(timer.Token).ConfigureAwait(false);}
+                    catch(OperationCanceledException) when(timer.IsCancellationRequested){
+                        return new Observation(null,false,false,"OUTER_SEAL_PENDING");
+                    }
+                }
+                var end=await open.ConfigureAwait(false);
+                bool inWindow=end.Finished<deadline&&Stopwatch.GetTimestamp()<deadline;
+                bool confirmed=inWindow&&end.Result.ReadBack;
+                return new Observation(end,true,confirmed,inWindow?end.Result.Issue:"OUTER_SEAL_OBSERVED_LATE");
+            }catch(Exception) when(open.IsFaulted||open.IsCanceled){
+                return new Observation(null,true,false,"OUTER_SEAL_TASK_FAULT");
+            }
+        }
+
+        internal Task Settlement=>open;
+
+        internal Observation CompletedObservation(){
+            if(!open.IsCompleted)return null;
+            if(open.IsFaulted||open.IsCanceled)return new Observation(null,true,false,"OUTER_SEAL_TASK_FAULT");
+            var end=open.GetAwaiter().GetResult();
+            return new Observation(end,true,false,end.Result.Issue??"OUTER_SEAL_DIAGNOSTIC_ONLY");
+        }
+    }
+
+    // Reserve the base eight operations and one more
+    // query on any trace that can produce a valid inline inner receipt.
+    // Keep the attempt and both originals when the returned state is pending.
+    internal Attempt BeginSeal(CC02OuterRawCaptureV1.Observation capture,long deadline,
+        CC02OuterExtendedRawV1.Budget extraRaw=default){
+        Need(capture!=null&&capture.BoundTo(supervisor,pid,birth),"OUTER_SEAL_RAW_SOURCE");
+        bool confirmed=capture.BothConfirmedEof;
+        return BeginSealCore(confirmed,confirmed,deadline,capture,extraRaw);
+    }
+
+    internal Attempt BeginSeal(bool stdoutEof,bool stderrEof,long deadline)=>
+        BeginSealCore(stdoutEof,stderrEof,deadline,null,default);
+
+    Attempt BeginSealCore(bool stdoutEof,bool stderrEof,long deadline,CC02OuterRawCaptureV1.Observation capture,
+        CC02OuterExtendedRawV1.Budget extraRaw){
+        try{attempts.Add(master,new object());}
+        catch(ArgumentException){throw new InvalidOperationException("OUTER_RECEIPT_ALREADY_ATTEMPTED");}
+        Need(Stopwatch.GetTimestamp()<deadline,"OUTER_DEADLINE");
+        Need(deadline<=tailLimit,"OUTER_SEAL_DEADLINE_OUTSIDE_WINDOW");
+        return new Attempt(master,masterHandle,supervisor,deadline,()=>SealCore(stdoutEof,stderrEof,deadline,capture,extraRaw));
+    }
+}

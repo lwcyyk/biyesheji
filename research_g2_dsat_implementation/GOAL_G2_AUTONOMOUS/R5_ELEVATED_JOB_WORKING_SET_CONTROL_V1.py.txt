@@ -1,0 +1,113 @@
+"""Elevated, explicitly bounded standard-API control. No formal suite.
+
+Bootstrap supplies and verifies this exact source hash before exec. Only the
+new process token's SeIncreaseBasePriorityPrivilege is temporarily enabled;
+all machine/account policies and services remain untouched.
+"""
+from pathlib import Path
+import ctypes as c
+from _sha2 import sha256
+import json
+import os
+import sys
+import types
+import traceback
+import datetime
+
+BASE = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+OUT = BASE / "R5_ELEVATED_JOB_WORKING_SET_CONTROL_V1"
+SDK = Path(r"D:\G2-CC02-FormalHostCode-V1\cc02_windows_host_1a8397bec67994ad.py")
+FIXTURE = BASE / "R5_HARD_WORKING_SET_COMPONENT_V1.py.txt"
+FIXTURE_SHA = "3cc6c111b1593e4f3e1c020bd258b23611570020665f6177f507f1398ef2e95d"
+SDK_SHA = "1a8397bec67994ad92746c8de3f56b64e7fd80e1538203f107ba3c1e041a973d"
+
+
+def need(value, code):
+    if not value:
+        raise RuntimeError(code)
+
+
+def load(path, checksum, name):
+    raw = path.read_bytes()
+    need(sha256(raw).hexdigest() == checksum, "SOURCE_" + name)
+    module = types.ModuleType(name); module.__file__ = str(path)
+    sys.modules[name] = module
+    exec(compile(raw, str(path), "exec"), module.__dict__)
+    return module
+
+
+def main():
+    OUT.mkdir(exist_ok=False)
+    sdk = load(SDK, SDK_SHA, "_r5_elevated_sdk")
+    api = sdk.Win32(sdk.new_budget())
+    result = {"schema": "r5-elevated-job-working-set-interface-control/1", "state": "UNKNOWN",
+        "at": datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),
+        "formal_Native_runs": 0, "formal_R56_runs": 0, "credential_reads": 0,
+        "machine_policy_changes": 0, "service_changes": 0, "automatic_retries": 0,
+        "fixture_source_sha256": FIXTURE_SHA}
+    token = None
+    changed = False
+    try:
+        result["actual_parent"] = sdk.verified_admin(api, job_free=False)
+        advapi = c.WinDLL(r"C:\Windows\System32\advapi32.dll", use_last_error=True)
+        lookup, adjust = advapi.LookupPrivilegeValueW, advapi.AdjustTokenPrivileges
+        lookup.argtypes, lookup.restype = [c.c_wchar_p, c.c_wchar_p, c.c_void_p], c.c_int32
+        adjust.argtypes, adjust.restype = [c.c_void_p, c.c_int32, c.c_void_p,
+            c.c_uint32, c.c_void_p, c.c_void_p], c.c_int32
+        value = c.c_void_p()
+        api.budget.charge("OpenProcessToken_own_query_adjust")
+        api.win(api.OpenProcessToken(c.c_void_p(-1), 0x28, c.byref(value)), "own token")
+        token = sdk.OwnedHandle(api, value.value, "own_temporary_privilege_token")
+        body, used = c.create_string_buffer(4096), c.c_uint32()
+        api.budget.charge("GetTokenInformation_own_privileges", read=4096)
+        api.win(api.GetTokenInformation(token.value, 3, body, 4096, c.byref(used)), "own privileges")
+        luid = c.c_uint64()
+        api.budget.charge("LookupPrivilegeValueW_SeIncreaseBasePriorityPrivilege", read=8)
+        api.win(lookup(None, "SeIncreaseBasePriorityPrivilege", c.byref(luid)), "lookup working-set job privilege")
+        count = int.from_bytes(body.raw[:4], "little")
+        need(count <= 128 and used.value >= 4 + 12 * count, "PRIVILEGE_RECORD_WIDTH")
+        matches = [(int.from_bytes(body.raw[4 + i*12:12 + i*12], "little"),
+                    int.from_bytes(body.raw[12 + i*12:16 + i*12], "little")) for i in range(count)]
+        attributes = next((a for ident, a in matches if ident == luid.value), None)
+        need(attributes is not None, "JOB_WS_PRIVILEGE_ABSENT")
+        class Privilege(c.Structure):
+            _fields_ = [("count", c.c_uint32), ("low", c.c_uint32),
+                        ("high", c.c_int32), ("attributes", c.c_uint32)]
+        need(c.sizeof(Privilege) == 16, "TOKEN_PRIVILEGE_ABI")
+        setting = Privilege(1, luid.value & 0xffffffff, luid.value >> 32, attributes | 2)
+        previous, returned = Privilege(), c.c_uint32()
+        api.budget.charge("AdjustTokenPrivileges_own_enable", read=20)
+        c.set_last_error(0)
+        enabled = adjust(token.value, False, c.byref(setting), 16, c.byref(previous), c.byref(returned))
+        error = c.get_last_error()
+        result["temporary_privilege"] = {"name": "SeIncreaseBasePriorityPrivilege",
+            "before_attributes": attributes, "returned": int(enabled), "error": error,
+            "previous_state_count": previous.count}
+        need(enabled and error == 0, "JOB_WS_PRIVILEGE_NOT_ENABLED")
+        changed = True
+        module = load(FIXTURE, FIXTURE_SHA, "_r5_elevated_fixed_fixture")
+        module.OUT = OUT
+        result["row"] = module.arm("ELEVATED_JOB_WS", True)
+        result["state"] = result["row"]["state"]
+    except BaseException:
+        result["issue"] = traceback.format_exc()
+    finally:
+        if changed:
+            restore = Privilege(1, luid.value & 0xffffffff, luid.value >> 32, attributes)
+            api.budget.charge("AdjustTokenPrivileges_own_restore", tail=True)
+            c.set_last_error(0)
+            restored = adjust(token.value, False, c.byref(restore), 0, None, None)
+            error = c.get_last_error()
+            result["own_privilege_restored"] = bool(restored and error == 0)
+            result["restore_error"] = error
+        if token is not None:
+            token.close(tail=True)
+        result["parent_counter_before_record"] = api.budget.snapshot()
+        result["parent_tracked_handles_final"] = api.budget.live_handles
+    with (OUT / "ACTUAL_V1.json").open("xb") as file:
+        file.write(json.dumps(result, ensure_ascii=False, indent=2).encode() + b"\n")
+    return 0 if result["state"] == "OBSERVED_COMPLETE" and result.get("own_privilege_restored") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

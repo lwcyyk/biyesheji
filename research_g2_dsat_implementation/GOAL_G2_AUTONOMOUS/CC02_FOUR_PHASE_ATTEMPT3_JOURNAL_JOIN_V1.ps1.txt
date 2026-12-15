@@ -1,0 +1,131 @@
+param(
+    [Parameter(Mandatory)][System.Collections.IDictionary]$Intake,
+    [Parameter(Mandatory)][byte[]]$Master,
+    [byte[]]$Initial,
+    [byte[]]$Restart
+)
+$ErrorActionPreference = 'Stop'
+$utf8 = [Text.UTF8Encoding]::new($false,$true)
+function Need([bool]$condition,[string]$label) {
+    if(-not $condition){ throw $label }
+}
+function BytesHash([byte[]]$bytes) {
+    [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))
+}
+function Decode([byte[]]$bytes) {
+    $utf8.GetString($bytes)|ConvertFrom-Json -AsHashtable
+}
+function IsTrue($value) { $value -is [bool] -and $value }
+function IsFalse($value) { $value -is [bool] -and -not $value }
+
+Need ($Master.Length -ge 131072 -and $Master.Length -le 262144 -and
+    (BytesHash $Master) -ceq $Intake.masterSha) 'MASTER_SNAPSHOT_NOT_BOUND'
+if($Intake.receiver.verifiedOffers -ne 4 -or $Intake.receiver.resultCode -ne 0 -or
+    $Intake.parent.exit -ne 0 -or $Intake.supervisor.exitCode -ne 0){
+    return [ordered]@{
+        state='FOUR_COMPLETE_STAGE_CONTRACT_NOT_PRESENT'
+        adoptedOffers=$Intake.receiver.verifiedOffers
+        outerExit=$Intake.parent.exit
+        supervisorExit=$Intake.supervisor.exitCode
+        goalComplete=$false
+    }
+}
+Need ($Intake.receiver.version -eq 10 -and $Intake.receiver.frames -eq 6 -and
+    $Intake.receiver.worker.confirmed -and $Intake.receiver.worker.exitCode -eq 0 -and
+    ($Intake.receiver.flags-band 3) -eq 3 -and $Intake.receiver.worker.pid -gt 0 -and
+    (IsTrue $Intake.parent.terminal) -and (IsTrue $Intake.parent.outEof) -and
+    (IsTrue $Intake.parent.errEof) -and (IsTrue $Intake.parent.released) -and
+    ($Intake.supervisor.raw.flags-band 7) -eq 7 -and $Intake.supervisor.raw.codec -ceq 'CC02RAW2') 'ORIGINAL_PROCESS_LANES_NOT_BOUND'
+Need ($Initial.Length -gt 0 -and $Initial.Length -le 8192 -and $Restart.Length -gt 0 -and $Restart.Length -le 8192) 'PROTECTED_PHASE_SCOPE_RECORDS_MISSING'
+
+$initialSha = BytesHash $Initial
+$initialRecord = Decode $Initial
+$restartSha = BytesHash $Restart
+$restartRecord = Decode $Restart
+$text = $utf8.GetString($Master,131072,$Master.Length-131072)
+Need ($text.EndsWith([string][char]10,[StringComparison]::Ordinal)) 'JOURNAL_FINAL_LF_MISSING'
+$lines = $text.Split([char]10)
+Need ($lines.Length -eq 7 -and $lines[6].Length -eq 0) 'JOURNAL_SUCCESS_SHAPE'
+$start = $lines[0] | ConvertFrom-Json -AsHashtable
+$end = $lines[5] | ConvertFrom-Json -AsHashtable
+Need ($start.kind -ceq 'cc02-admission-1' -and $start.approvalSha -ceq $Intake.scopeSha -and
+    $start.run -cmatch '^[0-9a-f]{32}$' -and $start.bootId -cmatch '^[0-9a-f]{32}$' -and
+    $start.sourceSha -cmatch '^[0-9a-f]{64}$' -and $end.kind -ceq 'cc02-final-1' -and
+    $end.verdict -ceq 'PASS' -and $end.starts -eq 4 -and $end.daclCalls -eq 1 -and
+    $end.scope -ceq 'PROCESS_RECREATION_ONLY') 'RUNNER_JOURNAL_ADMISSION_OR_RESULT'
+Need ($initialRecord.schema -ceq 'cc02-slot-initial-2' -and $initialRecord.run -ceq $start.run -and
+    $initialRecord.bootId -ceq $start.bootId -and $initialRecord.sourceSha -ceq $start.sourceSha -and
+    (IsTrue $initialRecord.fresh) -and $initialRecord.priorSuites -eq 0 -and
+    $restartRecord.schema -ceq 'cc02-slot-restart-2' -and $restartRecord.run -ceq $start.run -and
+    $restartRecord.bootId -ceq $start.bootId -and $restartRecord.sourceSha -ceq $start.sourceSha -and
+    $restartRecord.initialSha -ceq $initialSha) 'SYNTHETIC_RUN_ID_LINK'
+
+$names=@('ObserverBefore','Writer','Recovery','ObserverAfter')
+$phaseFacts = @()
+$rows = @(for($i=0;$i -lt 4;$i++){
+    $saved=$lines[$i+1]|ConvertFrom-Json -AsHashtable
+    $independent=$Intake.receiver.phases[$i]
+    Need ($saved.phase -ceq $names[$i] -and $independent.phase -ceq $names[$i] -and
+        $independent.state -ceq 'OFFER_RECORDED' -and (IsTrue $independent.terminal.confirmed) -and
+        $saved.pid -eq $independent.pid -and $saved.pid -gt 0 -and
+        $saved.created -ceq $independent.created -and $saved.created -ceq $independent.terminal.created -and
+        $saved.exited -ceq $independent.terminal.exited -and $saved.exitCode -eq 0 -and
+        $independent.terminal.exitCode -eq 0 -and (IsTrue $saved.terminal) -and (IsTrue $saved.stdoutEof) -and
+        (IsTrue $saved.stderrEof) -and (IsFalse $saved.timeout) -and $null -eq $saved.issue) 'JOURNAL_PHASE_ORIGINAL_PROCESS_BINDING'
+    $stdout=[Convert]::FromBase64String($saved.stdoutBase64)
+    $stderr=[Convert]::FromBase64String($saved.stderrBase64)
+    Need ($stdout.Length -gt 0 -and $stdout.Length -le 5479 -and $stderr.Length -eq 0) 'PROBE_STREAM_SCOPE'
+    $fact=Decode $stdout
+    $neededSid=if($i -in 0,3){'S-1-5-21-3999791725-3004789629-844009965-1001'}else{$initialRecord.ownerSid}
+    Need ($fact.schema -ceq 'cc02-slot-phase-2' -and $fact.phase -ceq $names[$i] -and
+        $fact.verdict -ceq 'PASS' -and $fact.run -ceq $start.run -and $fact.bootId -ceq $start.bootId -and
+        $fact.initialSha -ceq $initialSha -and $fact.sourceSha -ceq $start.sourceSha -and
+        $fact.pid -eq $saved.pid -and $fact.created -ceq $saved.created -and $fact.tokenSid -ceq $neededSid -and
+        $fact.bCreateCalls -eq 0 -and (IsFalse $fact.allowsLaunch) -and @($fact.closeIssues).Count -eq 0 -and
+        $null -ne $fact.accounting -and $fact.accounting.live -eq 0) 'PROBE_ORIGINAL_REPORT_LINK'
+    $phaseFacts+=,$fact.facts
+    [ordered]@{
+        phase=$names[$i];pid=$saved.pid;created=$saved.created;exited=$saved.exited;exitCode=0
+        stdoutEof=$true;stderrEof=$true;stdoutBytes=$stdout.Length;stderrBytes=0
+        stdoutSha256=BytesHash $stdout;stderrSha256=BytesHash $stderr;reportedAccounting=$fact.accounting
+        lastStdoutWrite=[ordered]@{tailCalls=1;tailWriteBytes=$stdout.Length}
+    }
+})
+$before=$phaseFacts[0]
+$writer=$phaseFacts[1]
+Need ((IsTrue $before.aAbsent) -and (IsTrue $before.bAbsent) -and (IsTrue $before.directoryRightsDenied)) 'OBSERVER_BEFORE_RIGHTS_OR_FRESHNESS'
+$race=@($writer.raceCodes)
+$fixtureSha=BytesHash ([Text.Encoding]::ASCII.GetBytes("SYN-A!"+[char]10))
+$claimSha=BytesHash ([Text.Encoding]::ASCII.GetBytes("CC02-SLOT-V1 CLAIM "+$start.run+[char]10))
+Need ($writer.stageId -cmatch '^[0-9a-f]{48}$' -and $writer.stageId -ceq $writer.publishedId -and
+    $writer.claimId -cmatch '^[0-9a-f]{48}$' -and $writer.moveWin32 -eq 0 -and
+    (IsTrue $writer.stageFlush) -and (IsTrue $writer.stageWriteHandleClosed) -and (IsTrue $writer.claimFlush) -and
+    $writer.fixtureSha -ceq $fixtureSha -and $writer.claimSha -ceq $claimSha -and
+    $writer.beforeSha -ceq $rows[0].stdoutSha256 -and $writer.pendingPublishSd -ceq $initialRecord.stagingSd -and
+    $race.Count -eq 2 -and @($race|Where-Object {$_ -eq 0}).Count -eq 1 -and
+    @($race|Where-Object {$_ -in 80,183}).Count -eq 1) 'WRITER_PUBLICATION_AND_CLAIM'
+Need ($restartRecord.oldPid -eq $rows[1].pid -and $restartRecord.oldCreated -ceq $rows[1].created -and
+    $restartRecord.oldExited -ceq $rows[1].exited -and $restartRecord.oldExitCode -eq 0 -and
+    $restartRecord.beforeSha -ceq $rows[0].stdoutSha256 -and $restartRecord.writerSha -ceq $rows[1].stdoutSha256 -and
+    $restartRecord.claimId -ceq $writer.claimId -and $restartRecord.claimSha -ceq $claimSha -and
+    $restartRecord.publishedId -ceq $writer.publishedId -and $restartRecord.fixtureSha -ceq $fixtureSha -and
+    $restartRecord.stagingSd -ceq $initialRecord.stagingSd -and $restartRecord.publishedSd -ceq $initialRecord.publishedSd -and
+    (IsTrue $restartRecord.originalTerminalObserved) -and (IsTrue $restartRecord.originalStdoutEof) -and
+    (IsTrue $restartRecord.originalStderrEof) -and (IsTrue $restartRecord.suiteContinuity) -and
+    (IsTrue $restartRecord.publishedAclConfirmed) -and (IsTrue $restartRecord.stageSync) -and
+    (IsTrue $restartRecord.publishedSync) -and (IsTrue $restartRecord.authoritySync)) 'RECREATION_SEAL_AND_WRITER_TERMINAL'
+foreach($i in 2,3){
+    $fact=$phaseFacts[$i]
+    Need ($fact.a -ceq 'CONSUMED' -and $fact.b -ceq 'NOT_CONSUMED' -and $fact.simulatedU -ceq 'UNKNOWN' -and
+        $fact.oldPid -eq $rows[1].pid -and $fact.oldCreated -ceq $rows[1].created -and
+        (IsTrue $fact.originalTerminalSealed) -and $fact.claimId -ceq $writer.claimId -and
+        $fact.publishedId -ceq $writer.publishedId) 'RECOVERY_CONSUMPTION_OR_IDENTITY'
+}
+[ordered]@{
+    state='FOUR_ORIGINAL_STAGE_REPORTS_JOINED'
+    masterSha=$Intake.masterSha;initialSha=$initialSha;restartSha=$restartSha;run=$start.run
+    stages=$rows;runnerFinal=$end;journalFinalBytes=$utf8.GetByteCount($lines[5])+1
+    journalWorkBytes=($utf8.GetByteCount($text)-$utf8.GetByteCount($lines[5])-1)
+    resourceAndPhysicalAuditStillRequired=$true
+    goalComplete=$false
+}

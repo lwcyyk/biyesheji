@@ -1,0 +1,144 @@
+"""Read-only PE import/export/method-table binding for the existing clock path."""
+from pathlib import Path
+from _sha2 import sha256
+import json,os,struct,traceback
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+target=Path(r'D:\G2-CC02-FormalHostCode-V1\G2_PY312_MINZIP_V1\python312.dll')
+data=target.read_bytes()
+assert len(data)==6985520 and sha256(data).hexdigest()=='2282a411081ddcb1a0ccac97b9bf9cdc1ab2b0d2976a7aeb5b3985096be92597'
+def u16(p):return struct.unpack_from('<H',data,p)[0]
+def u32(p):return struct.unpack_from('<I',data,p)[0]
+def u64(p):return struct.unpack_from('<Q',data,p)[0]
+pe=u32(60);assert data[pe:pe+4]==b'PE\0\0'
+opt=pe+24;assert u16(pe+4)==0x8664 and u16(opt)==0x20b
+base=u64(opt+24);sections=[]
+for i in range(u16(pe+6)):
+    p=opt+u16(pe+20)+40*i
+    sections.append(dict(name=data[p:p+8].rstrip(b'\0').decode(),virtual_size=u32(p+8),rva=u32(p+12),raw_size=u32(p+16),offset=u32(p+20),flags=u32(p+36)))
+def offset(rva):
+    for s in sections:
+        if s['rva']<=rva<s['rva']+s['raw_size']:return s['offset']+rva-s['rva']
+    raise ValueError(('UNBACKED_RVA',hex(rva)))
+def rva(p):
+    for s in sections:
+        if s['offset']<=p<s['offset']+s['raw_size']:return s['rva']+p-s['offset']
+    raise ValueError('UNBACKED_FILE_OFFSET')
+def string(r):
+    p=offset(r);end=data.index(0,p);assert end-p<=4096
+    return data[p:end].decode('ascii')
+def code(r,n):return data[offset(r):offset(r)+n]
+def executable(r):return any(s['rva']<=r<s['rva']+s['virtual_size']and s['flags']&0x20000000 for s in sections)
+def matches(b):
+    p=0;out=[]
+    while True:
+        p=data.find(b,p)
+        if p<0:return out
+        out.append(p);p+=1
+exports={};ep=offset(u32(opt+112));ordbase=u32(ep+16);nf=u32(ep+20);nn=u32(ep+24)
+functions=offset(u32(ep+28));names=offset(u32(ep+32));ords=offset(u32(ep+36))
+for i in range(nn):exports[string(u32(names+4*i))]=u32(functions+4*u16(ords+2*i))
+imports={};p=offset(u32(opt+120))
+while any(data[p:p+20]):
+    original,_,_,name,first=struct.unpack_from('<IIIII',data,p)
+    slot=offset(original or first);i=0
+    while u64(slot+8*i):
+        x=u64(slot+8*i)
+        if not x>>63:imports[first+8*i]=(string(name),string(x+2))
+        i+=1
+    p+=20
+clock_iat=next(k for k,v in imports.items()if v[1]=='GetTickCount64')
+assert clock_iat==0x28e530
+public=exports['_PyTime_GetMonotonicClockWithInfo'];convert=exports['_PyTime_AsSecondsDouble']
+assert public==0x27c240 and convert==0x10b0fc
+assert code(public,6)==bytes.fromhex('41 b8 01 00 00 00')and code(public+6,1)==b'\xe9'
+body=public+11+struct.unpack('<i',code(public+7,4))[0];assert body==0x10b274
+call=body+0x11
+assert code(call,2)==b'\xff\x15'
+assert call+6+struct.unpack('<i',code(call+2,4))[0]==clock_iat
+assert code(body+0x17,10)==bytes.fromhex('49 b9 ff ff ff ff ff ff ff 7f')
+assert code(body+0x29,5)==bytes.fromhex('ba 40 42 0f 00')
+assert code(body+0x2e,4)==bytes.fromhex('4c 0f 46 c8')
+mulcall=body+0x37;assert code(mulcall,1)==b'\xe8'
+mul=mulcall+5+struct.unpack('<i',code(mulcall+1,4))[0];assert mul==0x10b324
+assert code(body+0x44,10)==bytes.fromhex('85 ff 74 08 85 c0 0f 88 9e 08')
+error_target=body+0x50+struct.unpack('<i',code(body+0x4c,4))[0]
+assert error_target==0x1ebb62
+assert bytes.fromhex('49 ba ff ff ff ff ff ff ff 7f')in code(mul,80)
+assert bytes.fromhex('49 f7 f9')in code(mul,80)
+assert bytes.fromhex('4d 0f af c1 33 c0 4c 89 01 c3')in code(mul,80)
+assert bytes.fromhex('83 c8 ff')in code(error_target,48)
+divrva=0x335920;assert struct.unpack('<d',code(divrva,8))[0]==1e9
+assert bytes.fromhex('f2 0f 5e 0d')in code(convert,80)
+
+# Connect the actual name/flags/function tuple to time's static module table.
+method_rows=[]
+for name_start in matches(b'\0monotonic\0'):
+    name_rva=rva(name_start+1)
+    for q in matches(struct.pack('<Q',base+name_rva)):
+        if q+32>len(data):continue
+        fn=u64(q+8)-base
+        if 0<=fn<u32(opt+56)and executable(fn)and u32(q+16)==4:
+            method_rows.append(dict(row_offset=q,row_rva=rva(q),name_rva=name_rva,function_rva=fn,flags=4))
+assert len(method_rows)==1,method_rows
+method=method_rows[0];assert method['function_rva']==0x10b06c
+fn=method['function_rva']
+assert code(fn,4)==bytes.fromhex('48 83 ec 28')
+assert code(fn+0xb,4)==bytes.fromhex('44 8d 42 01')
+assert code(fn+0xf,1)==b'\xe8'
+assert fn+0x14+struct.unpack('<i',code(fn+0x10,4))[0]==body
+assert code(fn+0x16,2)==bytes.fromhex('78 13')
+assert fn+0x22+struct.unpack('<i',code(fn+0x1e,4))[0]==convert
+assert code(fn+0x26,1)==b'\xe9'
+assert fn+0x2b+struct.unpack('<i',code(fn+0x27,4))[0]==exports['PyFloat_FromDouble']
+assert code(fn+0x2b,7)==bytes.fromhex('33 c0 48 83 c4 28 c3')
+table_start=method['row_offset']
+def valid_row(q):
+    try:
+        text=string(u64(q)-base);entry=u64(q+8)-base
+        return len(text)<64 and text.replace('_','').isalnum()and executable(entry)and 0<u32(q+16)<0x100
+    except(ValueError,UnicodeError,struct.error):return False
+while valid_row(table_start-32):table_start-=32
+table_rva=rva(table_start);table=[];q=table_start
+while valid_row(q):table.append(dict(name=string(u64(q)-base),function_rva=u64(q+8)-base,flags=u32(q+16)));q+=32
+assert any(x['name']=='time'for x in table)and any(x['name']=='monotonic_ns'for x in table)
+module_defs=[]
+for q in matches(struct.pack('<Q',base+table_rva)):
+    try:
+        if string(u64(q-24)-base)=='time':module_defs.append(dict(definition_rva=rva(q-64),methods_field_rva=rva(q),table_rva=table_rva))
+    except(ValueError,UnicodeError,struct.error):pass
+assert len(module_defs)==1,module_defs
+inittab_rva=u64(offset(exports['PyImport_Inittab']))-base
+inits=[]
+for i in range(256):
+    q=offset(inittab_rva)+16*i
+    if not u64(q):break
+    if string(u64(q)-base)=='time':inits.append(u64(q+8)-base)
+assert len(inits)==1
+init=inits[0];assert code(init,3)==bytes.fromhex('48 8d 0d')
+assert init+7+struct.unpack('<i',code(init+3,4))[0]==module_defs[0]['definition_rva']
+
+chunks=[dict(name=n,rva=hex(x),bytes=len(code(x,z)),sha256=sha256(code(x,z)).hexdigest(),hex=code(x,z).hex())for n,x,z in
+        [('time_monotonic_method',fn,0x32),('public_monotonic_with_info',public,11),('shared_monotonic',body,0x100),('time_multiply',mul,0x50),('seconds_double',convert,0x5e),('overflow_error',error_target,0x2e),('time_initializer',init,16)]]
+out=dict(schema='g2-current-immutable-PE-specific-monotonic-path-attestation/1',
+ state='PASS_EXACT_MACHINE_PATH; LIVE_BINDING_AND_FULL_G4_SEPARATE',
+ provider=dict(path=str(target),bytes=len(data),sha256=sha256(data).hexdigest(),preferred_base=hex(base)),
+ import_binding=dict(iat_rva=hex(clock_iat),dll=imports[clock_iat][0],symbol=imports[clock_iat][1]),
+ static_binding=dict(import_inittab_rva=hex(inittab_rva),time_initializer_rva=hex(init),module_definition=module_defs[0],method=method,table=table),
+ exports=dict(public=hex(public),convert=hex(convert),PyFloat_FromDouble=hex(exports['PyFloat_FromDouble'])),
+ path_semantics=['time method table monotonic is METH_NOARGS and points to function10b06c',
+ 'That function calls shared10b274 with info=NULL and raise_exc=1; negative result returns NULL',
+ 'The shared function calls the GetTickCount64 IAT, clamps unsigned ticks to INT64_MAX, then checks signed multiplication by1000000',
+ 'Multiply overflow takes the negative error branch before numeric PyFloat creation; success nanoseconds fit signed64',
+ 'Success goes through _PyTime_AsSecondsDouble with IEEE binary64 divisor1000000000 and then PyFloat_FromDouble'],
+ clock18_consequence=dict(upper_numeric_seconds_exclusive=1e10,
+   lower_at_least_one_requires_S_tick_1000_and_same_nondecreasing_clock=True,
+   representation_bound=18,scope='Unmodified original builtin/PE path with previously stated clock/lifetime assumptions; UNKNOWN strings and injected clocks separate'),
+ current_specific_PE_clock_path_verified=True,whole_PE_build_to_reference_source_attested=False,
+ live_time_builtin_pointer_observed=False,full_G4=False,full_R1_R8=False,
+ machine_chunks=chunks,reference_source_lock=ref(R/'G2_CPYTHON_CLOCK_REFERENCE_SOURCE_LOCK_V1.json'),
+ audit_source=ref(Path(__file__)),project_source_edits=0,project_Native_calls=0,
+ formal_Native_starts=0,formal_quota_consumed=0,new_research_candidate_mechanisms=0,
+ G2_GOAL_COMPLETED=False)
+b=json.dumps(out,ensure_ascii=False,indent=2).encode()+b'\n';assert len(b)<65536
+with(R/'G2_PY312_CLOCK_PE_PATH_ACTUAL_V1.json').open('xb')as f:assert f.write(b)==len(b);f.flush();os.fsync(f.fileno())
+print(json.dumps(dict(state=out['state'],method_rva=hex(fn),shared_rva=hex(body),clock_iat=hex(clock_iat),static_time_initializer=hex(init))))

@@ -1,0 +1,168 @@
+$ErrorActionPreference = 'Stop'
+$workspace = $PSScriptRoot
+if (!$workspace) { $workspace = (Get-Location).ProviderPath }
+$oldLeaf = 'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V9.ps1'
+$newLeaf = 'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V10.ps1'
+$utf8 = [Text.UTF8Encoding]::new($false,$true)
+
+function Load-ProbeAst([string]$Leaf) {
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $workspace $Leaf),
+        [ref]$tokens,[ref]$errors)
+    if ($errors.Count) { throw ($errors | Out-String) }
+    return $ast
+}
+
+function Definition($Ast,[string]$Name) {
+    $self = $Ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -ceq $Name},$true)
+    if ($null -eq $self) { throw "No function $Name" }
+    return $self.Extent.Text
+}
+
+$baseline = Load-ProbeAst $oldLeaf
+$candidate = Load-ProbeAst $newLeaf
+$bindings = (Definition $baseline 'New-NativeMethods')
+$encoding = (Definition $baseline 'Hex')
+if ($bindings -cne (Definition $candidate 'New-NativeMethods') -or
+    $encoding -cne (Definition $candidate 'Hex')) { throw 'Fixture ABI changed' }
+. ([scriptblock]::Create($bindings))
+. ([scriptblock]::Create($encoding))
+. ([scriptblock]::Create((Definition $baseline 'Handle-Facts').Replace('function Handle-Facts','function OldFacts')))
+. ([scriptblock]::Create((Definition $candidate 'Handle-Facts').Replace('function Handle-Facts','function NewFacts')))
+$Native = New-NativeMethods
+
+function Require([bool] $Condition,[string] $Code) {
+    if (!$Condition) { throw $Code }
+}
+
+function Use-Budget([string] $Operation,[int] $Calls=1,[int] $Read=0) {
+    [void]$script:actions.Add([pscustomobject]@{op=$Operation;calls=$Calls;requested=$Read})
+}
+
+function Open-FixtureObject([string]$Path,[bool]$Directory,[uint32]$Mask=0x20080) {
+    $flags = if ($Directory) { 0x02200000 } else { 0x00200000 }
+    $handle = $Native::CreateFileW($Path,$Mask,3,[IntPtr]::Zero,3,$flags,[IntPtr]::Zero)
+    $win32 = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($handle.ToInt64() -eq -1) { throw "OPEN_WIN32_$win32" }
+    return $handle
+}
+
+function Close-FixtureObject([IntPtr]$Handle) {
+    if ($Native::CloseHandle($Handle) -eq 0) { throw 'FIXTURE_CLOSE_FAILED' }
+}
+
+function Invoke-Facts([string]$Command,[IntPtr]$Handle,[string]$Path,[bool]$Directory) {
+    $script:actions = [Collections.Generic.List[object]]::new()
+    $value = $null
+    $issue = $null
+    try { $value = & $Command $Handle $Path $Directory }
+    catch { $issue = $_.Exception.Message }
+    $requested = 0
+    foreach ($action in $script:actions) { $requested += $action.requested }
+    return [ordered]@{value=$value;issue=$issue;calls=$script:actions.Count;requested=$requested;
+        operations=@($script:actions.ToArray() | ForEach-Object { $_.op })}
+}
+
+function Check-Facts([string]$Label,[string]$Path,[string]$Expected,[bool]$Directory,[int]$Delta,
+    [string]$Issue='', [uint32]$Mask=0x20080) {
+    $h = Open-FixtureObject $Path $Directory $Mask
+    try {
+        $legacy = Invoke-Facts 'OldFacts' $h $Expected $Directory
+        $next = Invoke-Facts 'NewFacts' $h $Expected $Directory
+        if ($Issue) {
+            Require ($next.issue -ceq $Issue -and $null -eq $next.value) "Unexpected rejection $Label : $($next.issue)"
+        } else {
+            Require (!$legacy.issue -and !$next.issue -and $legacy.value.id -ceq $next.value.id -and
+                $legacy.value.size -eq $next.value.size -and $legacy.value.links -eq $next.value.links) "Facts differ $Label : $($next.issue)"
+            Require (($legacy.calls - $next.calls) -eq $Delta) "Unexpected operation delta $Label"
+        }
+        [void]$rows.Add([ordered]@{name=$Label;directory=$Directory;ordinary=$ordinaryCapture;
+            accessMask=('0x{0:x}' -f $Mask);legacy=$legacy;candidate=$next})
+    } finally { Close-FixtureObject $h }
+}
+
+function Write-Owned([string]$Path,[byte[]]$Bytes) {
+    $f = [IO.FileStream]::new($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try { $f.Write($Bytes,0,$Bytes.Length) }
+    finally { $f.Dispose() }
+}
+
+$rows = [Collections.Generic.List[object]]::new()
+$script:Dirs = @{}
+$script:Held = [Collections.Generic.List[IntPtr]]::new()
+$ordinaryCapture = $false
+$Image = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+$Root = 'C:\ProgramData\G2-CC02-SlotQualification-V1'
+$Folders = [ordered]@{volume='C:\';parent='C:\ProgramData';root=$Root;tool=$Root+'\tool';staging=$Root+'\staging';
+    published=$Root+'\published';authority=$Root+'\authority';verifier=$Root+'\verifier'}
+$Names = @{ tool='tool\'+$oldLeaf }
+$volumeHandle = Open-FixtureObject 'C:\' $true
+$fixture = $null
+try {
+    $anchor = Invoke-Facts 'OldFacts' $volumeHandle 'C:\' $true
+    Require (!$anchor.issue -and $anchor.value.id.Length -eq 48 -and $anchor.calls -eq 3) 'Fixture C root not independently bound'
+    [void]$script:Held.Add($volumeHandle)
+    $script:Dirs.volume = @{ handle=$volumeHandle; id=$anchor.value.id }
+    Check-Facts 'volume-root' 'C:\' 'C:\' $true 0
+    foreach ($key in @('parent','root','tool','staging','published','authority','verifier')) {
+        Check-Facts "custody-directory-$key" $Folders[$key] $Folders[$key] $true 1
+    }
+    $ordinaryCapture = $true
+    Check-Facts 'ordinary-directory-tool' $Folders.tool $Folders.tool $true 0
+    $ordinaryCapture = $false
+    $protectedSource = $Root+'\'+$Names.tool
+    Check-Facts 'protected-probe-v9' $protectedSource $protectedSource $false 1 '' 0x20081
+    Check-Facts 'interpreter-two-link-exception' $Image $Image $false 0 '' 0x80
+
+    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    Require ($temp.StartsWith('C:\',[StringComparison]::OrdinalIgnoreCase) -and [IO.Directory]::Exists($temp)) 'Local temp root required'
+    $fixture = Join-Path $temp ('cc02-facts-'+[Guid]::NewGuid().ToString('N').Substring(0,10))
+    Require (!(Test-Path -LiteralPath $fixture)) 'Public fixture already exists'
+    $null = New-Item -Path $fixture -ItemType Directory
+    $Root = $fixture
+    $Folders = [ordered]@{ volume='C:\'; root=$Root; regularDir=$Root+'\owned-dir'; junction=$Root+'\junction' }
+    $Names = @{ left='left.raw';right='right.raw';linked='linked.raw' }
+    $left = Join-Path $fixture $Names.left
+    $right = Join-Path $fixture $Names.right
+    $linked = Join-Path $fixture $Names.linked
+    $suffix = 'z'*([Math]::Max(1,150-($fixture.Length-2)-1))
+    $Names.overflow = $suffix
+    $overflow = Join-Path $fixture $Names.overflow
+    Write-Owned $left ([byte[]](83,89,78,45,65,33,10))
+    Write-Owned $right ([byte[]](83,89,78,45,65,33,10))
+    Write-Owned $overflow ([byte[]](0))
+    $null = New-Item -ItemType Directory -Path $Folders.regularDir
+    $null = New-Item -ItemType Junction -Path $Folders.junction -Target $Folders.regularDir
+    Check-Facts 'public-single-link' $left $left $false 1
+    Check-Facts 'equal-bytes-wrong-name' $right $left $false 0 'HANDLE_VOLUME_NAME_MISMATCH'
+    Check-Facts 'long-query-truncation' $overflow $overflow $false 0 'FILE_ALL_INFORMATION_UNKNOWN'
+    Check-Facts 'public-reparse-directory' $Folders.junction $Folders.junction $true 0 'OBJECT_KIND_OR_REPARSE'
+    [void]$script:Held.Remove($volumeHandle)
+    Check-Facts 'missing-live-anchor' $left $left $false 0 'HANDLE_VOLUME_ANCHOR'
+    [void]$script:Held.Add($volumeHandle)
+    $script:Dirs.volume.id = ('0'*16)+$anchor.value.id.Substring(16)
+    Check-Facts 'wrong-volume-binding' $left $left $false 0 'HANDLE_VOLUME_NAME_MISMATCH'
+    $script:Dirs.volume.id = $anchor.value.id
+
+    $null = New-Item -ItemType HardLink -Path $linked -Target $left
+    Check-Facts 'public-multiple-links' $linked $linked $false 0 'FILE_LINK_OR_DELETE_PENDING'
+} finally {
+    try {
+        if ($fixture -and [IO.Directory]::Exists($fixture)) {
+            foreach ($file in @($linked,$left,$right,$overflow)) {
+                if ($file) { [IO.File]::Delete($file) }
+            }
+            foreach ($dir in @($Folders.junction,$Folders.regularDir)) {
+                if ($dir -and [IO.Directory]::Exists($dir)) { [IO.Directory]::Delete($dir,$false) }
+            }
+            [IO.Directory]::Delete($fixture,$false)
+        }
+    } finally { Close-FixtureObject $volumeHandle }
+}
+[ordered]@{schema='cc02-probe-volume-facts-v1';stockPS=$PSVersionTable.PSVersion.ToString();
+    oldSha=(Get-FileHash -LiteralPath (Join-Path $workspace $oldLeaf)).Hash.ToLowerInvariant();
+    newSha=(Get-FileHash -LiteralPath (Join-Path $workspace $newLeaf)).Hash.ToLowerInvariant();
+    volume=$anchor.value.id.Substring(0,16);rows=$rows.ToArray();probesStarted=0;formalStarts=0;
+    credentialReads=0;protectedWrites=0;publicFixtureCleaned=![IO.Directory]::Exists($fixture)} | ConvertTo-Json -Depth 9 -Compress

@@ -1,0 +1,141 @@
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+$previous=Join-Path $root 'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V12.ps1'
+$revised=Join-Path $root 'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V13.ps1'
+$previousSha=(Get-FileHash -LiteralPath $previous).Hash.ToLowerInvariant()
+if($previousSha -cne 'd7fd8e32ebb5ffa1854e3939fceebb544d86596dc46116193ab9315f42c0f4a9'){throw 'V12 freeze'}
+function Functions([string]$file) {
+    $t=$null;$e=$null
+    $ast=[Management.Automation.Language.Parser]::ParseFile($file,[ref]$t,[ref]$e)
+    if($e.Count){throw ($e|Out-String)}
+    $map=@{}
+    foreach($command in $ast.EndBlock.Statements){
+        if($command -is [Management.Automation.Language.FunctionDefinitionAst]){
+            $map[$command.Name]=$command.Extent.Text
+        }
+    }
+    $map
+}
+$old=Functions $previous
+$new=Functions $revised
+$allowed=@('Handle-Facts','Read-Object','Race-ClaimOpen','Probe-OrdinaryLeaf')
+$changed=@($new.Keys|Where-Object {$old[$_] -cne $new[$_]}|Sort-Object)
+if($old.Count -ne $new.Count -or ($changed -join ',') -cne (($allowed|Sort-Object) -join ',')){throw 'Candidate function boundary'}
+$oldRace=[regex]::Match($old['Race-ClaimOpen'],"Load-ScopedNative '([A-Za-z0-9+/=]+)' '([a-f0-9]{64})'").Groups[1].Value
+$newRace=[regex]::Match($new['Race-ClaimOpen'],"Load-ScopedNative '([A-Za-z0-9+/=]+)' '([a-f0-9]{64})'").Groups[1].Value
+if(!$oldRace -or $oldRace -cne $newRace){throw 'Race executable must be identical'}
+$raceBytes=[Convert]::FromBase64String($oldRace)
+$raceAsset=Join-Path $root 'CC02_FOUR_PHASE_R5_PUBLIC_PRECOMPILED_RACE_V1.dll'
+$raceSha=(Get-FileHash -LiteralPath $raceAsset).Hash.ToLowerInvariant()
+if($oldRace -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($raceAsset))){throw 'Embedded race byte identity'}
+
+$wanted=@('Require','New-ProbeFailure','Hash-Bytes','Hex','Load-ScopedNative','New-NativeMethods','Fixture-Path','Use-Budget',
+    'Use-Tail','Use-CloseBudget','Hold-Handle','Close-Owned','Race-ClaimOpen','Handle-Facts','Try-Open','Require-Open','Read-Object')
+function Require-Equal($cond,[string]$message){if(!$cond){throw $message}}
+function Measure-Variant($map,[string]$variant,[bool]$reuse){
+    $body=@(foreach($name in $wanted){$map[$name]})
+    if($body.Count -ne $wanted.Count -or $body -contains $null){throw 'Local extraction boundary'}
+    . ([ScriptBlock]::Create($body -join [char]10))
+    $Native=New-NativeMethods
+    $Root=Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) ('cc02-role-recheck-'+[Guid]::NewGuid().ToString('N'))
+    if([IO.Directory]::Exists($Root)){throw 'Fixture namespace collision'}
+    $null=[IO.Directory]::CreateDirectory($Root)
+    $Names=@{claim='race.claim';tool='self.read'}
+    $Folders=@{volume='C:\'}
+    $leaf=Fixture-Path 'claim'
+    $source=Fixture-Path 'tool'
+    $fixture=[byte[]]@(83,89,78,45,65,33,10)
+    $PhaseCallLimit=128;$PhaseTailLimit=19;$WorkCloseLimit=6;$Phase='Writer'
+    $script:Counts=[ordered]@{calls=0;reads=0;writes=0;closeCalls=0;tailCalls=0;live=0;peak=0;last='initial'}
+    $script:Held=[Collections.Generic.List[IntPtr]]::new()
+    $script:ClosingIssues=[Collections.Generic.List[string]]::new()
+    $script:PendingNativeRace=$null
+    $script:movedWorkCloses=0
+    $script:WorkDeadlineTicks=[Diagnostics.Stopwatch]::GetTimestamp()+12*[Diagnostics.Stopwatch]::Frequency
+    $script:CleanupDeadlineTicks=$script:WorkDeadlineTicks+3*[Diagnostics.Stopwatch]::Frequency
+    $script:Dirs=@{}
+    try{
+        [IO.File]::WriteAllBytes($source,$fixture)
+        $rootHandle=Require-Open (Try-Open 'C:\' 0x80 3 3 $true)
+        $rootFacts=Handle-Facts $rootHandle 'C:\' $true
+        $script:Dirs.volume=@{handle=$rootHandle;id=$rootFacts.id}
+        $script:Dirs.tool=@{id=$rootFacts.id}
+        $first=Require-Open (Try-Open $source 0x20081 1 3 $false)
+        $facts=Handle-Facts $first $source $false
+        $start=$script:Counts.calls;$readStart=$script:Counts.reads
+        $end=if($reuse){Handle-Facts $first $source $false $facts}else{Handle-Facts $first $source $false}
+        Require-Equal ($end.id -ceq $facts.id -and $end.size -eq 7 -and $end.links -eq 1) 'Same original facts mismatch'
+        $repeatCalls=$script:Counts.calls-$start
+        $repeatBytes=$script:Counts.reads-$readStart
+        $wrong=$null
+        $closed=$null
+        if($reuse){
+            $second=Require-Open (Try-Open $source 0x20081 1 3 $false)
+            $before=$script:Counts.calls
+            try{Handle-Facts $second $source $false $facts|Out-Null}
+            catch{$wrong=$_.Exception.Data['CC02Issue']}
+            Require-Equal ($wrong -ceq 'FILE_FACTS_ORIGINAL_HANDLE' -and $before -eq $script:Counts.calls) 'Different handle must stop locally'
+            Close-Owned $second
+        }
+        Close-Owned $first
+        if($reuse){
+            $before=$script:Counts.calls
+            try{Handle-Facts $first $source $false $facts|Out-Null}
+            catch{$closed=$_.Exception.Data['CC02Issue']}
+            Require-Equal ($closed -ceq 'FILE_FACTS_ORIGINAL_HANDLE' -and $before -eq $script:Counts.calls) 'Released handle must stop locally'
+        }
+        $start=$script:Counts.calls;$readStart=$script:Counts.reads
+        $whole=Read-Object $source 64KB 7 -PinnedSourceId $facts.id -CloseInWork
+        Require-Equal ($whole.sha -ceq (Hash-Bytes $fixture) -and $whole.id -ceq $facts.id) 'Source body or identity changed'
+        $wholeCalls=$script:Counts.calls-$start
+        $wholeBytes=$script:Counts.reads-$readStart
+
+        $start=$script:Counts.calls
+        $results=@(Race-ClaimOpen $leaf)
+        $winner=@($results|Where-Object {$_.error -eq 0})
+        $loser=@($results|Where-Object {$_.error -in @(80,183)})
+        Require-Equal ($results.Count -eq 2 -and $winner.Count -eq 1 -and $loser.Count -eq 1 -and
+            $results[0].issued -and $results[1].issued -and !$script:PendingNativeRace -and !$script:ClosingIssues.Count) 'Actual race ownership'
+        $raceWork=$script:Counts.calls-$start
+        Close-Owned $winner[0].h
+        $start=$script:Counts.calls
+        $conflicts=@(Race-ClaimOpen $leaf)
+        Require-Equal ($conflicts.Count -eq 2 -and @($conflicts|Where-Object {$_.error -in @(80,183)}).Count -eq 2) 'Existing leaf conflict'
+        $conflictWork=$script:Counts.calls-$start
+        Close-Owned $rootHandle
+        Require-Equal ($script:Held.Count -eq 0 -and $script:Counts.live -eq 0) 'Fixture handle leak'
+        [ordered]@{variant=$variant;repeatCalls=$repeatCalls;repeatBytes=$repeatBytes;sourceCalls=$wholeCalls;sourceReadRequests=$wholeBytes;
+            otherHandle=$wrong;closedHandle=$closed;raceWorkReserved=$raceWork;actualCreateNewCalls=2;wins=1;losses=1;
+            conflictWorkReserved=$conflictWork;ownedClosed=$true}
+    }finally{
+        foreach($h in $script:Held.ToArray()){[void]$Native::CloseHandle($h)}
+        [IO.File]::Delete($leaf)
+        [IO.File]::Delete($source)
+        [IO.Directory]::Delete($Root,$false)
+    }
+}
+$a=Measure-Variant $old 'V12' $false
+$b=Measure-Variant $new 'V13' $true
+if($a.repeatCalls-$b.repeatCalls -ne 1 -or $a.repeatBytes-$b.repeatBytes -ne 24 -or
+    $a.sourceCalls-$b.sourceCalls -ne 1 -or $a.sourceReadRequests-$b.sourceReadRequests -ne 24 -or
+    $a.raceWorkReserved -ne 17 -or $b.raceWorkReserved -ne 12 -or $a.conflictWorkReserved-$b.conflictWorkReserved -ne 5){
+    throw 'Final paired accounting'
+}
+$out=[ordered]@{schema='cc02-probe-same-handle-id-reuse-v1';recordedAt=(Get-Date).ToString('o');
+    platform=$PSVersionTable.PSVersion.ToString();previous=$a;revised=$b;changedFunctions=$changed;
+    raceBytes=$raceBytes.Length;raceSha256=$raceSha;candidateBytes=(Get-Item -LiteralPath $revised).Length;
+    candidateSha256=(Get-FileHash -LiteralPath $revised).Hash.ToLowerInvariant();
+    conditionalPhaseWork=@(80,107,103,131);oldPhaseWork=@(81,113,104,134);
+    sameHandleQuerySavings=6;racePrechargeSavings=5;queryBytesSaved=144;formalStarts=0;
+    credentialReads=0;protectedWrites=0;protectedPublication=$false;runtimeRebound=$false}
+$f=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_PROBE_SAME_HANDLE_ID_REUSE_ACTUAL_V1.json'),
+    [IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{
+    $json=$out|ConvertTo-Json -Depth 10 -Compress
+    $bytes=$enc.GetBytes($json+[char]10)
+    $f.Write($bytes,0,$bytes.Length)
+    $f.Flush($true)
+}finally{$f.Dispose()}
+$out|ConvertTo-Json -Depth 10 -Compress

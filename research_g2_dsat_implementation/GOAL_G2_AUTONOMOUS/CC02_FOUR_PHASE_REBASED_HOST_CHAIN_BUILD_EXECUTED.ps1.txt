@@ -1,0 +1,206 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Read-Text([string]$leaf){[IO.File]::ReadAllText((Join-Path $root $leaf),$enc)}
+function Read-Json([string]$leaf){Read-Text $leaf|ConvertFrom-Json -AsHashtable}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+function Write-New([string]$leaf,[byte[]]$content){
+    $f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($content);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Frozen([string]$leaf,[string]$sha,[int]$bytes){
+    $raw=[IO.File]::ReadAllBytes((Join-Path $root $leaf))
+    if($raw.Length -ne $bytes -or (Sha $raw) -cne $sha){throw "Source mismatch: $leaf"}
+    return ,$raw
+}
+function Substitutions([string]$s,$changes){
+    foreach($c in $changes.GetEnumerator()){
+        $needle=[string]$c.Key
+        $offset=$s.IndexOf($needle,[StringComparison]::Ordinal)
+        if($offset -lt 0 -or $offset -ne $s.LastIndexOf($needle,[StringComparison]::Ordinal)){
+            throw "Non-unique fixed source pin: $needle"
+        }
+        $s=$s.Replace($needle,[string]$c.Value)
+    }
+    $s
+}
+$before=Read-Json 'CC02_FOUR_PHASE_V30_RUNNER_SOURCE_BINDING_ACTUAL_V1.json'
+$now=Read-Json 'CC02_FOUR_PHASE_V30_RUNNER_SOURCE_BINDING_ACTUAL_V1.json'
+$previousChain=Read-Json 'CC02_FOUR_PHASE_SINGLE_HASH_HOST_CHAIN_BUILD_V1.json'
+$rebase=Read-Json 'CC02_FOUR_PHASE_RUNTIME_REBOOT_REBASE_ACTUAL_V1.json'
+if($rebase.oldRootExists -or $rebase.verifiedFileCount -ne 282 -or $rebase.oldExactByteCount -ne 282 -or
+    $rebase.oldFileIdMatches -ne 282 -or !$rebase.exactRelativeTpaSequence -or $rebase.actualPackage.status -cne 'Ok'){
+    throw 'Actual rebased session source gate'
+}
+$legacyEngine=Join-Path $rebase.oldRoot 'dependencies\native\powershell'
+$knownOuter=$previousChain.outer
+$knownOuter.candidate=$knownOuter.build
+$knownOuter.candidateSha256=$knownOuter.sha256
+$knownOuter.candidateBytes=$knownOuter.bytes
+$before.actualProtectionReadback=$true
+$oldHost=$previousChain.host
+$oldHost.embeddedTpaSha=$oldHost.tpaSha
+$oldHost.embeddedTpaBytes=$oldHost.tpaBytes
+$oldSup=$previousChain.supervisor
+$oldSup.buildSha=$oldSup.sha256
+$oldSup.buildBytes=$oldSup.bytes
+$oldSup.buildMvid=$oldSup.mvid
+$oldSup.linkedSources=$oldSup.links
+$knownOuter.pack=[ordered]@{path=(Join-Path $root $before.startupPack.leaf);bytes=$before.startupPack.bytes;sha256=$before.startupPack.sha256}
+$before.probe='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V13.ps1'
+$now.actualProtectionReadback=$before.actualProtectionReadback
+$oldNative=$before.startupPack.members[1]
+$null=Frozen $now.native.leaf $now.native.sha256 $now.native.bytes
+$null=Frozen $now.source $now.sha256 $now.bytes
+$null=Frozen $now.startupPack.leaf $now.startupPack.sha256 $now.startupPack.bytes
+$null=Frozen $knownOuter.candidate $knownOuter.candidateSha256 $knownOuter.candidateBytes
+$null=Frozen $oldSup.build $oldSup.buildSha $oldSup.buildBytes
+$null=Frozen $oldHost.exe $oldHost.exeSha $oldHost.exeBytes
+$null=Frozen $oldHost.dll $oldHost.dllSha $oldHost.dllBytes
+if(!$now.actualProtectionReadback -or $now.probeDaclSha -cne $before.probeDaclSha){throw 'Actual protection identity'}
+$tpa=Frozen $rebase.tpaLeaf $rebase.tpaSha256 $rebase.tpaBytes
+$assemblyPaths=$enc.GetString($tpa).Split([IO.Path]::PathSeparator)
+if($assemblyPaths.Count -ne 279){throw 'Same embedded source list'}
+$baseline=Read-Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$i=$baseline.IndexOf('$runtime=')
+$j=$baseline.IndexOf('$test=Build ')
+if($i -lt 0 -or $j -le $i){throw 'Historical compiler boundary'}
+$compiler=$baseline.Substring($i,$j-$i)
+$hostCompiler=$compiler.Replace("[IO.Directory]::EnumerateFiles("+[char]36+"runtime,'*.dll')",'$assemblyPaths').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+$hostCompiler=$hostCompiler.Replace('function Build(','function Build-HostPayload(')
+. ([scriptblock]::Create($hostCompiler))
+$exe='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V6.exe'
+$dll='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V6.dll'
+$hostLeaf='CC02_FOUR_PHASE_HOSTED_RUNNER_FIXED_ENTRY_V6.cs'
+$nativeLeaf='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_EMBEDDED_TPA_V8.cpp'
+$managed=Substitutions (Read-Text $oldHost.sources[0]) ([ordered]@{
+    $oldHost.exe=$exe
+    $before.sha256=$now.sha256
+    $oldNative.sha256=$now.native.sha256
+    ('ProbeLength='+$before.probeBytes)=('ProbeLength='+$now.probeBytes)
+    $before.probeSha=$now.probeSha
+    $before.probeFileId=$now.probeFileId
+})
+$managed=Substitutions $managed ([ordered]@{$legacyEngine=$rebase.engineRoot})
+$payload=Build-HostPayload 'CC02HostedRunnerEntryV6' @($managed)
+$payloadSha=Sha $payload
+$cpp=Read-Text $oldHost.sources[1]
+$escapedOld=$legacyEngine.Replace('\','\\')
+$escapedNew=$rebase.engineRoot.Replace('\','\\')
+if(([regex]::Matches($cpp,[regex]::Escape($escapedOld))).Count -ne ($rebase.tpaEntries+1)){throw 'Exact baked original TPA namespace'}
+$cpp=$cpp.Replace($escapedOld,$escapedNew)
+$guard='sizeof(EmbeddedTpa)=='+($oldHost.embeddedTpaBytes+1)
+$cpp=$cpp.Replace($guard,('sizeof(EmbeddedTpa)=='+($rebase.tpaBytes+1)))
+$native=Substitutions $cpp ([ordered]@{
+    $oldHost.dll=$dll
+    ([string]$oldHost.dllBytes+',"'+$oldHost.dllSha+'"')=($payload.Length.ToString()+',"'+$payloadSha+'"')
+})
+Write-New $hostLeaf ($enc.GetBytes($managed))
+Write-New $nativeLeaf ($enc.GetBytes($native))
+Write-New $dll $payload
+if(Test-Path -LiteralPath $exe){throw 'New native executable exists'}
+& 'C:\Strawberry\c\bin\g++.exe' '-std=c++17' '-Wall' '-Wextra' '-Wno-cast-function-type' '-Os' '-municode' '-DNTDDI_VERSION=0x0A000000' '-D_WIN32_WINNT=0x0A00' '-static-libgcc' '-static-libstdc++' '-o' $exe $nativeLeaf '-lbcrypt'
+if($LASTEXITCODE -ne 0){throw 'Native package rebuild'}
+$exeRaw=[IO.File]::ReadAllBytes((Join-Path $root $exe))
+$exeSha=Sha $exeRaw
+$nativeImage=[Text.Encoding]::Latin1.GetString($exeRaw)
+$wireTpa=[Text.Encoding]::Latin1.GetString($tpa)
+$at=$nativeImage.IndexOf($wireTpa,[StringComparison]::Ordinal)
+if($at -lt 0 -or $nativeImage.IndexOf($wireTpa,$at+1,[StringComparison]::Ordinal) -ge 0 -or
+    $exeRaw[$at+$tpa.Length] -ne 0 -or !$nativeImage.Contains($payloadSha) -or $nativeImage.Contains($oldHost.dllSha)){
+    throw 'Actual native payload or TPA binding'
+}
+
+$supervisorCompiler=$compiler.Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([scriptblock]::Create($supervisorCompiler))
+$supSourceName='CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V47.cs'
+$supBin='CC02_FOUR_PHASE_SUPERVISOR_EMBEDDED_TPA_CANDIDATE_V5.dll'
+$sup=Substitutions (Read-Text $oldSup.source) ([ordered]@{
+    $oldHost.exe=$exe
+    $oldHost.exeSha=$exeSha
+    ('RunnerScriptBytes = '+$before.bytes)=('RunnerScriptBytes = '+$now.bytes)
+    $before.sha256=$now.sha256
+    $oldNative.sha256=$now.native.sha256
+    ('ProbeScriptBytes = '+$before.probeBytes)=('ProbeScriptBytes = '+$now.probeBytes)
+    $before.probeSha=$now.probeSha
+    $before.probeFileId=$now.probeFileId
+    ('Pin(m,RunnerImage,'+$oldHost.exeBytes+','+$oldHost.exeBytes+',')=('Pin(m,RunnerImage,'+$exeRaw.Length+','+$exeRaw.Length+',')
+})
+Write-New $supSourceName ($enc.GetBytes($sup))
+$rxName='CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1'
+$receiver=[regex]::Match((Read-Text $rxName),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$receiver){throw 'Frozen Receiver boundary'}
+$supLinks=@($oldSup.linkedSources|ForEach-Object {$_.Replace($oldSup.source,$supSourceName)})
+$supParts=@($receiver)+@(foreach($p in $supLinks){if($p -cne $rxName){Read-Text $p}})
+$supBytes=Build 'CC02SupervisorEmbeddedTpaCandidateV47' $supParts
+$supSha=Sha $supBytes
+Write-New $supBin $supBytes
+$supAssembly=[Reflection.Assembly]::Load($supBytes)
+$supMvid=$supAssembly.ManifestModule.ModuleVersionId.ToString('D')
+$supType=$supAssembly.GetType('CC02FourPhaseEntryV32',$true)
+$static=[Reflection.BindingFlags]'NonPublic,Static'
+$prep=[Activator]::CreateInstance($supType.GetNestedType('Preparation',[Reflection.BindingFlags]'Public,NonPublic'),$true)
+$pin=$supType.GetMethod('Pin',$static)
+$path=[IO.Path]::Combine($root,$exe)
+$freq=[Diagnostics.Stopwatch]::Frequency
+$pinArgs=[object[]]@($prep,[string]$path,[int]$exeRaw.Length,[int]$exeRaw.Length,$exeSha,[int]150681,
+    ([Diagnostics.Stopwatch]::GetTimestamp()+10*$freq),$null)
+try{
+    $null=$pin.Invoke($null,$pinArgs)
+    if($null -eq $pinArgs[7] -or $prep.ReadRequests -ne $exeRaw.Length+1){throw 'V44 actual same-handle image'}
+}finally{if($null -ne $pinArgs[7]){$pinArgs[7].Dispose()}}
+
+$importName='CC02_FOUR_PHASE_OUTER_SUPERVISOR_GATE_IMPORT_V7.cs.txt'
+$import=Substitutions $sup ([ordered]@{
+    '    static void CheckGuard(JsonElement scope)'='    internal static void CheckGuard(JsonElement scope)'
+    '    static void CheckScopeSources(JsonElement scope)'='    internal static void CheckScopeSources(JsonElement scope)'
+})
+$physicalName='CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V10.cs.txt'
+$physical=Substitutions (Read-Text 'CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V9.cs.txt') ([ordered]@{
+    $before.source=$now.source
+    ($oldNative.leaf+'",'+$oldNative.bytes+',"'+$oldNative.sha256+'"')=
+        ($now.native.leaf+'",'+$now.native.bytes+',"'+$now.native.sha256+'"')
+    (','+$before.bytes+',"'+$before.sha256+'"')=(','+$now.bytes+',"'+$now.sha256+'"')
+    $before.probe='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V13.ps1'
+    $before.probeFileId=$now.probeFileId
+    ('ProbePath,'+$before.probeBytes+',"'+$before.probeSha+'"')=('ProbePath,'+$now.probeBytes+',"'+$now.probeSha+'"')
+    ($oldSup.build+'",'+$oldSup.buildBytes+',"'+$oldSup.buildSha+'"')=($supBin+'",'+$supBytes.Length+',"'+$supSha+'"')
+    ($oldHost.dll+'",'+$oldHost.dllBytes+',"'+$oldHost.dllSha+'"')=($dll+'",'+$payload.Length+',"'+$payloadSha+'"')
+    ($knownOuter.pack.path.Substring($knownOuter.pack.path.LastIndexOf('\')+1)+'",'+$knownOuter.pack.bytes+',"'+$knownOuter.pack.sha256+'"')=
+        ($now.startupPack.leaf+'",'+$now.startupPack.bytes+',"'+$now.startupPack.sha256+'"')
+})
+$outerName='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V12.cs.txt'
+$outerSource=Substitutions (Read-Text 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V11.cs.txt') ([ordered]@{
+    $oldSup.build=$supBin
+    $oldSup.buildMvid=$supMvid
+})
+Write-New $importName ($enc.GetBytes($import))
+Write-New $physicalName ($enc.GetBytes($physical))
+Write-New $outerName ($enc.GetBytes($outerSource))
+$outerCompiler=$supervisorCompiler.Replace('function Build(','function Build-Outer(').
+    Replace('WithDeterministic($true)','WithDeterministic($true).WithMainTypeName("CC02OuterFormalEntryV1")')
+. ([scriptblock]::Create($outerCompiler))
+$outerLinks=@(foreach($p in $knownOuter.linkedSources){
+    $p.Replace('CC02_FOUR_PHASE_OUTER_SUPERVISOR_GATE_IMPORT_V6.cs.txt',$importName).
+        Replace('CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V9.cs.txt',$physicalName).
+        Replace('CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V11.cs.txt',$outerName)
+})
+$outerParts=@($receiver)+@(foreach($p in $outerLinks){if($p -cne $rxName){Read-Text $p}})
+$outerBytes=Build-Outer 'CC02FourPhaseOuterFormalEntryCandidateV15' $outerParts
+$outerBin='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V15.dll'
+Write-New $outerBin $outerBytes
+$outerAssembly=[Reflection.Assembly]::Load($outerBytes)
+if($outerAssembly.EntryPoint.DeclaringType.Name -cne 'CC02OuterFormalEntryV1'){throw 'Entry point mismatch'}
+$row=[ordered]@{schema='cc02-current-runtime-rebased-chain-build-v1';recordedAt=(Get-Date).ToString('o');
+    binding=$now;host=[ordered]@{exe=$exe;exeBytes=$exeRaw.Length;exeSha=$exeSha;dll=$dll;dllBytes=$payload.Length;dllSha=$payloadSha;
+        sources=@($hostLeaf,$nativeLeaf);tpaBytes=$tpa.Length;tpaSha=$rebase.tpaSha256;actualTpaOffset=$at;paths=279};
+    supervisor=[ordered]@{source=$supSourceName;build=$supBin;bytes=$supBytes.Length;sha256=$supSha;mvid=$supMvid;
+        links=$supLinks;actualImagePinCalls=$prep.Calls;actualImagePinRequests=$prep.ReadRequests};
+    outer=[ordered]@{build=$outerBin;bytes=$outerBytes.Length;sha256=Sha $outerBytes;
+        mvid=$outerAssembly.ManifestModule.ModuleVersionId.ToString('D');linkedSources=$outerLinks};
+    formalStarts=0;credentialReads=0;protectedWrites=0;runtimeTrust='INCOMPLETE'}
+$json=$row|ConvertTo-Json -Depth 14 -Compress
+Write-New 'CC02_FOUR_PHASE_REBASED_HOST_CHAIN_BUILD_V1.json' ($enc.GetBytes($json+[char]10))
+$json

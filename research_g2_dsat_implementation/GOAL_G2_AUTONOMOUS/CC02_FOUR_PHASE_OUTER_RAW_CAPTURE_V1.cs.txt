@@ -1,0 +1,126 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+internal sealed class CC02OuterRawCaptureV1
+{
+    internal const int LaneLimit=4096,MaximumReadsPerLane=16;
+    internal const int RawBufferBytes=2*(LaneLimit+1);
+    readonly CC02OuterMasterTransferV4.Target target;
+    readonly Lane output,error;
+    readonly long deadline;
+    readonly Task collecting;
+    int observed;
+
+    CC02OuterRawCaptureV1(CC02OuterMasterTransferV4.Target target,NamedPipeServerStream stdout,NamedPipeServerStream stderr,long deadline)
+    {
+        if(target==null||target.OriginalProcess==null||target.OriginalProcess.IsClosed||
+            target.OriginalProcess.IsInvalid||stdout==null||stderr==null||ReferenceEquals(stdout,stderr)||
+            !stdout.IsConnected||!stderr.IsConnected||!stdout.CanRead||!stderr.CanRead||
+            Stopwatch.GetTimestamp()>=deadline)throw new InvalidOperationException("OUTER_RAW_ORIGINAL_LANES");
+        this.target=target;this.deadline=deadline;
+        output=new Lane(stdout,deadline);
+        error=new Lane(stderr,deadline);
+        collecting=Task.WhenAll(output.Read(),error.Read());
+    }
+
+    // The stage holds the server halves from the same explicit native inheritance list.
+    internal static CC02OuterRawCaptureV1 Start(CC02OuterMasterTransferV4.Target target,NamedPipeServerStream stdout,
+        NamedPipeServerStream stderr,long deadline)=>new CC02OuterRawCaptureV1(target,stdout,stderr,deadline);
+
+    internal bool HasPendingReads=>!collecting.IsCompleted;
+
+    internal async Task<Observation> ObserveOnceAsync(){
+        if(Interlocked.CompareExchange(ref observed,1,0)!=0)
+            throw new InvalidOperationException("OUTER_RAW_OBSERVATION_REUSED");
+        long left=deadline-Stopwatch.GetTimestamp();
+        if(left>0&&!collecting.IsCompleted){
+            int millis=(int)Math.Min(150000,Math.Max(1,left*1000/Stopwatch.Frequency));
+            using var timer=new CancellationTokenSource(millis);
+            try{await collecting.WaitAsync(timer.Token).ConfigureAwait(false);}
+            catch(OperationCanceledException) when(timer.IsCancellationRequested){}
+        }
+        return Observation.Take(this);
+    }
+
+    internal sealed class LaneResult
+    {
+        internal readonly byte[] Prefix;
+        internal readonly int Calls,Requested;
+        internal readonly bool Eof,Overflow;
+        internal readonly string Issue;
+        internal LaneResult(byte[] prefix,int calls,int requested,bool eof,bool overflow,string issue){
+            Prefix=prefix;Calls=calls;Requested=requested;Eof=eof;Overflow=overflow;Issue=issue;
+        }
+    }
+
+    sealed class Lane
+    {
+        readonly NamedPipeServerStream original;
+        readonly long deadline;
+        readonly byte[] bytes=new byte[LaneLimit+1];
+        readonly object gate=new object();
+        int count,calls,requested;
+        bool eof,overflow;
+        string issue;
+
+        internal Lane(NamedPipeServerStream original,long deadline){this.original=original;this.deadline=deadline;}
+
+        internal async Task Read(){
+            try{
+                while(true){
+                    int at,amount;
+                    lock(gate){
+                        if(Stopwatch.GetTimestamp()>=deadline){issue="OUTER_RAW_ISSUE_DEADLINE";return;}
+                        if(calls==MaximumReadsPerLane){issue="OUTER_RAW_REQUEST_LIMIT";return;}
+                        at=count;
+                        amount=bytes.Length-at;
+                        calls++;
+                        requested+=amount;
+                    }
+                    int got=await original.ReadAsync(bytes,at,amount,CancellationToken.None).ConfigureAwait(false);
+                    lock(gate){
+                        if(Stopwatch.GetTimestamp()>=deadline){issue="OUTER_RAW_REPLY_LATE";return;}
+                        if(got==0){eof=true;return;}
+                        count+=got;
+                        if(count>LaneLimit){overflow=true;issue="OUTER_RAW_BYTE_LIMIT";return;}
+                    }
+                }
+            }catch(Exception e) when(e is IOException||e is InvalidOperationException||e is UnauthorizedAccessException){
+                lock(gate){issue="OUTER_RAW_READ_FAILED";}
+            }
+        }
+
+        internal LaneResult Snapshot(){
+            lock(gate){
+                var prefix=bytes.AsSpan(0,Math.Min(count,LaneLimit)).ToArray();
+                return new LaneResult(prefix,calls,requested,eof,overflow,issue);
+            }
+        }
+    }
+
+    internal sealed class Observation
+    {
+        readonly CC02OuterMasterTransferV4.Target target;
+        internal readonly LaneResult Stdout,Stderr;
+        internal readonly bool Settled,TimedOut;
+        internal bool BothConfirmedEof=>Settled&&!TimedOut&&Stdout.Eof&&Stderr.Eof&&Stdout.Issue==null&&Stderr.Issue==null;
+
+        Observation(CC02OuterMasterTransferV4.Target target,LaneResult stdout,LaneResult stderr,bool settled,bool timedOut){
+            this.target=target;Stdout=stdout;Stderr=stderr;Settled=settled;TimedOut=timedOut;
+        }
+
+        internal static Observation Take(CC02OuterRawCaptureV1 owner){
+            bool settled=owner.collecting.IsCompletedSuccessfully;
+            bool timed=Stopwatch.GetTimestamp()>=owner.deadline||!settled;
+            return new Observation(owner.target,owner.output.Snapshot(),owner.error.Snapshot(),settled,timed);
+        }
+
+        internal bool BoundTo(SafeFileHandle process,int pid,long born)=>
+            ReferenceEquals(process,target.OriginalProcess)&&pid==target.Pid&&born==target.Created;
+    }
+}

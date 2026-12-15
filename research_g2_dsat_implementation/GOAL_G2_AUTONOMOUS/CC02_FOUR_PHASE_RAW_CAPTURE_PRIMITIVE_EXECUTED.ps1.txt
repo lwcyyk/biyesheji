@@ -1,0 +1,157 @@
+$ErrorActionPreference='Stop'
+$path=[IO.Path]::GetFullPath('CC02_FOUR_PHASE_RAW_CAPTURE_PRIMITIVE_ACTUAL_V1.json')
+if([IO.File]::Exists($path)){throw 'RAW_FIXTURE_ALREADY_RECORDED'}
+Add-Type -TypeDefinition @'
+using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Buffers.Text;
+using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+
+public sealed class CC02PublicRawCaptureV1 {
+    public byte[] Output {get;}=new byte[8193];
+    public byte[] Error {get;}=new byte[65537];
+    public const int RawCap=8193+65537;
+    public void Fill() {
+        for(int i=0;i<Output.Length;i++) Output[i]=(byte)(i*163+19);
+        for(int i=0;i<Error.Length;i++) Error[i]=(byte)(i*113+83);
+    }
+    static void Need(bool ok,string issue) {
+        if(!ok) throw new InvalidOperationException(issue);
+    }
+    void Widths(int output,int error) {
+        Need(output>=0 && output<Output.Length && error>=0 && error<Error.Length,"CAPTURE_COUNTS");
+    }
+    static void Put(Span<byte> sink,ref int position,ReadOnlySpan<byte> bytes) {
+        bytes.CopyTo(sink.Slice(position));
+        position+=bytes.Length;
+    }
+    static void Encode(Span<byte> sink,ref int position,ReadOnlySpan<byte> bytes) {
+        Need(Base64.EncodeToUtf8(bytes,sink.Slice(position),out int used,out int made)==OperationStatus.Done &&
+            used==bytes.Length,"BASE64_COMPLETION");
+        position+=made;
+    }
+    public byte[] RenderTerminal(int outputCount,int errorCount,byte[] phase,byte[] final) {
+        Widths(outputCount,errorCount);
+        var outer=",\"UnsealedPrefix\":"u8;
+        var outKey=",\"stdoutBase64\":\""u8;
+        var errKey="\",\"stderrBase64\":\""u8;
+        ReadOnlySpan<byte> closing=final==null?"\"}\n"u8:"\"}}\n"u8;
+        int wide=phase.Length-2+outKey.Length+errKey.Length+closing.Length+
+            Base64.GetMaxEncodedToUtf8Length(outputCount)+Base64.GetMaxEncodedToUtf8Length(errorCount);
+        if(final!=null)wide+=final.Length-2+outer.Length;
+        Need(wide<=99168,"RENDER_WIDTH");
+        var wire=new byte[wide];
+        int at=0;
+        if(final!=null){Put(wire,ref at,final.AsSpan(0,final.Length-2));Put(wire,ref at,outer);}
+        Put(wire,ref at,phase.AsSpan(0,phase.Length-2));
+        Put(wire,ref at,outKey);Encode(wire,ref at,Output.AsSpan(0,outputCount));
+        Put(wire,ref at,errKey);Encode(wire,ref at,Error.AsSpan(0,errorCount));
+        Put(wire,ref at,closing);
+        Need(at==wire.Length,"RENDER_LENGTH");
+        return wire;
+    }
+    public sealed class Result {
+        public int rawRetention=RawCap,stdoutKnown,stderrKnown,headerBytes,expectedFileBytes,returnedFileBytes,
+            writes,flushes,reads,closes;
+        public bool sameOriginalFile,stdoutPreserved,stderrPreserved,bothMetadataPreserved,unknownOutcomePreserved,
+            exactDigest,emptyTailNotInvented,ownedLeafRemoved;
+    }
+    public Result StoreUnknown(string path,int outputCount,int errorCount,byte[] phase,byte[] final) {
+        Widths(outputCount,errorCount);
+        Need(phase.Length<=320&&final.Length<=320,"METADATA_WIDTH");
+        var report=new Result {stdoutKnown=outputCount,stderrKnown=errorCount};
+        var header=new byte[32+phase.Length+final.Length];
+        "CC02RAW1"u8.CopyTo(header);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(8),1);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(12),0);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(16),outputCount);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(20),errorCount);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(24),phase.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(28),final.Length);
+        phase.CopyTo(header,32);final.CopyTo(header,32+phase.Length);
+        report.headerBytes=header.Length;
+        var verifiedLength=header.Length+outputCount+errorCount;
+        report.expectedFileBytes=verifiedLength;
+        byte[] expectedDigest;
+        using(var sha=IncrementalHash.CreateHash(HashAlgorithmName.SHA256)) {
+            sha.AppendData(header);
+            sha.AppendData(Output.AsSpan(0,outputCount));sha.AppendData(Error.AsSpan(0,errorCount));
+            expectedDigest=sha.GetHashAndReset();
+        }
+        using(var file=new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,
+            FileOptions.WriteThrough|FileOptions.DeleteOnClose)) {
+            var original=file.SafeFileHandle;
+            // Model a completion of both previously lent, uncommitted
+            // suffixes after the accepted prefix lengths were frozen.
+            Array.Fill(Output,(byte)0xc9,outputCount,Output.Length-outputCount);
+            Array.Fill(Error,(byte)0x91,errorCount,Error.Length-errorCount);
+            report.writes++;file.Write(header);
+            report.writes++;file.Write(Output,0,outputCount);
+            report.writes++;file.Write(Error,0,errorCount);
+            report.flushes++;file.Flush(true);
+            var observed=new byte[verifiedLength+1];
+            report.reads++;
+            int got=RandomAccess.Read(original,observed,0);
+            report.returnedFileBytes=got;
+            report.sameOriginalFile=ReferenceEquals(original,file.SafeFileHandle)&&!original.IsClosed;
+            report.bothMetadataPreserved=observed.AsSpan(0,header.Length).SequenceEqual(header);
+            report.stdoutPreserved=observed.AsSpan(header.Length,outputCount).SequenceEqual(Output.AsSpan(0,outputCount));
+            report.stderrPreserved=observed.AsSpan(header.Length+outputCount,errorCount).SequenceEqual(Error.AsSpan(0,errorCount));
+            report.unknownOutcomePreserved=BinaryPrimitives.ReadInt32LittleEndian(observed.AsSpan(12))==0;
+            report.emptyTailNotInvented=got==verifiedLength;
+            report.exactDigest=got==verifiedLength&&CryptographicOperations.FixedTimeEquals(expectedDigest,SHA256.HashData(observed.AsSpan(0,got)));
+        }
+        report.closes++;report.ownedLeafRemoved=!File.Exists(path);
+        return report;
+    }
+}
+'@
+$nativeFile=[IO.Path]::GetFullPath('CC02_RUNNER_V12_NATIVE.dll')
+$bytes=[IO.File]::ReadAllBytes($nativeFile)
+$sha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+if($sha -cne '981fbb824e0320c2238e3fca0d8692ac5ac3d0da05b8c68f6b93500ee3844aed'){throw 'EXACT_LEGACY_COMPONENT'}
+$older=[Reflection.Assembly]::Load($bytes).GetType('CC02SyntheticRunner.Native+Frame',$true)
+$flags=[Reflection.BindingFlags]'NonPublic,Instance'
+$stdoutField=$older.GetField('stdout',$flags)
+$stderrField=$older.GetField('stderr',$flags)
+$commit=$older.GetMethod('Commit',$flags)
+if($null -eq $commit){throw 'LEGACY_COMMIT_FIXTURE'}
+$lf=[string][char]10
+$phase=[Text.Encoding]::ASCII.GetBytes('{"phase":"Writer","terminal":true}'+$lf)
+$final=[Text.Encoding]::ASCII.GetBytes('{"verdict":"UNKNOWN","issue":"PUBLIC_TEST"}'+$lf)
+$fixture=[CC02PublicRawCaptureV1]::new();$fixture.Fill()
+$compared=@(foreach($counts in @(@(8192,65536),@(8191,65512),@(1,2),@(0,0),@(5479,0))){
+    foreach($kind in 'inline','wrapped'){
+        $old=[Activator]::CreateInstance($older)
+        $old.Begin()
+        [object[]]$left=$stdoutField.GetValue($old),[int]824,$fixture.Output,[int]0,[int]$counts[0]
+        [object[]]$right=$stderrField.GetValue($old),[int]11780,$fixture.Error,[int]0,[int]$counts[1]
+        $null=$commit.Invoke($old,$left);$null=$commit.Invoke($old,$right)
+        $old.Freeze()
+        $use=if($kind -ceq 'wrapped'){,$final}else{$null}
+        $n=$old.Render($phase,$use)
+        $exact=$fixture.RenderTerminal($counts[0],$counts[1],$phase,$use)
+        $data=$older.GetField('Wire').GetValue($old)
+        $same=$exact.Length -eq $n -and [Convert]::ToHexString($data,0,$n) -ceq [Convert]::ToHexString($exact)
+        if(-not $same){throw "WIRE_DRIFT $kind $counts"}
+        [pscustomobject]@{stdout=$counts[0];stderr=$counts[1];metadata=$kind;exactBytes=$n;same=$same}
+    }
+})
+$dest=[IO.Path]::Combine([IO.Path]::GetTempPath(),'CC02_RAW_PREFIX_'+[Guid]::NewGuid().ToString('N')+'.tmp')
+$unknown=[Text.Encoding]::ASCII.GetBytes('{"phase":"Writer","terminal":false}'+$lf)
+$snapshot=$fixture.StoreUnknown($dest,8191,65512,$unknown,$final)
+if(-not($snapshot.sameOriginalFile -and $snapshot.stdoutPreserved -and $snapshot.stderrPreserved -and
+    $snapshot.exactDigest -and $snapshot.unknownOutcomePreserved -and $snapshot.ownedLeafRemoved)){
+    throw 'RAW_CAPTURE_PERSISTENCE'
+}
+$report=[ordered]@{schema='cc02-public-raw-capture-primitive-v1';legacyComponentSha=$sha;legacyLaunchInvoked=$false;
+    terminalWireComparisons=$compared;suffixMutationModel=$snapshot;realFourPhaseStarts=0;protectedWrites=0;credentialReads=0}
+$json=$report|ConvertTo-Json -Depth 8 -Compress
+$enc=[Text.UTF8Encoding]::new($false).GetBytes($json+$lf)
+$log=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew)
+try{$log.Write($enc,0,$enc.Length);$log.Flush($true)}finally{$log.Dispose()}
+$json

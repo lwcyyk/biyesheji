@@ -1,0 +1,146 @@
+
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$read={param($name) [IO.File]::ReadAllText((Join-Path $root $name),$utf8)}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+function File-New([string]$path,[byte[]]$bytes){
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($bytes);$f.Flush($true)}finally{$f.Dispose()}
+}
+$loaderSource='CC02_FOUR_PHASE_R5_CURRENT_ROLE_DOTNET_LOADER_V1.cs.txt'
+$psSource='CC02_FOUR_PHASE_R5_CURRENT_ROLE_POWERSHELL_V1.ps1.txt'
+$memorySource='CC02_FOUR_PHASE_R5_CURRENT_ROLE_MEMORY_V1.cs.txt'
+Add-Type -TypeDefinition (& $read $memorySource) -ErrorAction Stop
+$prior=& $read 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$i=$prior.IndexOf('$runtime=')
+$j=$prior.IndexOf('$test=Build ')
+if($i -lt 0 -or $j -le $i){throw 'R5 current compile source boundary'}
+$compiler=$prior.Substring($i,$j-$i).Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([ScriptBlock]::Create($compiler))
+$loadRunner=Build 'CC02RoleDotnetLoaderV1' @((& $read $loaderSource))
+$psPath=Join-Path $root $psSource
+$psSize=([IO.FileInfo]$psPath).Length
+$psHash=(Get-FileHash -LiteralPath $psPath).Hash.ToLowerInvariant()
+$testRoot=Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) ('cc02-public-r5-window-'+[guid]::NewGuid().ToString('N'))
+if(Test-Path -LiteralPath $testRoot){throw 'Public R5 namespace collision'}
+$null=New-Item -ItemType Directory -Path $testRoot
+$loader=Join-Path $testRoot 'r5-loader.dll'
+$cfg=Join-Path $testRoot 'r5-loader.runtimeconfig.json'
+$dotnet='C:\Program Files\dotnet\dotnet.exe'
+$ps7='C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1116-1210-0_26.1116.1210.0_x64__3k8sg7r9htsxt\dependencies\native\powershell\pwsh.exe'
+$ps5='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+$cfgPayload=$utf8.GetBytes('{"runtimeOptions":{"tfm":"net9.0","framework":{"name":"Microsoft.NETCore.App","version":"9.0.10"},"rollForward":"Disable"}}')
+$roles=[ordered]@{}
+$record=@{}
+$maximum=268435456L
+function Quoted([string]$value) {return "'"+$value.Replace("'","''")+"'"}
+function Ps-Arguments([string]$role){
+    $script='$f=[IO.FileStream]::new('+(Quoted $psPath)+',[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)'+
+        ';try{$b=[byte[]]::new('+$psSize+');$n=$f.Read($b,0,$b.Length);if($n -ne $b.Length -or $f.Length -ne $b.Length){throw ''Fixture bytes''}'+
+        ';$s=[Security.Cryptography.SHA256]::Create();try{$h=([BitConverter]::ToString($s.ComputeHash($b))).Replace(''-'','''').ToLowerInvariant()}'+
+        'finally{$s.Dispose()};if($h -cne '+(Quoted $psHash)+'){throw ''Fixture source SHA''}'+
+        '; & ([scriptblock]::Create([Text.UTF8Encoding]::new($false,$true).GetString($b))) -Role '+(Quoted $role)+
+        ' -FixtureRoot '+(Quoted $testRoot)+'}finally{$f.Dispose()}'
+    @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',
+        [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script)))
+}
+function Start-Role([string]$name,[string]$image,[string[]]$arguments){
+    $cfg=[Diagnostics.ProcessStartInfo]::new($image)
+    $cfg.WorkingDirectory=$testRoot
+    foreach($arg in $arguments){$cfg.ArgumentList.Add([string]$arg)}
+    $cfg.UseShellExecute=$false;$cfg.CreateNoWindow=$true
+    $cfg.RedirectStandardInput=$true;$cfg.RedirectStandardOutput=$true;$cfg.RedirectStandardError=$true
+    $actor=[Diagnostics.Process]::Start($cfg)
+    $handle=$actor.SafeHandle
+    $epoch=$actor.StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture)
+    $roles[$name]=[ordered]@{process=$actor;original=$handle;creation=$epoch;image=$image;pid=$actor.Id;
+        ready=$actor.StandardOutput.ReadLineAsync();stderr=$actor.StandardError.ReadToEndAsync()}
+}
+function Receive-Line($task,[string]$state,[string]$role,[int]$pidExpected){
+    if(!$task.Wait(9000)){throw ('R5 barrier timeout '+$role)}
+    $line=$task.GetAwaiter().GetResult()
+    if(!$line -or $line.Length -gt 2048){throw ('R5 barrier width '+$role)}
+    $msg=$line|ConvertFrom-Json -AsHashtable
+    if($msg.state -cne $state -or $msg.role -cne $role -or $msg.pid -ne $pidExpected){throw ('R5 original role mismatch '+$role)}
+    $msg
+}
+function Sample([string]$epoch,[switch]$Terminal){
+    $rows=[Collections.Generic.List[object]]::new()
+    $lo=[Diagnostics.Stopwatch]::GetTimestamp()
+    foreach($r in $roles.GetEnumerator()){
+        $actor=$r.Value.process
+        if($actor.HasExited -ne $Terminal.IsPresent -or $actor.SafeHandle -ne $r.Value.original){throw 'R5 original liveness'}
+        if(!$Terminal -and $actor.StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture) -cne $r.Value.creation){
+            throw 'R5 process epoch changed'
+        }
+        $v=[CC02CurrentRoleMemory]::Read($actor)
+        $rows.Add([ordered]@{role=$r.Key;pid=$actor.Id;creation=$r.Value.creation;image=$r.Value.image;
+            currentWorking=$v[0];currentCommit=$v[1];peakWorking=$v[2];peakCommit=$v[3]})
+    }
+    $hi=[Diagnostics.Stopwatch]::GetTimestamp()
+    foreach($r in $roles.Values){if($r.process.HasExited -ne $Terminal.IsPresent){throw 'R5 liveness changed during sample'}}
+    $now=0L;$currentCommit=0L;$peak=0L;$commit=0L
+    foreach($r in $rows){$now+=$r.currentWorking;$currentCommit+=$r.currentCommit;$peak+=$r.peakWorking;$commit+=$r.peakCommit}
+    [ordered]@{epoch=$epoch;firstTick=$lo.ToString();lastTick=$hi.ToString();terminal=$Terminal.IsPresent;roles=$rows.ToArray();
+        currentWorking=$now;currentCommit=$currentCommit;sumLifetimePeakWorking=$peak;sumLifetimePeakCommit=$commit;
+        sampledUnderCap=$now -le $maximum -and $currentCommit -le $maximum;peakSumUnderCap=$peak -le $maximum -and $commit -le $maximum}
+}
+try{
+    File-New $loader $loadRunner
+    File-New $cfg $cfgPayload
+    Start-Role 'outer' $dotnet @($loader,'outer')
+    Start-Role 'supervisor' $dotnet @($loader,'supervisor')
+    Start-Role 'runner' $ps7 (Ps-Arguments 'runner')
+    Start-Role 'probe' $ps5 (Ps-Arguments 'probe')
+    $ready=@(foreach($r in $roles.GetEnumerator()){Receive-Line $r.Value.ready 'READY' $r.Key $r.Value.pid})
+    $quiet=Sample 'all-four-loaded'
+    $probe=$roles['probe'].process
+    $probe.StandardInput.WriteLine('warm')
+    $probe.StandardInput.Flush()
+    $warm=Receive-Line ($probe.StandardOutput.ReadLineAsync()) 'WARMED' 'probe' $probe.Id
+    if($warm.winners -ne 1 -or $warm.work -ne 23 -or $warm.tail -ne 1){throw 'R5 local race shape'}
+    $afterWarm=Sample 'all-four-alive-after-public-writer-race'
+    foreach($actor in $roles.Values){
+        $actor.remainder=$actor.process.StandardOutput.ReadToEndAsync()
+        $actor.process.StandardInput.WriteLine('release')
+        $actor.process.StandardInput.Close()
+    }
+    $shutdown=@(foreach($r in $roles.GetEnumerator()){
+        $actor=$r.Value.process
+        if(!$actor.WaitForExit(8000)){throw ('R5 original process wait '+$r.Key)}
+        if(![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($r.Value.remainder,$r.Value.stderr),2000)){
+            throw ('R5 original output EOF '+$r.Key)
+        }
+        $errorText=$r.Value.stderr.Result
+        if($actor.ExitCode -ne 0 -or $r.Value.remainder.Result.Length -or
+            ($errorText.Length -and $errorText -notmatch '(?s)^#< CLIXML\s*<Objs.*S="progress".*</Objs>\s*$')){
+            throw ('R5 child terminal '+$r.Key+' '+$actor.ExitCode+' '+$errorText)
+        }
+        [ordered]@{role=$r.Key;pid=$actor.Id;exit=$actor.ExitCode;creation=$r.Value.creation;
+            originalTerminal=$true;stdoutEof=$true;stderrEof=$true;progressSidebandBytes=$utf8.GetByteCount($errorText)}
+    })
+    $peaks=Sample 'original-handles-after-terminal' -Terminal
+    $record=[ordered]@{schema='cc02-current-four-role-r5-sample-v1';recordedAt=(Get-Date).ToString('o');
+        layout='two dotnet loaders, actual Runner V27 plus Native, actual protected Probe V11 and one public Writer function';
+        limitBytes=$maximum;ready=$ready;warm=$warm;samples=@($quiet,$afterWarm,$peaks);shutdown=$shutdown;
+        rolesOverlapped=4;externalMeasurementHost=$PID;fixtureOnly=$true;formalAdmissionR5='UNKNOWN';formalStarts=0;
+        credentialReads=0;protectedWrites=0;loaderSha256=(Sha $loadRunner)}
+}finally{
+    foreach($r in $roles.Values){
+        $actor=$r.process
+        if(!$actor.HasExited){
+            try{$actor.StandardInput.WriteLine('release');$actor.StandardInput.Close()}catch{}
+            if(!$actor.WaitForExit(3000)){$actor.Kill();$null=$actor.WaitForExit(3000)}
+        }
+        if($actor.HasExited){$actor.Dispose()}
+    }
+    foreach($file in @($loader,$cfg,(Join-Path $testRoot 'public-r5-only.claim'))){[IO.File]::Delete($file)}
+    [IO.Directory]::Delete($testRoot,$false)
+}
+$record.publicTempRemoved=![IO.Directory]::Exists($testRoot)
+File-New (Join-Path $root 'CC02_FOUR_PHASE_R5_CURRENT_ROLE_OVERLAP_ACTUAL_V1.json') (
+    $utf8.GetBytes(($record|ConvertTo-Json -Depth 14 -Compress)+[char]10))
+$record.samples|ForEach-Object{[pscustomobject]@{epoch=$_.epoch;working=$_.currentWorking;commit=$_.currentCommit;
+    peakWorking=$_.sumLifetimePeakWorking;peakCommit=$_.sumLifetimePeakCommit}}

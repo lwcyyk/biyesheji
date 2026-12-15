@@ -1,0 +1,9 @@
+# Conditional S source-catalog reuse candidate
+
+A workspace S candidate can reuse a provider digest only when its provider vector is bound and an independently qualified issuer is verified. It rechecks the received metadata handle's identity, exact length, ordinary-account read-only access and final file metadata. It retains the existing source-pin fields and adds `sha_origin` to identify issuer-supplied versus locally computed digests. In the current candidate the actual issuer flag has no setter and the formal path stops before dispatch.
+
+One synthetic component held and fully hashed ten real system files in the same process: 12,141,786 requested source bytes including ten EOF requests. While those original guards remained held, ten catalog-reference calls matched and marked issuer origin with **0 additional source-body requests**. The calls requested 62,560 bytes of metadata buffers and used 100 selected work calls; final guard rechecks and other costs are separate. A missing issuer and a changed digest were both rejected. The original component process exited 0 with stdout/stderr EOF and zero known handles.
+
+The provider-state fields add 104 named bytes relative to S31 in an x64 self-test. The new `sha_origin` field adds at most 22 bytes per source pin, or 2,112 bytes for the 96-pin structural maximum; complete report, B-H and 2 MiB qualification remain open.
+
+Root and Entry workspace candidates have been rebuilt with exact downstream hashes for this S. Their two existing Entry self-tests passed and missing-provider commands were rejected. These are static bindings and component checks; no external issuer, protected publication or formal chain was exercised. The three candidate images together are 18,944 bytes larger than the currently published Entry8/Root26/S30. Formal Native starts 0 and quota remains 1.

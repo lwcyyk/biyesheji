@@ -1,0 +1,178 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$read={param($name) [IO.File]::ReadAllText((Join-Path $root $name))}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+$receiver=[regex]::Match((& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V17.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$receiver){throw 'RECEIVER_SOURCE'}
+$pieces=@($receiver,(& $read 'CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V26.cs'),(& $read 'CC02_FOUR_PHASE_ARMED_SOURCE_ENVELOPE_V4.cs.txt'),
+    (& $read 'CC02_FOUR_PHASE_JOINT_ADMISSION_V1.cs.txt'),(& $read 'CC02_FOUR_PHASE_OUTER_MASTER_TRANSFER_V3.cs.txt'),
+    (& $read 'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V3.cs.txt'),(& $read 'CC02_FOUR_PHASE_OUTER_ADMISSION_WIRE_V1.cs.txt'))
+$fixture=@'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02OuterWirePublic
+{
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetProcessTimes(SafeProcessHandle process,out long born,out long gone,out long k,out long u);
+
+    static void Need(bool ok,string why){if(!ok)throw new InvalidOperationException(why);}
+    internal static long Deadline()=>Stopwatch.GetTimestamp()+15*Stopwatch.Frequency;
+
+    public static string Child(string name,int expectedParent){
+        int setup=0;
+        var pipe=new NamedPipeClientStream(".",name,PipeDirection.InOut,PipeOptions.Asynchronous);setup++;
+        object children;
+        try{
+            pipe.Connect(5000);setup++;
+            pipe.ReadMode=PipeTransmissionMode.Message;setup++;
+            var receive=new CC02OuterAdmissionWireV1.Receiver(pipe,expectedParent);
+            long deadline=Deadline();
+            int status=CC02FourPhaseEntryV26.RunFromWire(receive,deadline,out string issue,out var cost,out var original,
+                out var outcome,out var custody);
+            int repeat=CC02FourPhaseEntryV26.RunFromWire(receive,deadline,out string repeated,out var after,out _,out _,out _);
+            Need(status==2&&repeat==2&&original==null&&outcome==null&&custody==null&&after.Calls==0&&
+                repeated=="OUTER_INGRESS:OUTER_WIRE_RECEIVE_REUSED","FIXTURE_MUST_NOT_DISPATCH");
+            children=new {issue,receiveCalls=cost.Calls,readRequests=cost.ReadRequests,writeRequests=cost.WriteRequests,
+                repeatedCalls=after.Calls,pid=Environment.ProcessId};
+        }finally{pipe.Dispose();}
+        return JsonSerializer.Serialize(new {transportSetupCalls=setup,transportCloseCalls=1,children});
+    }
+
+    static byte[] FixtureFrame(){
+        var scope=new byte[8192];scope.AsSpan().Fill((byte)' ');
+        "{\"mode\":\"run\",\"jointAdmissionSha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"budget\":{\"workCalls\":896,\"workRead\":1,\"tailCalls\":128,\"tailRead\":1,\"peakProcesses\":3,\"peakHandles\":1,\"namedBufferBytes\":1,\"workWrite\":1,\"tailWrite\":1,\"persistBytes\":1,\"peakWorkingSet\":1,\"peakPrivateCommit\":1,\"combinedProofComplete\":false}}"u8.CopyTo(scope);
+        var proof=new byte[4096];proof.AsSpan().Fill(57);
+        return CC02OuterAdmissionWireV1.Pack(new byte[24],new byte[32],SHA256.HashData(scope),SHA256.HashData(proof),
+            new byte[112],scope,proof,new byte[2801],new byte[9216]);
+    }
+
+    static object Exercise(string mode,byte[] code,string image){
+        string name="cc02-admission-wire-"+Guid.NewGuid().ToString("N");
+        object row;
+        int setup=0;
+        bool wrongClient=mode=="wrong-client",wrongServer=mode=="wrong-server";
+        var pipe=new NamedPipeServerStream(name,PipeDirection.InOut,1,PipeTransmissionMode.Message,PipeOptions.Asynchronous,
+            0,CC02OuterAdmissionWireV1.MaximumFrame+1);setup++;
+        bool closed=false;
+        try {
+            string hash=Convert.ToHexString(SHA256.HashData(code)).ToLowerInvariant();
+            string boot="$ErrorActionPreference='Stop';$s=[Console]::OpenStandardInput();$b=[byte[]]::new("+code.Length+
+                ");$s.ReadExactly($b);if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant() -cne '"+hash+
+                "'){exit 7};$null=[Reflection.Assembly]::Load($b);[Console]::WriteLine([CC02OuterWirePublic]::Child('"+name+"',"+
+                (wrongServer?Environment.ProcessId+1:Environment.ProcessId)+"));exit 0";
+            var start=new ProcessStartInfo(image,"-NoLogo -NoProfile -NonInteractive -EncodedCommand "+Convert.ToBase64String(Encoding.Unicode.GetBytes(boot))){
+                UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true};
+            using var child=Process.Start(start);
+            var original=child.SafeHandle;
+            Need(GetProcessTimes(original,out long birth,out long before,out _,out _)&&birth>0&&before==0,"OWN_CHILD_CREATION");
+            var stdout=child.StandardOutput.ReadToEndAsync();var stderr=child.StandardError.ReadToEndAsync();
+            var stdin=child.StandardInput.BaseStream;
+            stdin.Write(code,0,code.Length);stdin.Flush();child.StandardInput.Close();
+            using(var connected=new CancellationTokenSource(5000)){pipe.WaitForConnectionAsync(connected.Token).GetAwaiter().GetResult();setup++;}
+            byte[] frame=FixtureFrame();
+            Need(frame.Length==24561&&frame.Length==CC02OuterAdmissionWireV1.MaximumFrame,"MAX_REQUEST_SHAPE");
+            int sendCalls=0,sendRead=0,sendWrite=0;
+            string sendIssue=null;
+            if(mode=="short-frame"||mode=="overwide"||mode=="bad-digest"){
+                if(mode=="short-frame")Array.Resize(ref frame,255);
+                else if(mode=="overwide")Array.Resize(ref frame,CC02OuterAdmissionWireV1.MaximumFrame+1);
+                else frame[256]^=1;
+                using var sendLimit=new CancellationTokenSource(5000);
+                pipe.WriteAsync(frame,0,frame.Length,sendLimit.Token).GetAwaiter().GetResult();
+                sendCalls=1;sendWrite=frame.Length;
+            } else if(!wrongServer){
+                var transport=new CC02OuterAdmissionWireV1.Meter();
+                var tx=new CC02OuterAdmissionWireV1.Sender();
+                try{tx.Send(transport,pipe,wrongClient?child.Id+1:child.Id,frame,Deadline());}
+                catch(InvalidOperationException e){sendIssue=e.Message;}
+                sendCalls=transport.Calls;sendRead=transport.ReadRequests;sendWrite=transport.WriteRequests;
+                Need(sendIssue==(wrongClient?"OUTER_WIRE_WRONG_CLIENT":null),"SEND_ACTUAL_PEER");
+                bool repeated=false;
+                try{tx.Send(transport,pipe,child.Id,frame,Deadline());}
+                catch(InvalidOperationException e) when(e.Message=="OUTER_WIRE_SEND_REUSED"){repeated=true;}
+                Need(repeated&&transport.Calls==sendCalls,"SEND_REPLAY_CALLS");
+            }
+            pipe.Dispose();closed=true;
+            Need(child.WaitForExit(10000)&&Task.WaitAll(new Task[]{stdout,stderr},3000),"PUBLIC_WIRE_TERMINAL_"+mode);
+            Need(child.ExitCode==0&&stderr.Result.Length==0,"PUBLIC_WIRE_CHILD_"+mode+"/"+child.ExitCode+"/"+stderr.Result);
+            Need(GetProcessTimes(original,out long born,out long end,out _,out _)&&born==birth&&end>=born,"PUBLIC_ORIGINAL_EXIT");
+            using var doc=JsonDocument.Parse(stdout.Result);
+            var remote=doc.RootElement.GetProperty("children");
+            string expected=mode switch {
+                "exact"=>"PREPARED_SCOPE:COMBINED_EXECUTION_GATE",
+                "short-frame"=>"OUTER_INGRESS:OUTER_WIRE_MESSAGE_BOUNDARY",
+                "overwide"=>"OUTER_INGRESS:OUTER_WIRE_MESSAGE_BOUNDARY",
+                "bad-digest"=>"OUTER_INGRESS:OUTER_WIRE_SOURCE_DIGEST",
+                "wrong-server"=>"OUTER_INGRESS:OUTER_WIRE_WRONG_SERVER",
+                _=>null
+            };
+            if(expected!=null)Need(remote.GetProperty("issue").GetString()==expected,"WRONG_WIRE_RESULT_"+mode+"_"+remote.GetProperty("issue"));
+            else Need(remote.GetProperty("issue").GetString().StartsWith("OUTER_INGRESS:",StringComparison.Ordinal),"MISSING_CONTENT_MUST_BLOCK");
+            int receive=remote.GetProperty("receiveCalls").GetInt32();
+            Need(receive==(wrongServer?1:2)&&remote.GetProperty("repeatedCalls").GetInt32()==0,"EXACT_READ_REQUEST_COUNTS");
+            int newSetup=doc.RootElement.GetProperty("transportSetupCalls").GetInt32();
+            int close=doc.RootElement.GetProperty("transportCloseCalls").GetInt32()+1;
+            row=new {mode,setupCalls=setup+newSetup,senderCalls=sendCalls,receiverCalls=receive,closeCalls=close,
+                measuredTransportTotal=setup+newSetup+sendCalls+receive+close,senderReadBytes=sendRead,senderWriteBytes=sendWrite,
+                receiverReadBytes=remote.GetProperty("readRequests").GetInt32(),receiveIssue=remote.GetProperty("issue").GetString(),
+                replayCalls=0,originalTerminal=true,rawDualEof=true};
+        }finally{if(!closed)pipe.Dispose();}
+        return row;
+    }
+    public static string Run(byte[] code,string image){
+        string[] modes={"exact","short-frame","overwide","bad-digest","wrong-server","wrong-client"};
+        var rows=new object[modes.Length];for(int i=0;i<modes.Length;i++)rows[i]=Exercise(modes[i],code,image);
+        return JsonSerializer.Serialize(new {rows,sourceLoaderStreamsChargedSeparately=true,
+            fourPhaseStarts=0,credentialReads=0,protectedWrites=0});
+    }
+}
+'@
+
+$runtime='C:\Program Files\dotnet\shared\Microsoft.NETCore.App\9.0.10'
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $PSHOME 'Microsoft.CodeAnalysis.dll'))
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $PSHOME 'Microsoft.CodeAnalysis.CSharp.dll'))
+$refs=[Collections.Generic.List[Microsoft.CodeAnalysis.MetadataReference]]::new()
+foreach($path in [IO.Directory]::EnumerateFiles($runtime,'*.dll')){
+    try{[void][Reflection.AssemblyName]::GetAssemblyName($path)}catch [BadImageFormatException]{continue}
+    $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($path))
+}
+function Build([string]$name,[string[]]$parts){
+    [Microsoft.CodeAnalysis.SyntaxTree[]]$trees=@(foreach($part in $parts){[Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($part)})
+    $opts=[Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary)
+    $opts=$opts.WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release).WithDeterministic($true)
+    $compiler=[Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create($name,$trees,$refs,$opts)
+    $stream=[IO.MemoryStream]::new()
+    try{
+        $emit=$compiler.Emit($stream)
+        $errors=@($emit.Diagnostics|Where-Object Severity -In 'Warning','Error')
+        if(!$emit.Success -or $errors.Count){$errors|ForEach-Object ToString;throw 'OUTER_WIRE_BUILD'}
+        return ,$stream.ToArray()
+    }finally{$stream.Dispose()}
+}
+$sample=Build 'CC02OuterWirePublicFixtureV1' ($pieces+@($fixture))
+$mod=[Reflection.Assembly]::Load($sample)
+$json=[string]$mod.GetType('CC02OuterWirePublic',$true).GetMethod('Run').Invoke($null,[object[]]@($sample,[Environment]::ProcessPath))
+$facts=$json|ConvertFrom-Json -AsHashtable
+if($facts.rows[0].measuredTransportTotal -ne 11){throw 'TRANSPORT_LEDGER_MISMATCH'}
+$bin=Build 'CC02FourPhaseSupervisorCandidateV26' $pieces
+$prod=[Reflection.Assembly]::Load($bin)
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_SUPERVISOR_CANDIDATE_V26.dll'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$out.Write($bin);$out.Flush($true)}finally{$out.Dispose()}
+$facts.candidateSha=Sha $bin;$facts.candidateBytes=$bin.Length;$facts.candidateMvid=$prod.ManifestModule.ModuleVersionId.ToString('D')
+$facts.externalHostUsed=$false
+$json=$facts|ConvertTo-Json -Depth 7 -Compress
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_OUTER_WIRE_ACCOUNT_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$out.Write($utf8.GetBytes($json+[char]10));$out.Flush($true)}finally{$out.Dispose()}
+$json

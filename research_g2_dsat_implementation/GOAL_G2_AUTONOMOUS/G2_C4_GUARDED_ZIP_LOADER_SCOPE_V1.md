@@ -1,0 +1,9 @@
+# 标准ZIP与真实Native构造器合接
+
+沿用C3已有监督接口、计量及原句柄，新增C4源码／构建／保护副本以绑定新的ZIP runtime与来源适配P。新增研究机制0；标准Win32及CPython加载方法的创新分离差距0。本项为已有成熟接口合接。
+
+组件严格限定一个Guardian、一个普通LUA子进程，执行固定的受保护g2_zip_guarded_loader_component_v1.py；脚本原字节由manifest及SHA绑定。调用真实发布P的runtime、parser、pinned、verify_module_origins和Native构造器，源码与来源函数保持原方法。原main/admit/controller、R/O/I、CC02原件与正式Native均为0。
+
+来源表明确列入组件仪器。archive经真实原pinned核原字节，frozen代码提供者与新runtime代码输入由本次Root来源引用绑定。输出只保留选定实际metadata及文件来源；原始stdout/stderr分别保存，FileID、SHA和regular-file EOF按原S处理。数据依赖仍以真实令牌、Job继承、输出和退出为准；缺证或失败保留原结果，正式资格继续待证。
+
+允许改动仅为C4的PYTHON/PROGRAM/CACHE输入常量、准确新P SHA及具名固定loader组件分支；其它Win32控制、计量和正式门保留。旧C1—C3、P、runtime和历史原字节保留。准备与组件费用单列，原32MiB／2MiB与默认8类null保持。

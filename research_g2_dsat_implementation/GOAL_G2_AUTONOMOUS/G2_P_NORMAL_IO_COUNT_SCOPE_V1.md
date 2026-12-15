@@ -1,0 +1,11 @@
+# 当前P正常形状的I/O记录与上下文字节核对
+
+本项继续使用当前P源码2907d7c5…，新增研究机制0；只执行原canonical/Bus.send/unwrap的内存序列化，正式Native、Job、admit、main与controller执行为0。当前源码、已发布副本及旧投影保持原字节。
+
+旧正常投影为每次Native调用都预留一条explicit_IO_P记录，总计240条。当前源码只有bytes_read和bytes_write追加该列表。正常local_ok路径中，追加后的Native调用与证据发出均成功；相应失败会进入reader emergency或controller failure，使local_ok为false。
+
+固定正常控制流在Stop之前有82次非reader的Native调用，其中四次是P协议写入；Stop之后的最小固定调用为19次，另有等待超时循环。原Native.call对每次non-cleanup调用要求used+96<240，最后一次工作/reader调用发出时，82个固定调用及全部reader调用都已被收费。因此reader ReadFile记录至多144−82=62条，四条WriteFile合计后explicit_IO_P至多66条。后继计价仍保留240条Native日志，单独缩减I/O记录数。该论证限定原单次正常控制流、P.control=4与既有来源/角色约束。
+
+另核实际SourceLock空Hex头部的所有固定字段，不再用整个4096字节合同上限替代具名头部的源结构长度。原CC01的S/C/M合同及原文域保持。正常计数器按候选明确上限计价；float单调时刻采用1≤t<10^9且同次S在120秒内终态的条件，固定CPython binary64的JSON呈现至多18字符。实际派发仍需验证该时间条件。
+
+完整正常可达性、失败/组合错误、长时间UNKNOWN及R1–R8继续独立登记。本项产生条件性正常包络改进，完整证明字段保持false。

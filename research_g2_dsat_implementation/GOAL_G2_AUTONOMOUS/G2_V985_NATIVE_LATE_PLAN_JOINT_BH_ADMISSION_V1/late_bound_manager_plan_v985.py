@@ -1,0 +1,196 @@
+"""Bind observed control-peer facts to an already approved manager plan."""
+
+from hashlib import sha256
+import json
+from pathlib import Path
+
+
+PLAN_CAP = 131072
+RESOURCE_FIELDS = {f"R{i}" for i in range(1, 9)}
+CAPSULE_FIELDS = {
+    "schema", "observer_limits", "authority_birth", "authority_limits",
+    "terminal_timeout_ms", "authority_endpoint",
+}
+
+
+def require(ok, issue):
+    if not ok:
+        raise ValueError(issue)
+
+
+def unique_members(members):
+    value = dict(members)
+    require(len(value) == len(members), "LATE_PLAN_DUPLICATE_MEMBER")
+    return value
+
+
+OWNER_FIELDS = ("instances", "work_calls", "tail_calls", "work_read_bytes", "tail_read_bytes", "write_bytes", "starts")
+
+
+def observer_owner_row(limits):
+    if type(limits) is not dict or type(limits.get("R2")) is not dict:
+        raise ValueError("NATIVE_OBSERVER_R2_TABLE_REQUIRED")
+    owners = limits["R2"].get("owners")
+    if type(owners) is not dict or type(owners.get("observer")) is not dict:
+        raise ValueError("NATIVE_OBSERVER_OWNER_REQUIRED")
+    observer = owners["observer"]
+    if any(type(observer.get(key)) is not int or observer[key] < 0 for key in OWNER_FIELDS) or observer["instances"] == 0:
+        raise ValueError("NATIVE_OBSERVER_OWNER_LIMIT_REQUIRED")
+    return observer
+
+
+def observer_reservation_proof(joint_limits, observer_limits):
+    """Compare supplied allocations without approving either table."""
+    reserved = observer_owner_row(joint_limits)
+    local = observer_owner_row(observer_limits)
+    remaining = {key: reserved[key] - local[key] for key in OWNER_FIELDS}
+    exceeded = {key: -available for key, available in remaining.items() if available < 0}
+    return {"reservation_satisfied": not exceeded, "remaining_by_dimension": remaining,
+            "exceeded_by_dimension": exceeded}
+
+
+def require_observer_reservation(plan, formal):
+    proof = observer_reservation_proof(plan.get("manager_limits"), formal["observer_limits"])
+    require(proof["reservation_satisfied"], "LATE_PLAN_OBSERVER_OWNER_EXCEEDS_RESERVATION")
+
+
+MANAGER_TRANSPORT_OWNER = "manager_transport"
+MANAGER_BOOTSTRAP_FIXED_READ_REQUESTS = 187150
+MANAGER_BOOTSTRAP_CALLS = 6
+
+
+def require_manager_transport_reservation(limits):
+    r2 = limits["R2"]
+    owners = r2["owners"]
+    row = owners.get(MANAGER_TRANSPORT_OWNER)
+    require(type(row) is dict and row.get("instances") == 1 and row.get("starts") == 0,
+            "LATE_PLAN_MANAGER_TRANSPORT_OWNER_REQUIRED")
+    require(all(type(owner) is dict and all(type(owner.get(key)) is int and owner[key] >= 0 for key in OWNER_FIELDS)
+                and owner["instances"] > 0 for owner in owners.values()), "LATE_PLAN_R2_OWNER_SHAPE")
+    for metric in ("work_calls", "tail_calls", "work_read_bytes", "tail_read_bytes", "write_bytes"):
+        cap = limits["R6"]["write_bytes"] if metric == "write_bytes" else r2[metric]
+        require(type(cap) is int and sum(owner["instances"] * owner[metric] for owner in owners.values()) <= cap,
+                "LATE_PLAN_JOINT_TRANSPORT_RESERVATION")
+    return row
+
+
+def local_retention(limits):
+    r7 = limits.get("R7") if isinstance(limits, dict) else None
+    width = r7.get("retained_bytes") if isinstance(r7, dict) else None
+    if type(width) is not int or width < 0:
+        raise ValueError("NATIVE_BH_OWNER_LIMIT_REQUIRED")
+    return width
+
+
+def retention_proof(capacity, fixed_slots, manager_limits, observer_limits):
+    """Use cumulative physical retention for one attempt, including failure reserves."""
+    if type(capacity) is not int or capacity <= 0:
+        raise ValueError("NATIVE_BH_CAPACITY_REQUIRED")
+    if not isinstance(fixed_slots, dict) or any(
+        type(name) is not str or not name or type(width) is not int or width < 0
+        for name, width in fixed_slots.items()
+    ):
+        raise ValueError("NATIVE_BH_FIXED_SLOT_REQUIRED")
+    if len({name.casefold() for name in fixed_slots}) != len(fixed_slots):
+        raise ValueError("NATIVE_BH_FIXED_SLOT_DUPLICATE")
+    owners = {
+        "manager": local_retention(manager_limits),
+        "observer": local_retention(observer_limits),
+    }
+    fixed = sum(fixed_slots.values())
+    reserved = fixed + sum(owners.values())
+    return {
+        "capacity_bytes": capacity,
+        "fixed_reservation_bytes": fixed,
+        "local_reservation_bytes": owners,
+        "total_reservation_bytes": reserved,
+        "remaining_bytes": capacity - reserved,
+        "reservation_satisfied": reserved <= capacity,
+    }
+
+
+def require_retention(capacity, fixed_slots, manager_limits, observer_limits):
+    proof = retention_proof(capacity, fixed_slots, manager_limits, observer_limits)
+    if not proof["reservation_satisfied"]:
+        raise ValueError("NATIVE_BH_JOINT_CAPACITY")
+    return proof
+
+BH_NONLOCAL_GROUPS = {
+    "native_chain_receipts", "issuer_raw_and_trace", "keeper_raw",
+    "precommit_documents", "independent_start_document", "authority_and_outer_records",
+}
+
+
+def require_native_joint_bh(approved_r7, manager_limits, observer_limits):
+    """Consume the R7 row in the already authenticated base-plan bytes."""
+    require(type(approved_r7) is dict and set(approved_r7) == {"joint_retained_bytes", "nonlocal_retained_bytes"},
+            "LATE_PLAN_BH_APPROVED_ROW_REQUIRED")
+    nonlocal_groups = approved_r7["nonlocal_retained_bytes"]
+    require(type(nonlocal_groups) is dict and set(nonlocal_groups) == BH_NONLOCAL_GROUPS,
+            "LATE_PLAN_BH_NONLOCAL_RESERVATION_REQUIRED")
+    return require_retention(approved_r7["joint_retained_bytes"], nonlocal_groups, manager_limits, observer_limits)
+
+
+def bind_manager_plan(sdk, api, registration, approved_bytes, approved_sha256,
+                      authority_original, observed_authority, endpoints, expected_console):
+    """Return plan bytes to the protected publisher. Do not issue approval."""
+    require(type(approved_bytes) is bytes and 0 < len(approved_bytes) <= PLAN_CAP
+            and sha256(approved_bytes).hexdigest() == approved_sha256, "LATE_PLAN_APPROVED_BASE_BYTES")
+    plan = json.loads(approved_bytes, object_pairs_hook=unique_members)
+    require(type(plan) is dict and plan.get("scope") == "native-formal-positive-v693"
+            and plan.get("dispatch_enabled") is True
+            and type(plan.get("formal_native_starts")) is int and plan["formal_native_starts"] == 0
+            and type(plan.get("formal_native_remaining")) is int and plan["formal_native_remaining"] == 1
+            and type(plan.get("maximum_observer_starts")) is int and plan["maximum_observer_starts"] == 1,
+            "LATE_PLAN_EXISTING_DISPATCH_SCOPE")
+    resources = plan.get("formal_approved_resources")
+    require(type(resources) is dict and set(resources) == RESOURCE_FIELDS
+            and all(value is not None for value in resources.values()), "LATE_PLAN_EXISTING_RESOURCES")
+    require(type(expected_console) is dict and set(expected_console) == {"pid", "created", "image"}
+            and type(expected_console["pid"]) is int and 0 < expected_console["pid"] < 2**32
+            and type(expected_console["created"]) is str and 0 < len(expected_console["created"]) <= 20
+            and expected_console["created"].isascii() and expected_console["created"].isdecimal()
+            and 0 < int(expected_console["created"]) < 2**64
+            and str(int(expected_console["created"])) == expected_console["created"]
+            and plan.get("admin_console") == expected_console, "LATE_PLAN_EXISTING_CONSOLE")
+    formal = plan.get("native_positive")
+    contract = plan.get("issuer_formal_contract")
+    require(type(formal) is dict and set(formal) == CAPSULE_FIELDS
+            and formal.get("schema") == "g2-native-positive-observer-capsule/2"
+            and formal["authority_birth"] is None and formal["authority_endpoint"] is None
+            and type(formal["observer_limits"]) is dict and type(formal["authority_limits"]) is dict
+            and type(formal["terminal_timeout_ms"]) is int and formal["terminal_timeout_ms"] > 0,
+            "LATE_PLAN_DYNAMIC_CAPSULE_SLOTS")
+    require_observer_reservation(plan, formal)
+    transport = require_manager_transport_reservation(plan['manager_limits'])
+    require_native_joint_bh(resources["R7"], plan["manager_limits"], formal["observer_limits"])
+    require(type(contract) is dict and contract.get("schema") == "g2-live-issuer-control-contract/1"
+            and contract.get("state") == "APPROVED" and contract.get("formal_resources_approved") is True
+            and type(contract.get("formal_P_creates_allowed")) is int and contract["formal_P_creates_allowed"] == 1
+            and "commit_witness" in contract and contract["commit_witness"] is None,
+            "LATE_PLAN_EXISTING_CONTRACT_SCOPE")
+    require(type(endpoints) is dict and set(endpoints) == {"control", "observer", "witness"}
+            and registration.valid_endpoint(endpoints["control"])
+            and registration.valid_endpoint(endpoints["observer"])
+            and registration.valid_witness_endpoint(endpoints["witness"])
+            and len(set(endpoints.values())) == 3, "LATE_PLAN_ENDPOINT_SCOPE")
+    require(registration.live_shape(observed_authority) and not observed_authority["in_job"]
+            and Path(observed_authority["image"]) == Path(sdk.INTERPRETER)
+            and observed_authority["pid"] != expected_console["pid"]
+            and observed_authority["created"] > int(expected_console["created"])
+            and not authority_original.closed, "LATE_PLAN_AUTHORITY_BIRTH")
+    authority = registration.verify_original(api, authority_original, observed_authority)
+    token = api.token(authority_original)
+    require(token["user_sid"] == sdk.OWNER_SID and token["type"] == 1
+            and token["elevated"] == 1 and not token["appcontainer"], "LATE_PLAN_AUTHORITY_PRIMARY_TOKEN")
+
+    formal["authority_birth"] = authority.copy()
+    formal["authority_endpoint"] = endpoints["observer"]
+    contract["commit_witness"] = {"authority_pid": authority["pid"],
+                                  "authority_created": str(authority["created"]),
+                                  "endpoint": endpoints["witness"]}
+    result = sdk.bounded_canonical(plan, PLAN_CAP)
+    require(transport["work_calls"] >= MANAGER_BOOTSTRAP_CALLS
+            and transport["work_read_bytes"] >= MANAGER_BOOTSTRAP_FIXED_READ_REQUESTS + len(result),
+            "LATE_PLAN_MANAGER_BOOTSTRAP_RESERVATION")
+    return result

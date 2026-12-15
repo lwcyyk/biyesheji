@@ -1,0 +1,179 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Management.Automation;
+using System.Management.Automation.Host;
+using System.Management.Automation.Language;
+using System.Management.Automation.Runspaces;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
+
+public static class CC02SplitBootWitness {
+    const BindingFlags Static=BindingFlags.Static|BindingFlags.NonPublic;
+    const BindingFlags Instance=BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public;
+    static void Need(bool yes,string issue){if(!yes)throw new InvalidOperationException(issue);}
+    static object Invoke(MethodInfo method,params object[] args){
+        return method.Invoke(null,args);
+    }
+
+    sealed class Pair : IDisposable {
+        internal NamedPipeServerStream Server {get;}
+        internal NamedPipeClientStream Client {get;}
+        internal Pair(){
+            string key="cc02-public-split-boot-"+Guid.NewGuid().ToString("N");
+            Server=new NamedPipeServerStream(key,PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous);
+            Client=new NamedPipeClientStream(".",key,PipeDirection.InOut,PipeOptions.Asynchronous);
+            try {
+                var connected=Server.WaitForConnectionAsync();
+                Client.Connect(4000);
+                connected.WaitAsync(TimeSpan.FromSeconds(4)).GetAwaiter().GetResult();
+            }catch{Dispose();throw;}
+        }
+        public void Dispose(){Client.Dispose();Server.Dispose();}
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static (object prepared,WeakReference source) Bind(Type host,Runspace rs,string body,long work) {
+        var observed=new WeakReference(body);
+        var prepared=Invoke(host.GetMethod("Prepare",Static),rs,body,work);
+        return (prepared,observed);
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static (object prepared,WeakReference source) Begin(Type host,Runspace rs,long work){
+        var text=string.Concat("$cc02FixtureBootstrapOnly='stage-one'; $cc02FixtureInput",
+            new string(' ',4324));
+        return Bind(host,rs,text,work);
+    }
+    static void Collect(){
+        GC.Collect(GC.MaxGeneration,GCCollectionMode.Forced,true,true);
+
+        GC.Collect(GC.MaxGeneration,GCCollectionMode.Forced,true,true);
+    }
+
+    static string RunnerControl(string header,bool errorExit) {
+        const string checks="""
+
+        if ($PSBoundParameters.Count -ne 21 -or -not $ExecuteApprovedRun.IsPresent -or
+            $ExpectedMasterId -cne ('1'*48) -or $ExecutionApprovalSha256 -cne ('2'*64) -or
+            $ProbeLength -ne 50717 -or $ProbeFileId -cne 'b15eeaec8deaec5e45dc030000000d000000000000000000' -or
+            $ProbeSha256 -cne '3c1b2e7af985a8e860f65b5a1d229d711b37ae504d3f78e568bccb2e54da46c6' -or
+            $OrdinaryHostPid -ne 15848 -or $OrdinaryHostCreated -ne 134400276145689374L -or
+            $SupervisorPid -ne 43100 -or $SupervisorCreated -ne 134400630000000001L -or
+            $SupervisorImage -cne 'C:\Program Files\dotnet\dotnet.exe' -or $OrdinaryHostImage -cne 'C:\Windows\explorer.exe' -or
+            $EvidenceId -cne '7cf047890964437e998077f1ad6237a9' -or $SupervisorTailDeadline -le $SupervisorWorkDeadline -or
+            $NativeSource.Count -ne 1 -or $NativeSource.Peek().Length -ne 50176 -or
+            $BootPipes.Count -ne 2 -or -not $VerifiedControl.Invoke($BootPipes[0],$SupervisorPid) -or
+            $VerifiedControl.Invoke($BootPipes[1],$SupervisorPid) -or
+            (Test-Path Variable:cc02FixtureBootstrapOnly)) { throw 'PUBLIC_RUNNER_ARGUMENT_OR_SCOPE' }
+        $script:cc02FixtureScriptState=91
+        function Get-ScopedWitness { return $script:cc02FixtureScriptState }
+        if ((Get-ScopedWitness) -ne 91){ throw 'PUBLIC_RUNNER_LOCAL_SCRIPT_SCOPE' }
+        $null=$NativeSource.Dequeue()
+        $BootPipes[0].WriteByte(34)
+        $BootPipes[1].WriteByte(56)
+
+        """;
+        string body=header+checks+(errorExit?"exit 23\n":"");
+        Need(body.Length<24412,"PUBLIC_FIXTURE_WIDTH");
+        return body.PadRight(24412,' ');
+    }
+
+    static object Test(Type type,object launch,long work,string header,bool errorExit){
+        var psHost=(PSHost)Activator.CreateInstance(type.GetNestedType("FixedHost",Instance),true);
+        using var rs=RunspaceFactory.CreateRunspace(psHost,InitialSessionState.CreateDefault2());
+        Console.Error.WriteLine("PUBLIC_OPEN");
+        rs.Open();
+        Console.Error.WriteLine("PUBLIC_OPENED");
+        using var pipe0=new Pair();
+        using var pipe1=new Pair();
+        var firstHandle=pipe0.Client.SafePipeHandle;var secondHandle=pipe1.Client.SafePipeHandle;
+        var pipes=new List<NamedPipeClientStream>{pipe0.Client,pipe1.Client};
+        var trust=new Func<NamedPipeClientStream,int,bool>((candidate,pid)=>ReferenceEquals(candidate,pipe0.Client)&&pid==43100);
+        var map=new Hashtable{{"Runner",Encoding.UTF8.GetBytes(RunnerControl(header,errorExit))},
+            {"Native",new byte[50176]},{"Pipes",pipes},{"Control",trust}};
+        rs.SessionStateProxy.SetVariable("cc02FixtureInput",map);
+        Console.Error.WriteLine("PUBLIC_PREPARE");
+        var (prepared,weak)=Begin(type,rs,work);
+        Console.Error.WriteLine("PUBLIC_PREPARED");
+        rs.SessionStateProxy.SetVariable("cc02FixtureInput",null);
+        int exit;
+        bool released;
+        using((IDisposable)prepared){
+            Console.Error.WriteLine("PUBLIC_COLLECT");
+            Collect();
+            Console.Error.WriteLine("PUBLIC_COLLECTED");
+            released=!weak.IsAlive;
+            Need(released,"PREVIOUS_BOOT_SOURCE_RETAINED");
+            Console.Error.WriteLine("PUBLIC_RUN");
+            try{exit=(int)Invoke(type.GetMethod("RunPrepared",Static),rs,psHost,launch,prepared);}
+            catch(TargetInvocationException e){throw new InvalidOperationException(e.InnerException.Message,e.InnerException);}
+            Console.Error.WriteLine("PUBLIC_RAN");
+            Need(exit==(errorExit?23:0),"FIXED_EXIT_PROPAGATION");
+            string duplicate=null;
+            try{Invoke(type.GetMethod("RunPrepared",Static),rs,psHost,launch,prepared);}
+            catch(TargetInvocationException e){duplicate=e.InnerException.Message;}
+            Need(duplicate=="HOSTED_BOOT_HANDOFF_USED","DUPLICATE_PREPARE_CONSUMPTION");
+            Need(psHost!=null&&rs.SessionStateProxy.GetVariable("cc02FixtureBootstrapOnly")==null,
+                "BOOT_SCOPE_ESCAPED");
+        }
+        long end=Stopwatch.GetTimestamp()+3*Stopwatch.Frequency;
+        int ReadByte(Pair pair){
+            byte[] b=new byte[1];
+            var wait=pair.Server.ReadAsync(b).AsTask();
+            Need(wait.Wait(TimeSpan.FromSeconds(3))&&Stopwatch.GetTimestamp()<end&&wait.Result==1,"ORIGINAL_PIPE_BYTE");
+            return b[0];
+        }
+        Need(ReadByte(pipe0)==34&&ReadByte(pipe1)==56,"ORIGINAL_PIPE_HANDOFF");
+        Need(firstHandle.IsClosed&&secondHandle.IsClosed,"ORIGINAL_PIPE_CLOSE");
+        return new{expectedExit=errorExit?23:0,exit,bootstrapTextCollectible=released,allTypedParameters=true,
+            bothOriginalPipes=true,closeConfirmed=true,duplicateRejected=true};
+    }
+
+    static object Rejection(Type type,long work){
+        using var rs=RunspaceFactory.CreateRunspace();
+        Console.Error.WriteLine("PUBLIC_OPEN");
+        rs.Open();
+        Console.Error.WriteLine("PUBLIC_OPENED");
+        using var a=new Pair();
+        using var b=new Pair();
+        var firstHandle=a.Client.SafePipeHandle;var secondHandle=b.Client.SafePipeHandle;
+        var table=new Hashtable{{"Runner",new byte[24412]},{"Native",new byte[50175]},
+            {"Pipes",new List<NamedPipeClientStream>{a.Client,b.Client}},
+            {"Control",new Func<NamedPipeClientStream,int,bool>((_,_)=>true)}};
+        rs.SessionStateProxy.SetVariable("cc02FixtureInput",table);
+        string issue=null;
+        try{Invoke(type.GetMethod("Prepare",Static),rs,"$cc02FixtureInput",work);}
+        catch(TargetInvocationException e){issue=e.InnerException.Message;}
+        Need(issue=="HOSTED_BOOT_HANDOFF_FIELDS"&&firstHandle.IsClosed&&secondHandle.IsClosed,
+            "INCORRECT_HANDOFF_OWNERSHIP");
+        return new{issue,bothClosed=true,calledRunner=false};
+    }
+
+    public static string Run(string hostedPath,string realRunner)=>Task.Run(()=>RunCore(hostedPath,realRunner)).GetAwaiter().GetResult();
+    static string RunCore(string hostedPath,string realRunner) {
+        var assembly=Assembly.LoadFrom(Path.GetFullPath(hostedPath));
+        var type=assembly.GetType("CC02HostedRunnerFixedEntryV1",true);
+        long now=Stopwatch.GetTimestamp(),freq=Stopwatch.Frequency,work=now+60*freq;
+        object launch=Activator.CreateInstance(type.GetNestedType("Launch",Instance),Instance,null,new object[]{
+            43100,134400630000000001L,15848,134400276145689374L,work,now+85*freq,
+            new string('1',48),new string('2',64),new string('3',64)},null);
+        var bootstrap=(string)Invoke(type.GetMethod("Render",Static),launch);
+        var ast=Parser.ParseInput(bootstrap,out _,out var errors);
+        Need(errors.Length==0&&bootstrap.Contains("CC02ShortSourceBinderV5")&&bootstrap.Contains("$length=10752")&&
+            !bootstrap.Contains("ExecuteApprovedRun")&&!bootstrap.Contains("@@"),"FIXED_BOOT_SOURCE_BOUNDARY");
+        string source=File.ReadAllText(realRunner,new UTF8Encoding(false,true));
+        ast=Parser.ParseInput(source,out _,out errors);
+        Need(errors.Length==0&&ast.ParamBlock.Parameters.Count==21,"REAL_RUNNER_PARAMETERS");
+        string header=source.Substring(0,ast.ParamBlock.Extent.EndOffset);
+        return JsonSerializer.Serialize(new{schema="cc02-hosted-split-boot-real-sdk-v1",runtime=Environment.Version.ToString(),
+            fixedBootstrapChars=bootstrap.Length,expectedRunnerParameterCount=21,controls=new[]{Test(type,launch,work,header,false),
+                Test(type,launch,work,header,true)},errorControl=Rejection(type,work),
+            formalStarts=0,protectedWrites=0,credentialReads=0});
+    }
+}

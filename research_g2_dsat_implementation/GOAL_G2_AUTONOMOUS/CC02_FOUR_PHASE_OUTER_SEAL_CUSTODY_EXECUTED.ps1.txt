@@ -1,0 +1,182 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$read={param($name) [IO.File]::ReadAllText((Join-Path $root $name))}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+$rx=[regex]::Match((& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V18.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$rx){throw 'OUTER_SEAL_RECEIVER_MEMBER'}
+$pieces=@($rx,(& $read 'CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V29.cs'),(& $read 'CC02_FOUR_PHASE_ARMED_SOURCE_ENVELOPE_V4.cs.txt'),
+    (& $read 'CC02_FOUR_PHASE_JOINT_ADMISSION_V1.cs.txt'),(& $read 'CC02_FOUR_PHASE_OUTER_MASTER_TRANSFER_V4.cs.txt'),
+    (& $read 'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V5.cs.txt'),(& $read 'CC02_FOUR_PHASE_OUTER_ADMISSION_WIRE_V3.cs.txt'),
+    (& $read 'CC02_FOUR_PHASE_OUTER_ARM_CUSTODY_V2.cs.txt'))
+$fixture=@'
+using System;
+using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02OuterSealCustodyFixture
+{
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool CreatePipe(out SafeFileHandle read,out SafeFileHandle write,IntPtr attributes,int size);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool ReadFile(SafeFileHandle h,[Out]byte[] b,int length,out int n,IntPtr overlap);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool WriteFile(SafeFileHandle h,byte[] b,int length,out int n,IntPtr overlap);
+    static void Win(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static void Need(bool yes,string reason){if(!yes)throw new InvalidOperationException(reason);}
+    static byte[] I(int value)=>BitConverter.GetBytes(value);
+    static byte[] Inner(){
+        var bytes=new byte[991];
+        I(0x43325234).CopyTo(bytes,0);I(9).CopyTo(bytes,4);I(6).CopyTo(bytes,12);I(7).CopyTo(bytes,16);
+        I(40).CopyTo(bytes,20);I(867).CopyTo(bytes,24);I(1).CopyTo(bytes,32);I(4).CopyTo(bytes,108);
+        for(int phase=0;phase<4;phase++)I(1).CopyTo(bytes,640+phase*56);
+        for(int i=0;i<5;i++){
+            int at=864+i*24;I(1).CopyTo(bytes,at);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(at+8),1048576);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(at+16),1048576);
+        }
+        "FIXTURE"u8.CopyTo(bytes.AsSpan(984));return bytes;
+    }
+
+    static object FileCase(string image,bool late){
+        string key=Guid.NewGuid().ToString("N"),path=Path.Combine(Path.GetTempPath(),"cc02-seal-owned-"+key);
+        string eventName=@"Local\cc02-seal-child-"+key;
+        object evidence;
+        using(var master=new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,
+            FileOptions.DeleteOnClose|FileOptions.WriteThrough))
+        using(var grant=new EventWaitHandle(false,EventResetMode.ManualReset,eventName)){
+            string cmd="$g=[Threading.EventWaitHandle]::OpenExisting('"+eventName+"');if(!$g.WaitOne(9000)){exit 98};"+
+                "[Console]::Out.Write('out');[Console]::Error.Write('err');$g.Dispose();exit 0";
+            var start=new ProcessStartInfo(image,"-NoLogo -NoProfile -NonInteractive -EncodedCommand "+
+                Convert.ToBase64String(Encoding.Unicode.GetBytes(cmd))){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
+            using var child=Process.Start(start);
+            using var borrowed=new SafeFileHandle(child.SafeHandle.DangerousGetHandle(),false);
+            var stdout=child.StandardOutput.ReadToEndAsync();var stderr=child.StandardError.ReadToEndAsync();
+            bool waited=false;
+            try{
+                long startDeadline=Stopwatch.GetTimestamp()+12*Stopwatch.Frequency;
+                var target=CC02OuterMasterTransferV4.Target.Bind(new CC02ArmedSourceEnvelopeV4.Meter(startDeadline),borrowed,child.Id);
+                byte[][] members={"scope"u8.ToArray(),"runner"u8.ToArray(),"native"u8.ToArray()};
+                byte[][] hashes={SHA256.HashData(members[0]),SHA256.HashData(members[1]),SHA256.HashData(members[2])};
+                byte[] joint=SHA256.HashData("joint-public"u8);
+                var armed=CC02OuterArmCustodyV2.Begin(master,members,hashes,joint,target,startDeadline).ObserveOnce();
+                Need(armed.Confirmed,"ACTUAL_PUBLIC_ARM");
+                var witness=armed.BindTerminal(target,hashes[0],joint);
+                byte[] inner=Inner();RandomAccess.Write(master.SafeFileHandle,inner,0);RandomAccess.FlushToDisk(master.SafeFileHandle);
+                grant.Set();waited=child.WaitForExit(10000);
+                Need(waited&&Task.WaitAll(new Task[]{stdout,stderr},3000)&&child.ExitCode==0&&
+                    stdout.Result=="out"&&stderr.Result=="err","ORDINARY_REAL_TWO_EOFS");
+                long deadline=Stopwatch.GetTimestamp()+(late?2:8)*Stopwatch.Frequency;
+                var attempt=witness.BeginSeal(true,true,deadline);
+                if(late){
+                    CC02OuterTerminalWitnessV5.Observation done=null;
+                    while(done==null&&Stopwatch.GetTimestamp()<deadline){done=attempt.CompletedObservation();if(done==null)Thread.Sleep(10);}
+                    Need(done!=null&&done.Completed&&!done.Confirmed&&!done.EvidenceReady&&done.ActualCoreCalls==8,"LATE_READ_ONLY_DIAGNOSTIC");
+                    while(Stopwatch.GetTimestamp()<deadline)Thread.Yield();
+                }
+                var observation=attempt.ObserveOnce();
+                Need(observation.Completed&&observation.Terminal&&observation.ActualCoreCalls==8&&
+                    observation.Confirmed!=late&&observation.EvidenceReady!=late,"PUBLIC_OUTER_OBSERVATION_"+observation.Issue);
+                byte[] raw=new byte[256];Need(RandomAccess.Read(master.SafeFileHandle,raw,15616)==raw.Length&&
+                    raw.AsSpan(0,8).SequenceEqual("CC02ORC2"u8)&&BinaryPrimitives.ReadInt32LittleEndian(raw.AsSpan(184))==1&&
+                    BinaryPrimitives.ReadInt32LittleEndian(raw.AsSpan(12))==2,"CANDIDATE_PHYSICAL_RECEIPT_LAYOUT");
+                string digest=Convert.ToHexString(SHA256.HashData(raw)).ToLowerInvariant();
+                Need(late?observation.ReceiptSha==null:observation.ReceiptSha==digest,"TIMELY_CONFIRMATION_BINDS_RAW_FILE");
+                bool noReseal=false;
+                try{witness.BeginSeal(true,true,Stopwatch.GetTimestamp()+Stopwatch.Frequency);}
+                catch(InvalidOperationException e) when(e.Message=="OUTER_RECEIPT_ALREADY_ATTEMPTED"){noReseal=true;}
+                Need(noReseal&&!attempt.ObserveOnce().Confirmed,"NO_REPLAYED_SEAL_OR_CONFIRMATION");
+                evidence=new {mode=late?"late-observation":"on-time",physicalExit=child.ExitCode,actualBothEof=true,
+                    observation.Confirmed,observation.EvidenceReady,observation.Issue,observation.ActualCoreCalls,
+                    physicalReceiptCandidate=true,receiptBoundToTimelyProof=observation.ReceiptSha==digest,noReseal};
+            } finally {grant.Set();if(!waited)child.WaitForExit(10000);}
+        }
+        Need(!File.Exists(path),"OWNED_PUBLIC_FILE_GONE");
+        return evidence;
+    }
+
+    static object PendingCase(){
+        string path=Path.Combine(Path.GetTempPath(),"cc02-outer-seal-pending-"+Guid.NewGuid().ToString("N"));
+        object evidence;
+        using(var master=new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,FileOptions.DeleteOnClose))
+        using(var self=Process.GetCurrentProcess())
+        using(var selfReference=new SafeFileHandle(self.SafeHandle.DangerousGetHandle(),false)){
+            Win(CreatePipe(out var read,out var write,IntPtr.Zero,4096));
+            using(read)using(write)using(var reading=new ManualResetEventSlim()){
+                byte[] buffer=new byte[3];int returned=0;var physical=master.SafeFileHandle;
+                long deadline=Stopwatch.GetTimestamp()+Stopwatch.Frequency;
+                var attempt=new CC02OuterTerminalWitnessV5.Attempt(master,physical,selfReference,deadline,()=>{
+                    reading.Set();Win(ReadFile(read,buffer,buffer.Length,out returned,IntPtr.Zero));
+                    // An intentionally positive synthetic result cannot be approved by the late observer.
+                    return new CC02OuterTerminalWitnessV5.Result{State=CC02OuterTerminalWitnessV5.State.EvidenceReady,
+                        ReadBack=true,Calls=1};
+                });
+                Need(reading.Wait(3000),"REAL_PENDING_READ_STARTED");
+                var first=attempt.ObserveOnce();
+                Need(!first.Completed&&!first.EvidenceReady&&!first.Confirmed&&first.Issue=="OUTER_SEAL_PENDING"&&
+                    attempt.CompletedObservation()==null&&!physical.IsClosed&&!selfReference.IsClosed,"BOTH_ORIGINALS_STILL_HELD");
+                while(Stopwatch.GetTimestamp()<deadline)Thread.Yield();
+                Win(WriteFile(write,new byte[]{1,22,33},3,out int sent,IntPtr.Zero));Need(sent==3,"LATE_REAL_WRITE");
+                long end=Stopwatch.GetTimestamp()+4*Stopwatch.Frequency;
+                CC02OuterTerminalWitnessV5.Observation done=null;
+                while(done==null&&Stopwatch.GetTimestamp()<end){done=attempt.CompletedObservation();if(done==null)Thread.Sleep(10);}
+                Need(done!=null&&done.Completed&&!done.Confirmed&&!done.EvidenceReady&&done.ReceiptSha==null&&returned==3&&
+                    !first.EvidenceReady&&master.Length==0,"LATE_KERNEL_COMPLETION_NOT_UPGRADED");
+                evidence=new{actualReadPendingAtReturn=true,originalFileAndProcessKept=true,receivedAfterCutoff=returned,
+                    diagnosticCompleted=done.Completed,lateCouldNotUpgrade=!done.EvidenceReady,originalFileLength=master.Length};
+            }
+        }
+        Need(!File.Exists(path),"OWNED_PENDING_FILE_GONE");
+        return evidence;
+    }
+
+    public static string Run(string image)=>JsonSerializer.Serialize(new {
+        rows=new[]{FileCase(image,false),FileCase(image,true)},pending=PendingCase(),reservedTailOperations=CC02OuterTerminalWitnessV5.ReservedTailOperations,
+        fourPhaseStarts=0,credentialReads=0,protectedWrites=0});
+}
+'@
+$runtime='C:\Program Files\dotnet\shared\Microsoft.NETCore.App\9.0.10'
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $PSHOME 'Microsoft.CodeAnalysis.dll'))
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $PSHOME 'Microsoft.CodeAnalysis.CSharp.dll'))
+$refs=[Collections.Generic.List[Microsoft.CodeAnalysis.MetadataReference]]::new()
+foreach($path in [IO.Directory]::EnumerateFiles($runtime,'*.dll')){
+    try{[void][Reflection.AssemblyName]::GetAssemblyName($path)}catch [BadImageFormatException]{continue}
+    $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($path))
+}
+function Build([string]$name,[string[]]$members){
+    [Microsoft.CodeAnalysis.SyntaxTree[]]$trees=@(foreach($part in $members){[Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($part)})
+    $opts=[Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary)
+    $opts=$opts.WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release).WithDeterministic($true)
+    $compiler=[Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create($name,$trees,$refs,$opts)
+    $stream=[IO.MemoryStream]::new()
+    try {
+        $emit=$compiler.Emit($stream);$errors=@($emit.Diagnostics|Where-Object Severity -In 'Warning','Error')
+        if(!$emit.Success -or $errors.Count){throw ('OUTER_SEAL_LINK '+(($errors|ForEach-Object ToString) -join ' | '))}
+        return ,$stream.ToArray()
+    }finally{$stream.Dispose()}
+}
+$test=Build 'CC02OuterSealCustodyFixtureV1' ($pieces+@($fixture))
+$loaded=[Reflection.Assembly]::Load($test)
+$json=[string]$loaded.GetType('CC02OuterSealCustodyFixture',$true).GetMethod('Run').Invoke($null,[object[]]@([Environment]::ProcessPath))
+$data=$json|ConvertFrom-Json -AsHashtable
+$production=Build 'CC02FourPhaseOuterSealCandidateV1' $pieces
+$assembly=[Reflection.Assembly]::Load($production)
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_OUTER_SEAL_CANDIDATE_V1.dll'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$out.Write($production);$out.Flush($true)}finally{$out.Dispose()}
+$data.candidateSha=Sha $production;$data.candidateBytes=$production.Length;$data.candidateMvid=$assembly.ManifestModule.ModuleVersionId.ToString('D')
+$data.externalHostUsed=$false
+$raw=$data|ConvertTo-Json -Depth 7 -Compress
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$out.Write($utf8.GetBytes($raw+[char]10));$out.Flush($true)}finally{$out.Dispose()}
+$raw

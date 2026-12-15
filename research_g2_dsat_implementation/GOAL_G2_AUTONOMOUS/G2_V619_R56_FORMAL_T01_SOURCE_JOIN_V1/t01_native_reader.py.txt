@@ -1,0 +1,70 @@
+T01_PYTHON_MODULES = ('shutil','bz2','lzma','_compression')
+
+
+def make_t01_source_finder(native):
+    external=sys.modules['_frozen_importlib_external']
+    sources={name:T01_FIXED_SOURCES[name] for name in T01_PYTHON_MODULES}
+    require(not set(sources).intersection(sys.modules),'T01_SOURCE_ALREADY_LOADED')
+
+    def request(width):
+        require(PRE_IO['read_bytes']+width<=33554432,'T01_SOURCE_READ_GUARD')
+        PRE_IO['read_bytes']+=width
+
+    def identity(handle):
+        file_id,standard=bytearray(24),bytearray(24)
+        request(len(file_id))
+        native.good('GetFileInformationByHandleEx',handle,18,file_id,len(file_id))
+        request(len(standard))
+        native.good('GetFileInformationByHandleEx',handle,1,standard,len(standard))
+        result=f'{int.from_bytes(file_id[:8],"little"):016x}'+file_id[8:].hex()
+        size=int.from_bytes(standard[8:16],'little',signed=True)
+        require(int.from_bytes(standard[16:20],'little')==1 and not any(standard[20:22]),
+                'T01_SOURCE_REGULAR_SINGLE_LINK')
+        return result,size
+
+    completed={}
+    class SourceLoader(external.SourceFileLoader):
+        def get_code(self,_fullname):
+            raise ImportError('T01_SOURCE_EXEC_ORIGINAL_HANDLE_REQUIRED')
+
+        def exec_module(self,module):
+            source=sources[self.name]
+            size=source['bytes']
+            require(type(size) is int and 0<size<=65535,'T01_SOURCE_WIDTH')
+            require(len(native.handles)<native.budget.limits.get('handles',16),'T01_SOURCE_HANDLE_RESERVE')
+            handle=native.own(native.good('CreateFileW',self.path,0x80020080,1,None,3,0x00200000,None))
+            try:
+                before=identity(handle)
+                require(before==(source['identity'],size),'T01_SOURCE_WRONG_ORIGINAL')
+                width=size+1
+                request(width)
+                buffer,count=ctypes.create_string_buffer(width),ctypes.c_uint32()
+                native.good('ReadFile',handle,buffer,width,ctypes.byref(count),None)
+                require(count.value==size,'T01_SOURCE_SHORT_OR_TRAILING_BYTES')
+                data=buffer.raw[:size]
+                checksum=hashlib.sha256(data).hexdigest()
+                require(checksum==source['sha256'],'T01_SOURCE_WRONG_BYTES')
+                code=self.source_to_code(data,self.path)
+                del data,buffer
+                exec(code,module.__dict__)
+                require(identity(handle)==before,'T01_SOURCE_CHANGED_AFTER_EXEC')
+            finally:
+                if not native.ownership_unknown:
+                    native.close(handle)
+            require(handle not in native.handles and not native.ownership_unknown,'T01_SOURCE_CLOSE_UNKNOWN')
+            completed[self.name]={'path':self.path,'identity':before[0],'bytes':size,'sha256':checksum,
+                                  'source_read_request':width,'native_metadata_request':96,'source_closed':True}
+
+    class Finder:
+        def find_spec(self,fullname,path=None,target=None):
+            if fullname not in sources:
+                return None
+            origin=external.PathFinder.find_spec(fullname,path,target)
+            require(origin is not None and type(origin.loader) is external.SourceFileLoader and
+                    Path(origin.origin)==Path(sources[fullname]['path']) and fullname not in completed,
+                    'T01_SOURCE_RESOLUTION')
+            origin.loader=SourceLoader(fullname,origin.origin)
+            origin.cached=None
+            return origin
+
+    return Finder(),completed

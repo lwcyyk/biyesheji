@@ -1,0 +1,106 @@
+$ErrorActionPreference = 'Stop'
+$root = (Get-Location).ProviderPath
+$encoding = [Text.UTF8Encoding]::new($false, $true)
+function Read-Source([string]$leaf) { [IO.File]::ReadAllText((Join-Path $root $leaf), $encoding) }
+function Get-Sha([byte[]]$bytes) { [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes)) }
+function Write-New([string]$leaf, [byte[]]$bytes) {
+    $file = [IO.FileStream]::new((Join-Path $root $leaf), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try { $file.Write($bytes); $file.Flush($true) } finally { $file.Dispose() }
+}
+function Replace-Once([string]$source, [string]$before, [string]$after) {
+    $at = $source.IndexOf($before, [StringComparison]::Ordinal)
+    if ($at -lt 0 -or $at -ne $source.LastIndexOf($before, [StringComparison]::Ordinal)) { throw 'Outer source anchor' }
+    $source.Remove($at, $before.Length).Insert($at, $after)
+}
+$prior = (Read-Source 'CC02_FOUR_PHASE_LATE_TERMINAL_PREFIX_BUILD_V1.json' | ConvertFrom-Json -AsHashtable).outer
+$base = Read-Source 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$start = $base.IndexOf('$runtime=')
+$end = $base.IndexOf('$test=Build ')
+if ($start -lt 0 -or $end -le $start) { throw 'Compiler source boundary' }
+$compiler = $base.Substring($start, $end - $start).Replace('::DynamicallyLinkedLibrary', '::ConsoleApplication').
+    Replace('.WithOptimizationLevel(', '.WithAllowUnsafe($true).WithOptimizationLevel(').
+    Replace('WithDeterministic($true)', 'WithDeterministic($true).WithMainTypeName("CC02OuterFormalEntryV1")')
+. ([ScriptBlock]::Create($compiler))
+$receiverLeaf = 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V27.ps1'
+$receiver = [regex]::Match((Read-Source $receiverLeaf), '(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if (-not $receiver) { throw 'Receiver source boundary' }
+$sources = @($receiver) + @(foreach ($leaf in $prior.linkedSources) { if ($leaf -cne $receiverLeaf) { Read-Source $leaf } })
+$control = Build 'CC02FourPhaseOuterFormalEntryCandidateV22' $sources
+if ($control.Length -ne $prior.bytes -or (Get-Sha $control) -cne $prior.sha256) { throw 'V22 deterministic build mismatch' }
+$entryLeaf = 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V17.cs.txt'
+$successor = 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V18.cs.txt'
+$entry = Read-Source $entryLeaf
+$eol = if ($entry.Contains("`r`n")) { "`r`n" } else { "`n" }
+$helper = @'
+    static bool FinishFailureWithoutMaster(Attempt owner,CC02OuterPhysicalPredispatchV1.Meter prep,string issue)
+    {
+        long cutoff=owner.Window.Start==0?long.MaxValue:owner.Window.Tail;
+        try{
+            if(owner.Verifier!=null&&!owner.Verifier.IsClosed&&!owner.Verifier.IsInvalid){
+                if(Stopwatch.GetTimestamp()>=cutoff)return false;
+                prep.Close(owner.Verifier);
+            }
+            foreach(var file in owner.Pins){
+                if(Stopwatch.GetTimestamp()>=cutoff)return false;
+                prep.Close(file);
+            }
+            if(Stopwatch.GetTimestamp()>=cutoff)return false;
+            PreflightReport(owner,issue,cutoff);
+            return true;
+        }catch(Exception fault) when(fault is IOException||fault is InvalidOperationException||fault is UnauthorizedAccessException){
+            return false;
+        }
+    }
+
+'@
+$main = '    public static int Main(string[] argv)'
+$entry = Replace-Once $entry $main (($helper -replace '\r?\n', $eol) + $eol + $main)
+$before = @'
+    static void PreflightReport(Attempt owner,string issue)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new {schema="cc02-outer-formal-entry-stop-v1",stage=owner.Stage,issue,
+            masterAttempts=owner.MasterRequest,supervisorAttempts=owner.SupervisorRequest,needsCustody=owner.NeedsCustody}));
+    }
+'@
+$after = @'
+    static void PreflightReport(Attempt owner,string issue,long cutoff=long.MaxValue)
+    {
+        string report=JsonSerializer.Serialize(new {schema="cc02-outer-formal-entry-stop-v1",stage=owner.Stage,issue,
+            masterAttempts=owner.MasterRequest,supervisorAttempts=owner.SupervisorRequest,needsCustody=owner.NeedsCustody});
+        if(Stopwatch.GetTimestamp()>=cutoff)throw new InvalidOperationException("OUTER_FAILURE_REPORT_CUTOFF");
+        Console.WriteLine(report);
+    }
+'@
+$entry = Replace-Once $entry ($before -replace '\r?\n', $eol) ($after -replace '\r?\n', $eol)
+$before = @'
+            if(!owner.NeedsCustody){
+                if(owner.Verifier!=null&&!owner.Verifier.IsClosed)prep.Close(owner.Verifier);
+                foreach(var file in owner.Pins)prep.Close(file);
+                string label=fault is Win32Exception windows?"OUTER_DISPATCH_WIN32_"+windows.NativeErrorCode:fault.Message;
+                PreflightReport(owner,label?.Length<=160?label:"OUTER_DISPATCH_PREFLIGHT_UNKNOWN");
+                return 2;
+            }
+            if(RecoverUnstarted(owner)||RecoverPreparedStop(owner))return 2;
+'@
+$after = @'
+            if(!owner.NeedsCustody){
+                string label=fault is Win32Exception windows?"OUTER_DISPATCH_WIN32_"+windows.NativeErrorCode:fault.Message;
+                if(FinishFailureWithoutMaster(owner,prep,label?.Length<=160?label:"OUTER_DISPATCH_PREFLIGHT_UNKNOWN"))return 2;
+                owner.NeedsCustody=true;
+            }else if(RecoverUnstarted(owner)||RecoverPreparedStop(owner))return 2;
+'@
+$entry = Replace-Once $entry ($before -replace '\r?\n', $eol) ($after -replace '\r?\n', $eol)
+$linked = @($prior.linkedSources | ForEach-Object { $_.Replace($entryLeaf, $successor) })
+$candidate = Build 'CC02FourPhaseOuterFormalEntryCandidateV23' (@($receiver) + @(foreach ($leaf in $linked) {
+    if ($leaf -ceq $successor) { $entry } elseif ($leaf -cne $receiverLeaf) { Read-Source $leaf }
+}))
+$dll = 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V23.dll'
+$assembly = [Reflection.Assembly]::Load($candidate)
+Write-New $successor ($encoding.GetBytes($entry))
+Write-New $dll $candidate
+$result = [ordered]@{schema='cc02-r8-unowned-failure-build-v1';recordedAt=[DateTimeOffset]::Now.ToString('o')
+    prior=$prior;outer=[ordered]@{build=$dll;bytes=$candidate.Length;sha256=Get-Sha $candidate
+        mvid=$assembly.ManifestModule.ModuleVersionId.ToString('D');linkedSources=$linked}
+    changedSource=$successor;exactPriorControl=$true;jointAdmission='INCOMPLETE';formalStarts=0;remaining=1}
+Write-New 'CC02_FOUR_PHASE_R8_UNOWNED_FAILURE_BUILD_V1.json' ($encoding.GetBytes(($result | ConvertTo-Json -Depth 10 -Compress) + "`n"))
+[pscustomobject]$result.outer | Select-Object build, bytes, sha256, mvid | ConvertTo-Json -Compress

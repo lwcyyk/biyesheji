@@ -1,0 +1,72 @@
+
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$source=Join-Path $root 'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V12.ps1'
+if((Get-FileHash -LiteralPath $source).Hash.ToLowerInvariant() -cne 'd7fd8e32ebb5ffa1854e3939fceebb544d86596dc46116193ab9315f42c0f4a9'){
+    throw 'V12 exact input missing'
+}
+$t=$null;$e=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$t,[ref]$e)
+if($e.Count){throw ($e|Out-String)}
+$wanted=@('Require','New-ProbeFailure','Hash-Bytes','Hex','Load-ScopedNative','New-NativeMethods','Fixture-Path','Use-Budget',
+    'Use-Tail','Use-CloseBudget','Hold-Handle','Close-Owned','Race-ClaimOpen')
+$body=@(foreach($n in $ast.EndBlock.Statements){
+    if($n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted){$n.Extent.Text}
+})
+if($body.Count -ne $wanted.Count){throw 'Scope helper extraction'}
+. ([ScriptBlock]::Create($body -join [char]10))
+$Native=New-NativeMethods
+$Root=Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) ('cc02-v12-embedded-functions-'+[Guid]::NewGuid().ToString('N'))
+if(Test-Path -LiteralPath $Root){throw 'Fixture directory collision'}
+$null=New-Item -ItemType Directory -Path $Root
+$Names=@{claim='public-only.claim'}
+$leaf=Fixture-Path 'claim'
+$Case=[Collections.Generic.List[object]]::new()
+$PhaseCallLimit=128;$PhaseTailLimit=19;$WorkCloseLimit=4
+function Reset-Local {
+    $script:Counts=[ordered]@{calls=0;reads=0;writes=0;closeCalls=0;tailCalls=0;live=0;peak=0;last='initial'}
+    $script:Held=[Collections.Generic.List[IntPtr]]::new()
+    $script:ClosingIssues=[Collections.Generic.List[string]]::new()
+    $script:PendingNativeRace=$null
+    $script:movedWorkCloses=0
+    $script:WorkDeadlineTicks=[Diagnostics.Stopwatch]::GetTimestamp()+5*[Diagnostics.Stopwatch]::Frequency
+    $script:CleanupDeadlineTicks=$script:WorkDeadlineTicks+2*[Diagnostics.Stopwatch]::Frequency
+}
+try{
+    Reset-Local
+    $result=@(Race-ClaimOpen $leaf)
+    $winner=@($result|Where-Object {$_.error -eq 0})
+    if($result.Count -ne 2 -or $winner.Count -ne 1 -or @($result|Where-Object {$_.error -in @(80,183)}).Count -ne 1 -or
+        $script:PendingNativeRace -or $script:ClosingIssues.Count -or $script:Counts.calls -ne 17){throw 'Embedded actual fresh race'}
+    $id=[byte[]]::new(24)
+    if($Native::GetFileInformationByHandleEx($winner[0].h,18,$id,24) -eq 0){throw 'Embedded original FileId'}
+    Close-Owned $winner[0].h
+    if($script:Held.Count -ne 0 -or $script:Counts.closeCalls -ne 1){throw 'Embedded original cleanup'}
+    $Case.Add([ordered]@{name='fresh';work=$script:Counts.calls;tail=$script:Counts.tailCalls;
+        opens=$result.Count;winners=$winner.Count;originalFileId=(Hex $id 0 24);originalClosed=$true})
+    Reset-Local
+    $result=@(Race-ClaimOpen $leaf)
+    if($result.Count -ne 2 -or @($result|Where-Object {$_.error -in @(80,183)}).Count -ne 2 -or
+        $script:Held.Count -or $script:PendingNativeRace){throw 'Embedded existing-object conflict'}
+    $Case.Add([ordered]@{name='occupied';work=$script:Counts.calls;opens=$result.Count;winners=0;conflicts=2})
+    foreach($mode in @('incorrect-leaf','work-expired')){
+        Reset-Local
+        $path=if($mode -eq 'incorrect-leaf'){Join-Path $Root 'not-approved.claim'}else{$leaf}
+        if($mode -eq 'work-expired'){$script:WorkDeadlineTicks=[Diagnostics.Stopwatch]::GetTimestamp()-1}
+        $expected=if($mode -eq 'incorrect-leaf'){'NATIVE_RACE_FIXED_LEAF'}else{'WORK_WINDOW_EXPIRED'}
+        $issue=$null
+        try{Race-ClaimOpen $path|Out-Null}catch{$issue=$_.Exception.Data['CC02Issue']}
+        if($issue -cne $expected -or $script:Counts.calls -ne 0 -or $script:PendingNativeRace -or $script:Held.Count){
+            throw 'Embedded first guard rejected incorrectly'
+        }
+        $Case.Add([ordered]@{name=$mode;issue=$issue;work=0;opens=0})
+    }
+}finally{
+    foreach($h in $script:Held.ToArray()){[void]$Native::CloseHandle($h)}
+    [IO.File]::Delete($leaf)
+    [IO.Directory]::Delete($Root,$false)
+}
+[ordered]@{schema='cc02-v12-embedded-functions-public-v1';cases=$Case.ToArray();fixtureRemoved=![IO.Directory]::Exists($Root);
+    formalStarts=0;mainInvocations=0;credentialReads=0;protectedWrites=0}|ConvertTo-Json -Depth 10 -Compress

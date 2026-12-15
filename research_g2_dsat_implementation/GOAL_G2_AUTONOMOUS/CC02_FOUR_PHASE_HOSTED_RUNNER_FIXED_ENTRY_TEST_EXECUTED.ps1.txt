@@ -1,0 +1,107 @@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$build=Get-Content -LiteralPath 'CC02_FOUR_PHASE_HOSTED_RUNNER_FIXED_ENTRY_BUILD_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$locks=[Collections.Generic.List[IO.FileStream]]::new()
+try{
+    foreach($a in $build.artifacts){
+        $f=[IO.FileStream]::new((Join-Path $root $a.leaf),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+        $locks.Add($f)
+        if($f.Length -ne $a.bytes -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($f)).ToLowerInvariant() -cne $a.sha256){
+            throw 'Frozen hosted candidate altered'
+        }
+    }
+    $asm=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $root $build.artifacts[1].leaf)))
+    $ty=$asm.GetType('CC02HostedRunnerFixedEntryV1',$true)
+    $flags=[Reflection.BindingFlags]'NonPublic,Static'
+    $parse=$ty.GetMethod('Parse',$flags)
+    $render=$ty.GetMethod('Render',$flags)
+    if(!$parse -or !$render){throw 'Fixed capsule method names'}
+    $n=[Diagnostics.Stopwatch]::GetTimestamp()
+    $freq=[Diagnostics.Stopwatch]::Frequency
+    $scope=[ordered]@{schema='cc02-hosted-runner-launch-v1';evidenceId='7cf047890964437e998077f1ad6237a9';
+        supervisorPid=43100;supervisorCreated='134400630000000001';ordinaryPid=15848;ordinaryCreated='134400276145689374';
+        workDeadline=($n+60*$freq).ToString();tailDeadline=($n+85*$freq).ToString();
+        masterFileId=('1'*48);sourceScopeSha=('2'*64);catalogSha=('3'*64)}
+    function Code($x){[Convert]::ToBase64String($utf8.GetBytes(($x|ConvertTo-Json -Depth 8 -Compress)))}
+    function Error-For([string]$body){
+        try{$null=$parse.Invoke($null,[object[]]@($body,[long]$n,[long]$freq,[int]$PID));return 'accepted'}
+        catch{return $_.Exception.InnerException.Message}
+    }
+    function Test-Field([string]$key,$value){
+        $copy=[ordered]@{}
+        foreach($name in $scope.Keys){$copy[$name]=$scope[$name]}
+        $copy[$key]=$value
+        Error-For (Code $copy)
+    }
+    $capsule=Code $scope
+    $parsed=$parse.Invoke($null,[object[]]@($capsule,[long]$n,[long]$freq,[int]$PID))
+    [string]$body=$render.Invoke($null,[object[]]@($parsed))
+    $tokens=$null;$errors=$null
+    $bodyAst=[Management.Automation.Language.Parser]::ParseInput($body,[ref]$tokens,[ref]$errors)
+    if($errors.Count -or $body.Contains('@@')){throw 'Actual fixed V5/V28 derived script parsing'}
+    $fileId='b15eeaec8deaec5ec7f0110000002b000000000000000000'
+    if(!$body.Contains($fileId) -or !$body.Contains('-ProbeLength 63310') -or !$body.Contains('d73892a81bb2166228ca2669d690b1a25220235bc6f61553f86dbef9899131e5')){
+        throw 'Actual V28/V12 loaded constants'
+    }
+    $invocation=$bodyAst.Find({param($node) $node -is [Management.Automation.Language.CommandAst] -and
+        $node.Extent.Text.StartsWith('& $script -ExecuteApprovedRun ',[StringComparison]::Ordinal)},$true)
+    $leaf='CC02_SYNTHETIC_SLOT_RUNNER_V28.ps1'
+    $runAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $leaf),[ref]$tokens,[ref]$errors)
+    if($errors.Count -or !$invocation){throw 'Pinned Runner parameters'}
+    $expected=@($runAst.ParamBlock.Parameters.Name.VariablePath.UserPath|Sort-Object)
+    $actual=@($invocation.CommandElements|Where-Object {$_ -is [Management.Automation.Language.CommandParameterAst]}|
+        ForEach-Object ParameterName|Sort-Object)
+    if(@(Compare-Object $expected $actual).Count){throw 'Typed wrapper mismatches production parameters'}
+    $duplicated=$utf8.GetString([Convert]::FromBase64String($capsule)).Replace('"supervisorPid":43100','"supervisorPid":43100,"supervisorPid":43100')
+    $matrix=[ordered]@{
+        arbitraryScriptBase64=Error-For ([Convert]::ToBase64String($utf8.GetBytes('Write-Output public-not-a-capsule')))
+        unknownField=Test-Field 'newCommand' 'ignored'
+        duplicatePid=Error-For ([Convert]::ToBase64String($utf8.GetBytes($duplicated)))
+        sameProcess=Test-Field 'supervisorPid' $PID
+        expired=Test-Field 'workDeadline' (($n-1).ToString())
+        wrongEvidence=Test-Field 'evidenceId' ('0'*32)
+        unknownDigest=Test-Field 'catalogSha' ('0'*64)
+    }
+    $expectedErrors=[ordered]@{unknownField='HOSTED_LAUNCH_FIELDS';duplicatePid='HOSTED_LAUNCH_FIELDS';
+        sameProcess='HOSTED_LAUNCH_PROCESS_SCOPE';expired='HOSTED_LAUNCH_TIME_SCOPE';wrongEvidence='HOSTED_LAUNCH_SCOPE_ID';
+        unknownDigest='HOSTED_LAUNCH_HEX'}
+    foreach($k in $expectedErrors.Keys){if($matrix[$k] -cne $expectedErrors[$k]){throw ('Capsule failure '+$k)}}
+    if($matrix.arbitraryScriptBase64 -ceq 'accepted'){throw 'Unstructured script accepted'}
+
+    $who=[Security.Principal.WindowsIdentity]::GetCurrent()
+    try{if(([Security.Principal.WindowsPrincipal]::new($who)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){
+        throw 'Only use normal token for this real denial diagnostic'
+    }}finally{$who.Dispose()}
+    $exe=Join-Path $root $build.artifacts[0].leaf
+    $start=[Diagnostics.ProcessStartInfo]::new($exe)
+    $start.WorkingDirectory=$root
+    $start.ArgumentList.Add($capsule)
+    $start.UseShellExecute=$false;$start.CreateNoWindow=$true
+    $start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+    $process=[Diagnostics.Process]::Start($start)
+    try{
+        $handle=$process.SafeHandle
+        $created=$process.StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture)
+        $out=$process.StandardOutput.ReadToEndAsync();$err=$process.StandardError.ReadToEndAsync()
+        if(!$process.WaitForExit(7000) -or $process.SafeHandle -ne $handle){throw 'Real fixed host original did not terminate'}
+        if(![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($out,$err),2000)){throw 'Fixed host terminal streams unresolved'}
+        $why=$err.Result.Trim()
+        if($process.ExitCode -ne 2 -or $out.Result.Length -ne 0 -or
+            $why -notin @('HOSTED_RUNNER_JOB_OR_IMAGE','HOSTED_RUNNER_PRIMARY_TOKEN')){
+            throw ('Real guarded fixed host mismatch: '+$process.ExitCode+' '+$why)
+        }
+        $snapshot=[ordered]@{pid=$process.Id;birth=$created;exit=$process.ExitCode;issue=$why;originalTerminal=$true;bothEof=$true}
+    }finally{
+        if(!$process.HasExited){$process.Kill();$null=$process.WaitForExit(3000)}
+        if($process.HasExited){$process.Dispose()}
+    }
+    $result=[ordered]@{schema='cc02-hosted-fixed-entry-validation-v1';recordedAt=(Get-Date).ToString('o');pureCases=$matrix;
+        parameters=$actual;generatedScriptChars=$body.Length;encodedCapsuleChars=$capsule.Length;
+        actualNewProcessGuard=$snapshot;fullRunnerInvocations=0;formalStarts=0;protectedWrites=0;credentialReads=0}
+    $path=Join-Path $root 'CC02_FOUR_PHASE_HOSTED_RUNNER_FIXED_ENTRY_ACTUAL_V1.json'
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$bytes=$utf8.GetBytes(($result|ConvertTo-Json -Depth 13 -Compress)+[char]10);$f.Write($bytes);$f.Flush($true)}finally{$f.Dispose()}
+    $result|ConvertTo-Json -Depth 13 -Compress
+}finally{foreach($f in $locks){$f.Dispose()}}

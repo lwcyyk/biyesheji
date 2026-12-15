@@ -1,0 +1,239 @@
+param([Parameter(Mandatory=$true)][string]$ExpectedWrapperSha256)
+$ErrorActionPreference='Stop'
+$base='D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS\G2_V876_NATIVE_ACTUAL_PRECOMMIT_TRANSPORT_V1'
+$intent=Join-Path $base 'transport.intent.json'
+$actual=Join-Path $base 'transport.actual.json'
+$python='C:\Program Files\Python314\python.exe'
+$roleScript=Join-Path $base 'transport_roles.py'
+$handoff='D:\G2-CC02-FormalHostCode-V1\ConsoleOriginalHandoffV735.dll'
+$basic=Join-Path (Split-Path -Parent $base) 'G2_V730_NATIVE_MANAGER_HANDOFF_SUPPORT_PUBLICATION_V1\PublicationInterop.dll'
+$script:actors=[ordered]@{}
+$script:clock=[Diagnostics.Stopwatch]::StartNew()
+$script:copies=0
+$global:G2V876ReadyCustody=$script:actors
+
+function Require([bool]$Value,[string]$Issue) {
+    if (-not $Value) { throw $Issue }
+}
+
+function Write-NewJson([string]$Path,$Value) {
+    $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($Value | ConvertTo-Json -Depth 16)+[Environment]::NewLine)
+    Require ($bytes.Length -le 65536) 'V876_LOCAL_RECORD_CAP'
+    $stream=[IO.FileStream]::new($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+}
+
+function Load-ExactAssembly([string]$Path,[string]$Expected) {
+    $bytes=[IO.File]::ReadAllBytes($Path)
+    Require ($bytes.Length -gt 0 -and $bytes.Length -le 16384) 'V876_ASSEMBLY_SIZE'
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { $hash=([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-','').ToLowerInvariant() } finally { $sha.Dispose() }
+    Require ($hash -ceq $Expected) 'V876_ASSEMBLY_SHA'
+    [void][Reflection.Assembly]::Load($bytes)
+}
+
+function Add-Lane($Stream) {
+    $lane=[pscustomobject]@{Stream=$Stream;Buffer=[byte[]]::new(4096);Bytes=[IO.MemoryStream]::new();Task=$null;Eof=$false;Requests=0}
+    $lane.Task=$lane.Stream.ReadAsync($lane.Buffer,0,$lane.Buffer.Length)
+    $lane.Requests=$lane.Buffer.Length
+    return $lane
+}
+
+function Update-Streams {
+    foreach ($item in $script:actors.Values) {
+        foreach ($lane in $item.Lanes) {
+            if (-not $lane.Eof -and $lane.Task.IsCompleted) {
+                $read=$lane.Task.GetAwaiter().GetResult()
+                if ($read -eq 0) {
+                    $lane.Eof=$true
+                } else {
+                    Require ($lane.Bytes.Length+$read -le 8192) 'V876_STREAM_CAP'
+                    $lane.Bytes.Write($lane.Buffer,0,$read)
+                    Require ($lane.Requests -lt 32768) 'V876_STREAM_REQUEST_CAP'
+                    $lane.Task=$lane.Stream.ReadAsync($lane.Buffer,0,$lane.Buffer.Length)
+                    $lane.Requests+=$lane.Buffer.Length
+                }
+            }
+        }
+    }
+}
+
+function Native-Birth($SafeHandle) {
+    $v=$SafeHandle.DangerousGetHandle()
+    $procId=[G2PublicationInteropV575]::GetProcessId($v)
+    $birth=[G2PublicationInteropV575+FileTime]::new()
+    $ended=$birth
+    $kernel=$birth
+    $user=$birth
+    Require ($procId -gt 0 -and [G2PublicationInteropV575]::GetProcessTimes($v,[ref]$birth,[ref]$ended,[ref]$kernel,[ref]$user)) 'V876_NATIVE_TIMES'
+    return @{pid=$procId;created=$birth.Value.ToString();exited=$ended.Value.ToString()}
+}
+
+function Start-Role([string]$Name) {
+    $proc=[Diagnostics.Process]::new()
+    $psi=[Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName=$python
+    $psi.Arguments='-I -S -B -u -X utf8 -c "'+$roleLoader+'" "'+$roleScript+'" '+'11268 d9a9d345b0472bd3c3dca9eee0f2c1f570d7901e4438da29aba339b51ae8d8fd '+$Name+' 3882 a49ed58373aad9031a4a42e4b2bf2bd440a268b6afa0d1003bb779066e3d7782'
+    $psi.UseShellExecute=$false
+    $psi.CreateNoWindow=$true
+    $psi.RedirectStandardInput=$true
+    $psi.RedirectStandardOutput=$true
+    $psi.RedirectStandardError=$true
+    $psi.WorkingDirectory=$base
+    $proc.StartInfo=$psi
+    Require ($proc.Start()) 'V876_CREATE_PROCESS_UNKNOWN'
+    $saved=[pscustomobject]@{Process=$proc;Original=$proc.SafeHandle;Birth=$null;Lanes=@();Closed=$false;Result=$null}
+    $script:actors.Add($Name,$saved)
+    $saved.Birth=Native-Birth $saved.Original
+    Require ($saved.Birth.exited -ceq '0') 'V876_ORIGINAL_NOT_LIVE'
+    $saved.Lanes=@((Add-Lane $proc.StandardOutput.BaseStream),(Add-Lane $proc.StandardError.BaseStream))
+}
+
+function Wait-Frame([string]$Name,[int]$Index) {
+    $actor=$script:actors[$Name]
+    while ($script:clock.ElapsedMilliseconds -lt 36000) {
+        Update-Streams
+        $stdout=[Text.Encoding]::ASCII.GetString($actor.Lanes[0].Bytes.ToArray())
+        $lines=$stdout.Split([char]10)
+        if ($lines.Length -gt $Index+1) {
+            return ($lines[$Index].TrimEnd([char]13) | ConvertFrom-Json)
+        }
+        Require (-not $actor.Lanes[0].Eof) 'V876_FRAME_EOF'
+        Start-Sleep -Milliseconds 5
+    }
+    throw 'V876_FRAME_DEADLINE'
+}
+
+function Verify-Ready([string]$Name,$Frame) {
+    $birth=$script:actors[$Name].Birth
+    Require ($Frame.phase -ceq 'DIRECT_ORIGINAL_BOUND' -and $Frame.role -ceq $Name -and $Frame.parent -eq $PID -and
+             $Frame.birth.pid -eq $birth.pid -and $Frame.birth.created.ToString() -ceq $birth.created -and
+             $Frame.birth.exited -eq 0 -and -not $Frame.birth.in_job) 'V876_DIRECT_BIRTH'
+}
+
+function Send-Frame([string]$Name,$Value) {
+    $line=$Value | ConvertTo-Json -Depth 9 -Compress
+    Require ($line.Length -lt 4095) 'V876_INPUT_CAP'
+    $script:actors[$Name].Process.StandardInput.WriteLine($line)
+    $script:actors[$Name].Process.StandardInput.Flush()
+}
+
+function Seal-Actor($Actor) {
+    $born=$Actor.Birth
+    $h=$Actor.Original.DangerousGetHandle()
+    $ended=Native-Birth $Actor.Original
+    $code=[uint32]0
+    Require ($born.pid -eq $ended.pid -and $born.created -ceq $ended.created -and $ended.exited -cne '0' -and
+             [G2PublicationInteropV575]::WaitForSingleObject($h,0) -eq 0 -and
+             [G2PublicationInteropV575]::GetExitCodeProcess($h,[ref]$code)) 'V876_TERMINAL_IDENTITY'
+    Require ($Actor.Lanes[0].Eof -and $Actor.Lanes[1].Eof) 'V876_TERMINAL_EOF'
+    $raw=[G2PublicationInteropV575]::Take($Actor.Original)
+    Require ([G2PublicationInteropV575]::CloseHandle($raw)) 'V876_ORIGINAL_CLOSE'
+    $Actor.Closed=$true
+    return @{birth=$born;terminal=$ended;exit_code=$code;original_close_returned=$true;
+             stdout_base64=[Convert]::ToBase64String($Actor.Lanes[0].Bytes.ToArray());
+             stderr_base64=[Convert]::ToBase64String($Actor.Lanes[1].Bytes.ToArray());
+             stdout_eof=$true;stderr_eof=$true;stream_request_bytes=($Actor.Lanes[0].Requests+$Actor.Lanes[1].Requests)}
+}
+
+$roleLoader='import sys;from pathlib import Path;from _sha2 import sha256;p=Path(sys.argv[1]);n=int(sys.argv[2]);h=sys.argv[3];f=p.open(''rb'',buffering=0);b=f.read(n+1);f.close();assert len(b)==n and sha256(b).hexdigest()==h;sys.argv=[str(p),*sys.argv[4:],h];exec(compile(b,str(p),''exec''),{''__name__'':''__main__'',''__file__'':str(p)})'
+
+Require ($PID -eq 32396 -and $PSVersionTable.PSEdition -ceq 'Desktop' -and [Environment]::Is64BitProcess) 'V876_ADMIN_CONSOLE'
+$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    $principal=[Security.Principal.WindowsPrincipal]::new($identity)
+    Require ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -and
+        $identity.User.Value -ceq 'S-1-5-21-3999791725-3004789629-844009965-1001') 'V876_ADMIN_TOKEN'
+} finally {$identity.Dispose()}
+Require (-not (Test-Path -LiteralPath $intent) -and -not (Test-Path -LiteralPath $actual)) 'V876_ALREADY_SPENT'
+Load-ExactAssembly $basic 'baf0f085713010c1fc3879c7394e9eba232652139bcd1f48ed9d311ea46fb735'
+Load-ExactAssembly $handoff '4d3087d6e7c6d532c8b00ac7decefc01bda29d82dce6135f45278a80c9b77108'
+$self=[Diagnostics.Process]::GetCurrentProcess()
+try {
+    $console=Native-Birth $self.SafeHandle
+    $job=$true
+    Require ($console.created -ceq '134412566115140051' -and
+        [G2PublicationInteropV575]::IsProcessInJob($self.SafeHandle.DangerousGetHandle(),[IntPtr]::Zero,[ref]$job) -and
+        -not $job) 'V876_CONSOLE_BIRTH_AND_JOB'
+} finally {$self.Dispose()}
+Write-NewJson $intent @{state='V876_SINGLE_DIAGNOSTIC_INTENT';console=$console;role_source='d9a9d345b0472bd3c3dca9eee0f2c1f570d7901e4438da29aba339b51ae8d8fd';
+    wrapper_sha=$ExpectedWrapperSha256;max_direct_starts=2;formal_native_starts=0}
+
+function Offer-Original([string]$Name,[string]$Destination) {
+    $subject=$script:actors[$Name]
+    $recipient=$script:actors[$Destination]
+    $copy=[G2ConsoleOriginalHandoffV735]::OfferQueryWait($subject.Original,[uint32]$subject.Birth.pid,
+        [uint64]$subject.Birth.created,$recipient.Original,[uint32]$recipient.Birth.pid,[uint64]$recipient.Birth.created)
+    $script:copies++
+    return @{handle=$copy;pid=$subject.Birth.pid;created=$subject.Birth.created}
+}
+
+
+$issue=$null
+$exchanges=[ordered]@{}
+$startIntents=0
+$script:clock.Restart()
+try {
+    foreach($name in @('consumer','provider')) {
+        $startIntents++
+        Start-Role $name
+        Verify-Ready $name (Wait-Frame $name 0)
+    }
+    $prefix='\\.\pipe\g2-native-authority-v670-'
+    $endpoints=@{normal=$prefix+([Guid]::NewGuid().ToString('N'));stale=$prefix+([Guid]::NewGuid().ToString('N'))}
+    Send-Frame 'provider' @{peer=(Offer-Original 'consumer' 'provider');endpoints=$endpoints}
+    $listening=Wait-Frame 'provider' 1
+    Require ($listening.phase -ceq 'PROVIDER_LISTENING' -and $listening.descriptors.normal.ordinary_maximum -eq 0 -and
+        $listening.descriptors.stale.ordinary_maximum -eq 0) 'V876_LISTENER_PROTECTION'
+    Send-Frame 'consumer' @{peer=(Offer-Original 'provider' 'consumer');endpoints=$endpoints}
+    $exchanges.consumer=Wait-Frame 'consumer' 1
+    $exchanges.provider=Wait-Frame 'provider' 2
+    Require ($exchanges.consumer.phase -ceq 'DIAGNOSTIC_EXCHANGE_COMPLETE' -and $exchanges.provider.phase -ceq 'DIAGNOSTIC_EXCHANGE_COMPLETE' -and
+        $exchanges.consumer.effects.normal.state -ceq 'THREE_SYNTHETIC_REFERENCES_BOUND' -and
+        $exchanges.consumer.effects.stale.state -ceq 'PRECOMMIT_REPLY_REQUEST_MISMATCH' -and
+        $exchanges.consumer.peer.pid -eq $script:actors.provider.Birth.pid -and
+        $exchanges.consumer.peer.created.ToString() -ceq $script:actors.provider.Birth.created -and
+        $exchanges.provider.peer.pid -eq $script:actors.consumer.Birth.pid -and
+        $exchanges.provider.peer.created.ToString() -ceq $script:actors.consumer.Birth.created) 'V876_PIPE_EVIDENCE_JOIN'
+    foreach($name in @('consumer','provider')){Send-Frame $name @{command='release'}}
+    Require ((Wait-Frame 'consumer' 2).phase -ceq 'ROLE_CLOSED' -and
+        (Wait-Frame 'provider' 3).phase -ceq 'ROLE_CLOSED') 'V876_ROLE_CLOSE'
+} catch {$issue=$_.Exception.Message}
+foreach($actor in $script:actors.Values) {
+    try {$actor.Process.StandardInput.Close()} catch {if($null -eq $issue){$issue=$_.Exception.Message}}
+}
+while($script:clock.ElapsedMilliseconds -lt 49000) {
+    try {Update-Streams} catch {if($null -eq $issue){$issue=$_.Exception.Message}; break}
+    $pending=$false
+    foreach($actor in $script:actors.Values) {
+        if([G2PublicationInteropV575]::WaitForSingleObject($actor.Original.DangerousGetHandle(),0) -ne 0 -or
+           -not $actor.Lanes[0].Eof -or -not $actor.Lanes[1].Eof){$pending=$true}
+    }
+    if(-not $pending){break}
+    Start-Sleep -Milliseconds 5
+}
+$originals=[ordered]@{}
+foreach($pair in $script:actors.GetEnumerator()){
+    $actor=$pair.Value
+    try {
+        $entry=Seal-Actor $actor
+        $originals[$pair.Key]=$entry
+        foreach($lane in $actor.Lanes){$lane.Stream.Dispose();$lane.Bytes.Dispose()}
+        $actor.Process.Dispose()
+        Require ($entry.exit_code -eq 0 -and $entry.stderr_base64 -ceq '') 'V876_DIAGNOSTIC_EXIT_OR_STDERR'
+    } catch {
+        if($null -eq $issue){$issue=$_.Exception.Message}
+        if(-not $originals.Contains($pair.Key)){
+            $originals[$pair.Key]=@{birth=$actor.Birth;original_close_returned=$actor.Closed;
+                stdout_eof=($actor.Lanes.Count -gt 0 -and $actor.Lanes[0].Eof);
+                stderr_eof=($actor.Lanes.Count -gt 1 -and $actor.Lanes[1].Eof)}
+        }
+    }
+}
+if($null -ne $issue -and $issue.Length -gt 256){$issue=$issue.Substring(0,256)}
+$state=if($null -eq $issue){'PASS_ACTUAL_SYNTHETIC_PRECOMMIT_PIPE_AND_STALE_REFUSAL'}else{'UNKNOWN_NO_RETRY'}
+Write-NewJson $actual ([ordered]@{schema='g2-v876-current-real-transport/1';state=$state;issue=$issue;console=$console;
+    starts_intended=$startIntents;starts_observed=$script:actors.Count;query_wait_copies=$script:copies;
+    exchanges=$exchanges;direct_processes=$originals;automatic_retries=0;documents_issued=0;document_body_reads=0;
+    formal_native_starts=0;formal_native_remaining=1;protected_writes=0;credential_reads=0})
+$state

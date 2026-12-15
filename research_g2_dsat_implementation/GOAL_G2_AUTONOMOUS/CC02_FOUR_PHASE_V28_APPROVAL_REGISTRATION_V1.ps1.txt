@@ -1,0 +1,98 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function Read-Record([string]$leaf){Get-Content -LiteralPath (Join-Path $root $leaf) -Raw|ConvertFrom-Json -AsHashtable}
+function Get-Digest([byte[]]$value){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($value))}
+function Get-Lock([string]$leaf){
+    $path=Join-Path $root $leaf
+    $raw=[IO.File]::ReadAllBytes($path)
+    [ordered]@{path=$path;bytes=$raw.Length;sha256=Get-Digest $raw}
+}
+function Write-NewRecord([string]$leaf,$value){
+    $raw=$utf8.GetBytes(($value|ConvertTo-Json -Depth 30 -Compress)+[char]10)
+    $file=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$file.Write($raw);$file.Flush($true)}finally{$file.Dispose()}
+}
+function Add-LedgerProperty([string]$leaf,[string]$key,$value){
+    $path=Join-Path $root $leaf
+    $original=[IO.File]::ReadAllBytes($path)
+    $text=$utf8.GetString($original)
+    $parsed=$text|ConvertFrom-Json -AsHashtable
+    if($parsed.Contains($key)){throw ('Ledger key already exists '+$key)}
+    $last=$text.LastIndexOf('}')
+    if($last -lt 0 -or $text.Substring($last+1).Trim().Length -ne 0){throw 'Ledger suffix'}
+    $insertion=','+[char]10+($key|ConvertTo-Json -Compress)+':'+($value|ConvertTo-Json -Depth 30 -Compress)
+    $updated=$text.Insert($last,$insertion)
+    if($updated.Remove($last,$insertion.Length) -cne $text){throw 'Prior ledger recovery'}
+    $null=$updated|ConvertFrom-Json -AsHashtable
+    $before=Get-Digest $original
+    $snapshot=$leaf+'.before-v28-'+$before+'.bin'
+    if([IO.File]::Exists((Join-Path $root $snapshot))){throw 'Unexpected prior snapshot'}
+    $save=[IO.FileStream]::new((Join-Path $root $snapshot),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$save.Write($original);$save.Flush($true)}finally{$save.Dispose()}
+    $stage=$path+'.v28-new'
+    $f=[IO.FileStream]::new($stage,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($utf8.GetBytes($updated));$f.Flush($true)}finally{$f.Dispose()}
+    if((Get-Digest ([IO.File]::ReadAllBytes($path))) -cne $before){throw 'Concurrent ledger update'}
+    [IO.File]::Move($stage,$path,$true)
+    [ordered]@{ledger=$path;beforeSha256=$before;afterSha256=Get-Digest ($utf8.GetBytes($updated));priorExactlyRecoverable=$true;priorSnapshot=(Join-Path $root $snapshot)}
+}
+$request=Get-Lock 'CC02_FOUR_PHASE_RESOURCE_AND_OBSERVER_REVISION_V1.md'
+$approved=Read-Record 'CC02_FOUR_PHASE_RESOURCE_AND_OBSERVER_APPROVAL_EVENT_V1.json'
+$build=Read-Record 'CC02_FOUR_PHASE_APPROVED_RESOURCE_PROFILE_HOST_CHAIN_BUILD_V1.json'
+if($request.sha256 -cne 'f9da6bbf113e081b8e58d87821c0c710cf318f7ad8dd94537e6df9619a89faf0' -or
+    $approved.decision -cne 'APPROVE' -or $approved.requestSha256 -cne $request.sha256 -or
+    $build.approvalReference -cne $request.sha256){throw 'Approval binding'}
+$checks=@(
+    @($build.outer.build,$build.outer.bytes,$build.outer.sha256),
+    @($build.supervisor.build,$build.supervisor.bytes,$build.supervisor.sha256),
+    @($build.host.exe,$build.host.exeBytes,$build.host.exeSha),
+    @($build.host.dll,$build.host.dllBytes,$build.host.dllSha),
+    @($build.binding.source,$build.binding.bytes,$build.binding.sha256),
+    @($build.binding.native.leaf,$build.binding.native.bytes,$build.binding.native.sha256),
+    @('CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V16.ps1',$build.binding.probeBytes,$build.binding.probeSha)
+)
+$sourceLocks=@(foreach($c in $checks){$a=Get-Lock $c[0];if($a.bytes -ne $c[1] -or $a.sha256 -cne $c[2]){throw ('Frozen source mismatch '+$c[0])};$a})
+$leaves=@(
+    'CC02_FOUR_PHASE_RESOURCE_AND_OBSERVER_REVISION_V1.md',
+    'CC02_FOUR_PHASE_RESOURCE_AND_OBSERVER_REVISION_V1.json',
+    'CC02_FOUR_PHASE_RESOURCE_AND_OBSERVER_APPROVAL_EVENT_V1.json',
+    'CC02_FOUR_PHASE_APPROVED_RESOURCE_PROFILE_HOST_CHAIN_BUILD_V1.json',
+    'CC02_FOUR_PHASE_APPROVED_RESOURCE_PROFILE_BUILD_V1.ps1.txt',
+    'CC02_FOUR_PHASE_APPROVED_RESOURCE_PROFILE_MATRIX_ACTUAL_V1.json',
+    'CC02_FOUR_PHASE_APPROVED_RESOURCE_PROFILE_MATRIX_V1_FAILURE.json',
+    'CC02_FOUR_PHASE_APPROVED_RESOURCE_PROFILE_MATRIX_V1.ps1.txt',
+    'CC02_FOUR_PHASE_APPROVED_RESOURCE_PROFILE_MATRIX_V2.ps1.txt',
+    'CC02_FOUR_PHASE_APPROVED_RESOURCE_PROFILE_MATRIX_V3.ps1.txt',
+    'CC02_FOUR_PHASE_V25_R5_PUBLIC_OVERLAP_ACTUAL_V1.json',
+    'CC02_FOUR_PHASE_V26_R5_PUBLIC_OVERLAP_ACTUAL_V1.json',
+    'CC02_FOUR_PHASE_R5_FIXED_COMMAND_STATE_ACTUAL_V6.json',
+    'CC02_FOUR_PHASE_NATIVE_BOOT_BUFFER_ACTUAL_V1.json',
+    'CC02_FOUR_PHASE_NATIVE_BOOT_BUFFER_LIFETIME_V1.md',
+    'CC02_FOUR_PHASE_NATIVE_BOOT_BUFFER_HOST_CHAIN_BUILD_V1.json',
+    'CC02_FOUR_PHASE_ADMIN_14132_INFRASTRUCTURE_MEMORY_V1.json',
+    'CC02_FOUR_PHASE_V28_APPROVAL_REGISTRATION_V1.ps1.txt'
+)+@($build.outer.linkedSources)+@($build.supervisor.links)+@($build.host.sources)
+$fileLocks=@($leaves|Select-Object -Unique|ForEach-Object {Get-Lock $_})
+$matrix=Read-Record 'CC02_FOUR_PHASE_APPROVED_RESOURCE_PROFILE_MATRIX_ACTUAL_V1.json'
+if(-not $matrix.allExpected -or -not $matrix.publicShapesNotGateCertificates -or $matrix.candidateSha256 -cne $build.outer.sha256){throw 'Matrix binding'}
+$entry=[ordered]@{
+    recordedAt=[DateTimeOffset]::Now.ToString('o');schedulerStatusObserved='active';goalAcceptance='INCOMPLETE'
+    researcherDecision='APPROVE';approvalRequest=$request;profile=$approved.profile;limits=$approved.approvedLimits
+    implementation='SOURCE_IMPLEMENTED_STATIC_MATRIX_PASS';limitsEffectiveForAdmission='CONDITIONAL_ON_FINAL_JOINT_CERTIFICATES'
+    currentFrozenSources=$sourceLocks;publicProfileRows=$matrix.rows.Count;publicShapeIsCertificate=$false
+    R2='INCOMPLETE_GLOBAL_CALLER_AND_COLLECTOR_ACCOUNT';R3='INCOMPLETE_PHASE_SPECIFIC_GLOBAL_ACCOUNT'
+    R5='PUBLIC_WORKLOAD_PASS_MONITOR_READINESS_CLAIM_APPROVED_FORMAL_NOT_RUN'
+    R7='JOURNAL_LOCAL_PROOF_PASS_GLOBAL_WRITE_AND_PERSISTENCE_INCOMPLETE'
+    R8='ORIGINAL_OWNER_RETAINED_IN_SOURCE_INDEPENDENT_ADMIN_COLLECTOR_NOT_CONNECTED'
+    formalPredispatchPackage='ABSENT';formalFourPhaseStarts=0;remainingFormalFourPhaseRuns=1;automaticReruns=0
+    credentialReadsThisRegistration=0;protectedWritesThisRegistration=0
+}
+$key='cc02_four_phase_v28_approved_resource_profile_v1'
+Write-NewRecord 'CC02_FOUR_PHASE_V28_APPROVAL_IMPLEMENTATION_RECORD_V1.json' $entry
+$fileLocks+=Get-Lock 'CC02_FOUR_PHASE_V28_APPROVAL_IMPLEMENTATION_RECORD_V1.json'
+$goalChange=Add-LedgerProperty 'GOAL_STATE.json' $key $entry
+$lockEntry=[ordered]@{recordedAt=$entry.recordedAt;goalEntry=$key;files=$fileLocks;frozenProductionSources=$sourceLocks;goalLedgerUpdate=$goalChange;formalStarts=0;remaining=1}
+$sourceChange=Add-LedgerProperty 'SOURCE_LOCK.json' $key $lockEntry
+Write-NewRecord 'CC02_FOUR_PHASE_V28_REGISTRATION_RECEIPT_V1.json' ([ordered]@{goal=$goalChange;source=$sourceChange;sourceChecks=$sourceLocks.Count;evidenceAndLinkedSourceLocks=$fileLocks.Count;formalStarts=0;remaining=1})
+[ordered]@{registered=$key;sourceChecks=$sourceLocks.Count;fileLocks=$fileLocks.Count;goal=$goalChange;source=$sourceChange}|ConvertTo-Json -Depth 5 -Compress

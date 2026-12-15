@@ -1,0 +1,9 @@
+# P12 existing requested-read accounting repair
+
+范围为已有通用Meter.take在显式文件/管道读取入口的计费纠错，研究候选机制0，研究分离预测0。没有新增传输或Codec机制。
+
+P11对read_input在返回后计len(raw)，未含EOF探测或短读所发请求；Native.bytes_read未计read_bytes。当前R2选择READFILE_INPUT_REQUESTED_BYTES_V1，二者须在调用前按请求量预留。P12只修改io、read_input和Native.bytes_read，以及SELF后继路径。
+
+io在原工作/收集/关闭时间门通过后，对read的正整型请求预留read_bytes并累计INPUT.bytes，再进入原回调。read_input保留原始read、close及前后同物核验，移除按返回量的第二次收费。Native.bytes_read在原call前预留count，原io_results字段及回读原字节保持。Meter现有拒绝计数仍可包含被拒绝的预留；它与实际调用/返回分列，额度拒绝时回调0。
+
+原admit、controller、main、角色协议、完整Hex和所有其它函数保持AST。原P11和保护副本保持。默认八个资源null、2MiB/32MiB保持；未来容量和实际来源需要重新绑定，当前全部资格false。未计量的解释器/CRT隐式I/O继续单独取证，P12不将本局部修复宣称为完整R2证明。

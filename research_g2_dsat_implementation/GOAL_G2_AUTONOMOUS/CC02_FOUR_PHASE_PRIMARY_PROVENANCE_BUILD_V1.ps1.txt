@@ -1,0 +1,197 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function Text([string]$n){[IO.File]::ReadAllText((Join-Path $root $n),$utf8)}
+function Sha([byte[]]$b){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($b))}
+function Save([string]$n,[byte[]]$b){$f=[IO.FileStream]::new((Join-Path $root $n),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read);try{$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}}
+function Once([string]$s,[string]$old,[string]$new){$at=$s.IndexOf($old,[StringComparison]::Ordinal);if($at -lt 0 -or $at -ne $s.LastIndexOf($old,[StringComparison]::Ordinal)){throw ('Primary source anchor '+$old)};$s.Remove($at,$old.Length).Insert($at,$new)}
+$native=Text 'CC02_RUNNER_V31_NATIVE.cs.txt'
+$runner=Text 'CC02_SYNTHETIC_SLOT_RUNNER_V37.ps1'
+$old=Text 'CC02_FOUR_PHASE_R2_EXIT_PIN_SOURCE_BUILD_V1.json'|ConvertFrom-Json -AsHashtable
+if((Sha ($utf8.GetBytes($native))) -cne $old.nativeSource.sha256 -or (Sha ($utf8.GetBytes($runner))) -cne $old.runner.sha256){throw 'Frozen predecessor source'}
+$base=Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$begin=$base.IndexOf('$runtime=');$end=$base.IndexOf('$test=Build ')
+. ([ScriptBlock]::Create($base.Substring($begin,$end-$begin)))
+$priorName=[Reflection.AssemblyName]::GetAssemblyName((Join-Path $root $old.native.leaf)).Name
+$control=Build $priorName @($native)
+if((Sha $control) -cne $old.native.sha256){throw 'Deterministic Native V31 control'}
+$eol=if($native.Contains("`r`n")){"`r`n"}else{"`n"}
+$helper=@'
+        static readonly object pendingOwnershipGate=new object();
+        static readonly IDisposable[] pendingOwned=new IDisposable[96];
+        static int pendingOwnedCount;
+        static bool unknownCloseEffect;
+        static IntPtr retainedCredential;
+        static SecureString retainedCredentialAnswer;
+
+        static void RetainOwned(IDisposable value) {
+            if(value==null)return;
+            lock(pendingOwnershipGate) {
+                for(int i=0;i<pendingOwnedCount;i++)if(ReferenceEquals(pendingOwned[i],value))return;
+                Need(pendingOwnedCount<pendingOwned.Length,"PENDING_OWNER_REFERENCE_LIMIT");
+                pendingOwned[pendingOwnedCount++]=value;
+            }
+        }
+        sealed class ProcessPrimary {
+            internal readonly Budget Owner;
+            internal SafeFileHandle Handle;
+            internal WindowsIdentity Identity;
+            internal bool HandedToCaller;
+            ProcessPrimary(Budget owner){Owner=owner;}
+            internal static ProcessPrimary Open(Budget owner,SafeFileHandle process,uint access) {
+                int slot=Interlocked.Increment(ref primaryProofSlots)-1;
+                Need(slot<primaryProofs.Length,"PRIMARY_PROOF_LIMIT");
+                var proof=new ProcessPrimary(owner);
+                primaryProofs[slot]=proof;
+                owner.Charge();
+                Win(OpenProcessToken(process,access,out proof.Handle));
+                Need(proof.Handle!=null&&!proof.Handle.IsInvalid,"PRIMARY_PROCESS_TOKEN_HANDLE");
+                return proof;
+            }
+        }
+        static readonly ProcessPrimary[] primaryProofs=new ProcessPrimary[8];
+        static int primaryProofSlots;
+
+        public static bool CustodyRequired {
+            get {
+                lock(pendingOwnershipGate) {
+                    if(pendingOwnedCount!=0||unknownCloseEffect||retainedCredential!=IntPtr.Zero)return true;
+                    foreach(var proof in primaryProofs)if(proof!=null&&
+                        (proof.Identity!=null||!proof.HandedToCaller&&proof.Handle!=null&&!proof.Handle.IsClosed&&!proof.Handle.IsInvalid))return true;
+                    return false;
+                }
+            }
+        }
+        public static void HoldForCustody() {
+            Need(CustodyRequired,"NO_PENDING_OWNERSHIP");
+            Thread.Sleep(Timeout.Infinite);
+        }
+        static void PrimaryWorkBefore(Budget owner) {
+            if(Stopwatch.GetTimestamp()>=owner.Deadline)throw new TimeoutException("PRIMARY_CHECK_CUTOFF");
+        }
+        static void ReleasePrimaryIdentity(Budget owner,ProcessPrimary proof,bool verified) {
+            if(proof.Identity==null)return;
+            if(Stopwatch.GetTimestamp()>=owner.TailDeadline) {
+                if(verified)throw new TimeoutException("PRIMARY_IDENTITY_CUSTODY");
+                return;
+            }
+            try {
+                owner.Charge(tail:!verified||Stopwatch.GetTimestamp()>=owner.Deadline);
+                proof.Identity.Dispose();
+                proof.Identity=null;
+            } catch {if(verified)throw;}
+        }
+        static void CheckProcessPrimary(Budget owner,ProcessPrimary proof,string expectedSid,bool elevated) {
+            Need(proof!=null&&ReferenceEquals(proof.Owner,owner)&&proof.Identity==null&&
+                proof.Handle!=null&&!proof.Handle.IsClosed&&!proof.Handle.IsInvalid,"PRIMARY_PROCESS_PROVENANCE");
+            bool verified=false;
+            try {
+                owner.Charge();proof.Identity=new WindowsIdentity(proof.Handle.DangerousGetHandle());
+                owner.Charge(read:512);string sid=proof.Identity.User.Value;
+                PrimaryWorkBefore(owner);
+                bool administrator=new WindowsPrincipal(proof.Identity).IsInRole(WindowsBuiltInRole.Administrator);
+                PrimaryWorkBefore(owner);
+                Need(sid==expectedSid&&administrator==elevated,"PRIMARY_TOKEN_SCOPE");
+                Need(TokenInt(owner,proof.Handle,20)==(elevated?1:0),"PRIMARY_TOKEN_SCOPE");
+                verified=true;
+            } finally {ReleasePrimaryIdentity(owner,proof,verified);}
+        }
+        static SafeFileHandle OpenCheckedProcessPrimary(Budget owner,SafeFileHandle process,uint access,string expectedSid,bool elevated=false) {
+            var proof=ProcessPrimary.Open(owner,process,access);
+            bool passed=false;
+            try {
+                CheckProcessPrimary(owner,proof,expectedSid,elevated);
+                proof.HandedToCaller=true;passed=true;
+                return proof.Handle;
+            } finally {if(!passed)Close(owner,proof.Handle,tail:true);}
+        }
+
+'@
+$anchor='        static void CheckPrimary(Budget b,SafeFileHandle token,string expectedSid,bool elevated=false) {'
+$native=Once $native $anchor (($helper -replace '\r?\n',$eol)+$eol+$anchor)
+$oldClose=@'
+        public static void Close(Budget b,IDisposable value,bool tail=false) {
+            if (value==null) return;
+            if (value is SafeFileHandle h) {
+                if (h.IsInvalid || h.IsClosed) { h.Dispose(); return; }
+                b.Charge(tail:tail);
+                var raw=h.DangerousGetHandle();
+                // Mark ownership transferred to the single explicit native
+                // close attempt before dispatch. Never retry a failed close.
+                h.SetHandleAsInvalid();
+                Win(CloseHandle(raw));
+            } else {
+                b.Charge(tail:tail);
+                value.Dispose();
+            }
+        }
+'@
+$newClose=@'
+        public static void Close(Budget b,IDisposable value,bool tail=false) {
+            if(value==null)return;
+            try {
+                if(value is SafeFileHandle h) {
+                    if(h.IsInvalid||h.IsClosed){h.Dispose();return;}
+                    b.Charge(tail:tail);
+                    var raw=h.DangerousGetHandle();
+                    h.SetHandleAsInvalid();
+                    if(!CloseHandle(raw)) {
+                        int error=Marshal.GetLastWin32Error();
+                        lock(pendingOwnershipGate){unknownCloseEffect=true;}
+                        throw new Win32Exception(error);
+                    }
+                } else {b.Charge(tail:tail);value.Dispose();}
+            } catch {RetainOwned(value);throw;}
+        }
+'@
+$native=Once $native ($oldClose -replace '\r?\n',$eol) ($newClose -replace '\r?\n',$eol)
+$native=Once $native 'if(b.AdmissionOnly||path==@"C:\")' 'if(b.AdmissionOnly)'
+$native=Once $native ('                b.Charge();Win(OpenProcessToken(process,0xA,out token));'+$eol+'                CheckPrimary(b,token,OrdinarySid);') `
+    '                token=OpenCheckedProcessPrimary(b,process,0xA,OrdinarySid);'
+$native=Once $native ('                b.Charge();Win(OpenProcessToken(supervisor,0xA,out var token));'+$eol+'                try {CheckPrimary(b,token,OrdinarySid,true);}'+$eol+'                catch {Close(b,token,tail:true);throw;}') `
+    '                var token=OpenCheckedProcessPrimary(b,supervisor,0xA,OrdinarySid,true);'
+$native=Once $native ('                b.Charge();Win(OpenProcessToken(process,0xA,out token));'+$eol+'                CheckPrimary(b,token,ordinaryPhase?OrdinarySid:CustodianSid);') `
+    '                token=OpenCheckedProcessPrimary(b,process,0xA,ordinaryPhase?OrdinarySid:CustodianSid);'
+$late=@'
+                        if(Stopwatch.GetTimestamp()>=b.TailDeadline) {
+                            lock(pendingOwnershipGate){retainedCredential=result;retainedCredentialAnswer=answer;}
+                            throw new TimeoutException("CREDENTIAL_RELEASE_CUSTODY");
+                        }
+'@
+$native=Once $native ('                    if(result!=IntPtr.Zero) {'+$eol+'                        try {') `
+    ('                    if(result!=IntPtr.Zero) {'+$eol+($late -replace '\r?\n',$eol)+$eol+'                        try {')
+$free=@'
+                        } finally {
+                            if(Stopwatch.GetTimestamp()>=b.TailDeadline) {
+                                lock(pendingOwnershipGate){retainedCredential=result;retainedCredentialAnswer=answer;}
+                                throw new TimeoutException("CREDENTIAL_RELEASE_CUSTODY");
+                            }
+                            CredFree(result);
+                        }
+'@
+$native=Once $native '                        } finally {CredFree(result);}' ($free -replace '\r?\n',$eol)
+$native=Once $native '                    if(answer!=null) answer.Dispose();' '                    if(answer!=null&&retainedCredential==IntPtr.Zero) answer.Dispose();'
+$binary=Build 'CC02RunnerNativeV32PrimaryProvenanceAndCustody' @($native)
+$sha=Sha $binary
+$runner=$runner.Replace($old.native.sha256,$sha).Replace([string]$old.native.bytes,[string]$binary.Length)
+$runner=Once $runner '    $Budget.Charge()' '    # Native.Close owns the same single work debit and retains an uncertain object.'
+$runner=Once $runner '    try { $credential.Dispose() }' '    try { [CC02SyntheticRunner.Native]::Close($Budget,$credential) }'
+$runner=Once $runner '    } finally { $meter.Charge(); $id.Dispose() }' '    } finally { [CC02SyntheticRunner.Native]::Close($meter,$id) }'
+$runner=Once $runner '        try { $meter.Charge(1,0,0,$true); $password.Dispose() }' '        try { [CC02SyntheticRunner.Native]::Close($meter,$password,$true) }'
+$runner=Once $runner 'if ($verdict -ne ''PASS'') { exit 2 }' ('if($null -ne $meter -and [CC02SyntheticRunner.Native]::CustodyRequired){'+$eol+'    [CC02SyntheticRunner.Native]::HoldForCustody()'+$eol+'}'+$eol+'if ($verdict -ne ''PASS'') { exit 2 }')
+$tokens=$null;$errors=$null
+$null=[Management.Automation.Language.Parser]::ParseInput($runner,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw 'Runner V38 syntax'}
+Save 'CC02_RUNNER_V32_NATIVE.cs.txt' ($utf8.GetBytes($native))
+Save 'CC02_RUNNER_V32_NATIVE.dll' $binary
+Save 'CC02_SYNTHETIC_SLOT_RUNNER_V38.ps1' ($utf8.GetBytes($runner))
+$record=[ordered]@{schema='cc02-primary-provenance-native-source-build-v1';recordedAt=[DateTimeOffset]::Now.ToString('o')
+    priorNativeDeterministicallyRebuilt=$true
+    native=[ordered]@{leaf='CC02_RUNNER_V32_NATIVE.dll';bytes=$binary.Length;sha256=$sha}
+    nativeSource=[ordered]@{leaf='CC02_RUNNER_V32_NATIVE.cs.txt';bytes=$utf8.GetByteCount($native);sha256=Sha ($utf8.GetBytes($native))}
+    runner=[ordered]@{leaf='CC02_SYNTHETIC_SLOT_RUNNER_V38.ps1';bytes=$utf8.GetByteCount($runner);sha256=Sha ($utf8.GetBytes($runner))}
+    runnerSyntaxErrors=0;processTokenChecksPerCompleteSuite=6;processTokenCheckExplicitDebit=4;folderPinDebit=32
+    previousGenericCheckPrimaryRetained=$true;formalSourceChainRebound=$false
+    formalFourPhaseStarts=0;remainingFormalFourPhaseRuns=1;credentialReads=0;protectedWrites=0}
+Save 'CC02_FOUR_PHASE_PRIMARY_PROVENANCE_SOURCE_BUILD_V1.json' ($utf8.GetBytes(($record|ConvertTo-Json -Depth 8 -Compress)+[char]10))
+$record|ConvertTo-Json -Depth 8 -Compress

@@ -1,0 +1,65 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$encoding=[Text.UTF8Encoding]::new($false,$true)
+function Text([string]$leaf){[IO.File]::ReadAllText((Join-Path $root $leaf),$encoding)}
+function Sha([byte[]]$bytes){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))}
+function Write-New([string]$leaf,[byte[]]$bytes){
+    $file=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$file.Write($bytes);$file.Flush($true)}finally{$file.Dispose()}
+}
+$prior=Text 'CC02_FOUR_PHASE_R5_FIXED_COMMAND_STATE_BUILD_V4.json' | ConvertFrom-Json -AsHashtable
+$exeLeaf='CC02_FOUR_PHASE_R5_FIXED_COMMAND_STATE_FIXTURE_V4.exe'
+$managed=[IO.File]::ReadAllBytes((Join-Path $root 'CC02_FOUR_PHASE_R5_FIXED_COMMAND_STATE_FIXTURE_V4.dll'))
+if((Sha $managed) -cne $prior.fixtureManagedSha256 -or
+        (Get-FileHash -LiteralPath $exeLeaf -Algorithm SHA256).Hash -ine $prior.fixtureNativeSha256){
+    throw 'Already built fixture changed'
+}
+Add-Type -TypeDefinition (Text 'CC02_FOUR_PHASE_R5_CURRENT_ROLE_MEMORY_V1.cs.txt') -ErrorAction Stop
+function Measure-HostedReady([string]$mode){
+    $info=[Diagnostics.ProcessStartInfo]::new((Join-Path $root $exeLeaf))
+    $info.WorkingDirectory=$root
+    $info.UseShellExecute=$false;$info.CreateNoWindow=$true
+    $info.RedirectStandardInput=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
+    $info.Environment['PSModulePath']=Join-Path $PSHOME 'Modules'
+    $info.ArgumentList.Add($mode)
+    $process=[Diagnostics.Process]::Start($info)
+    $original=$process.SafeHandle
+    $born=$process.StartTime.ToFileTimeUtc().ToString()
+    $stderr=$process.StandardError.ReadToEndAsync()
+    try{
+        $read=$process.StandardOutput.ReadLineAsync()
+        if(-not $read.Wait(9000)){throw ('Fixture ready timed out '+$mode)}
+        $line=$read.Result
+        if(-not $line){throw ('Fixture no ready '+$mode+' '+$(if($stderr.IsCompletedSuccessfully){$stderr.Result}else{'stderr pending'}))}
+        $ready=$line|ConvertFrom-Json -AsHashtable
+        if($ready.pid -ne $process.Id -or $ready.state -cne 'READY' -or $ready.mode -cne $mode){throw 'Original READY identity'}
+        $live=[CC02CurrentRoleMemory]::Read($process)
+        $rest=$process.StandardOutput.ReadToEndAsync()
+        $process.StandardInput.WriteLine('release');$process.StandardInput.Close()
+        if(-not $process.WaitForExit(5000) -or -not [Threading.Tasks.Task]::WhenAll($rest,$stderr).Wait(4000) -or
+                $process.ExitCode -ne 0 -or $process.SafeHandle -ne $original -or $rest.Result.Length -ne 0 -or $stderr.Result.Length -ne 0){
+            throw 'Original runner fixture terminal'
+        }
+        $end=[CC02CurrentRoleMemory]::Read($process)
+        [ordered]@{mode=$mode;pid=$process.Id;creationFiletime=$born;ready=$ready;workingAtReady=$live[0]
+            commitAtReady=$live[1];lifetimeWorkingPeak=$end[2];lifetimeCommitPeak=$end[3];exit=0;stdoutEof=$true;stderrEof=$true}
+    }finally{
+        if(-not $process.HasExited){
+            try{$process.StandardInput.Close()}catch{}
+            if(-not $process.WaitForExit(5000)){throw 'Fixture originals require custody'}
+        }
+        $process.Dispose()
+    }
+}
+$rows=[Collections.Generic.List[object]]::new()
+$issue=$null
+try{$rows.Add((Measure-HostedReady 'default'));$rows.Add((Measure-HostedReady 'fixed'))}
+catch{$issue=$_.Exception.GetBaseException().Message}
+$difference=if($rows.Count -eq 2){[long]$rows[0].lifetimeWorkingPeak-[long]$rows[1].lifetimeWorkingPeak}else{$null}
+$report=[ordered]@{schema='cc02-fixed-cmdlet-r5-local-actual-v1';recordedAt=[DateTimeOffset]::Now.ToString('o');rows=$rows
+    fixtureManagedSha256=Sha $managed;fixtureNativeSha256=(Get-FileHash -LiteralPath $exeLeaf -Algorithm SHA256).Hash.ToLowerInvariant()
+    actualPeakWorkingSavings=$difference;targetSavings=3104768;targetMet=($null -ne $difference -and $difference -ge 3104768)
+    issue=$issue;productionEntryInvoked=$false;formalR5='UNKNOWN';formalFourPhaseStarts=0;remainingFormalFourPhaseRuns=1
+    credentialReads=0;protectedWrites=0}
+Write-New 'CC02_FOUR_PHASE_R5_FIXED_COMMAND_STATE_ACTUAL_V5.json' ($encoding.GetBytes(($report|ConvertTo-Json -Depth 13 -Compress)+[char]10))
+[pscustomobject]$report | Select-Object actualPeakWorkingSavings,targetMet,issue | ConvertTo-Json -Compress

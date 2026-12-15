@@ -1,0 +1,133 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function PathFor([string]$leaf){[IO.Path]::Combine($root,$leaf)}
+function ReadText([string]$leaf){[IO.File]::ReadAllText((PathFor $leaf),$utf8)}
+function Sha([byte[]]$bytes){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))}
+function Save([string]$leaf,[byte[]]$bytes){
+    $file=[IO.FileStream]::new((PathFor $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$file.Write($bytes,0,$bytes.Length);$file.Flush($true)}finally{$file.Dispose()}
+}
+function Once([string]$value,[string]$old,[string]$new){
+    $at=$value.IndexOf($old,[StringComparison]::Ordinal)
+    if($at -lt 0 -or $at -ne $value.LastIndexOf($old,[StringComparison]::Ordinal)){throw "Unique input $old"}
+    return $value.Remove($at,$old.Length).Insert($at,$new)
+}
+$chain=ReadText 'CC02_FOUR_PHASE_POST_FAILURE_HOST_CHAIN_BUILD_V2.json'|ConvertFrom-Json -AsHashtable
+$runtimeSpec=ReadText 'CC02_FOUR_PHASE_RUNTIME_REBOOT_REBASE_ACTUAL_V2.json'|ConvertFrom-Json -AsHashtable
+$tpa=[IO.File]::ReadAllBytes((PathFor $runtimeSpec.tpaLeaf))
+if((Sha $tpa) -cne $runtimeSpec.tpaSha256){throw 'Frozen runtime assembly catalog'}
+$assemblyPaths=$utf8.GetString($tpa).Split([IO.Path]::PathSeparator)
+$oldSource=ReadText $chain.host.sources[1]
+$dll='CC02_FOUR_PHASE_ATTEMPT2_PUBLIC_HOST_CONTRAST_V1.dll'
+$exe='CC02_FOUR_PHASE_ATTEMPT2_PUBLIC_HOST_CONTRAST_V1.exe'
+$cpp='CC02_FOUR_PHASE_ATTEMPT2_PUBLIC_HOST_CONTRAST_V1.cpp'
+$cs='CC02_FOUR_PHASE_ATTEMPT2_PUBLIC_HOST_CONTRAST_V1.cs.txt'
+$evidence='CC02_FOUR_PHASE_ATTEMPT2_PUBLIC_HOST_CONTRAST_ACTUAL_V1.json'
+foreach($leaf in @($dll,$exe,$cpp,$cs,$evidence)){if([IO.File]::Exists((PathFor $leaf))){throw "Existing diagnostic: $leaf"}}
+$base=ReadText 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$at=$base.IndexOf('$runtime=');$end=$base.IndexOf('$test=Build ')
+$compiler=$base.Substring($at,$end-$at).Replace('[IO.Directory]::EnumerateFiles($runtime,''*.dll'')','$assemblyPaths').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([ScriptBlock]::Create($compiler))
+$body=@'
+using System;
+using System.IO;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Management.Automation;
+using System.Management.Automation.Host;
+using System.Management.Automation.Runspaces;
+using System.Text.Json;
+
+internal static class CC02PublicHostContrast
+{
+    public static int Main(string[] args)
+    {
+        string stage="runtime";
+        try {
+            if(args.Length!=1)throw new InvalidOperationException("PUBLIC_FIXTURE_ARGS");
+            var engine=typeof(PowerShell).Assembly;
+            string root=@"@@ENGINE@@";
+            bool pathExact=String.Equals(engine.Location,Path.Combine(root,"System.Management.Automation.dll"),StringComparison.Ordinal);
+            bool engineMatch=engine.ManifestModule.ModuleVersionId.ToString("D")=="@@MVID@@";
+            stage="read_audit_payload";
+            byte[] original=File.ReadAllBytes(@"@@AUDIT_PAYLOAD@@");
+            if(original.Length!=38912||Convert.ToHexString(SHA256.HashData(original)).ToLowerInvariant()!="@@AUDIT_SHA@@")
+                throw new InvalidOperationException("PUBLIC_FIXTURE_PAYLOAD");
+            stage="command_state";
+            var type=Assembly.Load(original).GetType("CC02HostedRunnerFixedEntryV1",true);
+            Environment.SetEnvironmentVariable("PSModulePath",Path.Combine(root,"Modules"),EnvironmentVariableTarget.Process);
+            var state=(InitialSessionState)type.GetMethod("CreateCommandState",BindingFlags.NonPublic|BindingFlags.Static).Invoke(null,null);
+            var host=(PSHost)Activator.CreateInstance(type.GetNestedType("FixedHost",BindingFlags.NonPublic),true);
+            stage="runspace_open";
+            using var space=RunspaceFactory.CreateRunspace(host,state);
+            space.Open();
+            stage="fixed_constant";
+            using var pipeline=PowerShell.Create();
+            pipeline.Runspace=space;
+            var values=pipeline.AddScript("'CC02_PUBLIC_HOST_READY'").Invoke();
+            if(pipeline.HadErrors||values.Count!=1||values[0].BaseObject as string!="CC02_PUBLIC_HOST_READY")
+                throw new InvalidOperationException("PUBLIC_FIXTURE_PIPELINE");
+            Console.WriteLine(JsonSerializer.Serialize(new {stage="ready",pathExact,engineMatch,commands=state.Commands.Count,
+                providers=state.Providers.Count,runtime=Environment.Version.ToString(),hasTemp=Environment.GetEnvironmentVariable("TEMP")!=null}));
+            return 0;
+        } catch(Exception failure) {
+            var basic=failure.GetBaseException();
+            string detail=basic.Message;
+            if(detail.Length>256)detail=detail.Substring(0,256);
+            Console.WriteLine(JsonSerializer.Serialize(new {stage,error=basic.GetType().Name,detail}));
+            return 42;
+        }
+    }
+}
+'@
+$body=$body.Replace('@@ENGINE@@',$runtimeSpec.engineRoot).Replace('@@MVID@@',$runtimeSpec.smaMvid).
+    Replace('@@AUDIT_PAYLOAD@@',(PathFor $chain.host.dll)).Replace('@@AUDIT_SHA@@',$chain.host.dllSha)
+$managed=Build 'CC02PublicHostContrast' @($body)
+$native=Once $oldSource $chain.host.dll $dll
+$native=Once $native ($chain.host.dllBytes.ToString()+',"'+$chain.host.dllSha+'"') ($managed.Length.ToString()+',"'+(Sha $managed)+'"')
+Save $cs ($utf8.GetBytes($body))
+Save $dll $managed
+Save $cpp ($utf8.GetBytes($native))
+& 'C:\Strawberry\c\bin\g++.exe' '-std=c++17' '-Wall' '-Wextra' '-Wno-cast-function-type' '-Os' '-municode' '-DNTDDI_VERSION=0x0A000000' '-D_WIN32_WINNT=0x0A00' '-static-libgcc' '-static-libstdc++' '-static' '-o' (PathFor $exe) (PathFor $cpp) '-lbcrypt'
+if($LASTEXITCODE -ne 0){throw 'Build public host fixture'}
+$sourceWorkDir='C:\ProgramData\G2-CC02-SlotQualification-V1'
+$runs=@(foreach($frozen in @($false,$true)){
+    $launch=[Diagnostics.ProcessStartInfo]::new((PathFor $exe))
+    $launch.UseShellExecute=$false
+    $launch.CreateNoWindow=$true
+    $launch.RedirectStandardOutput=$true
+    $launch.RedirectStandardError=$true
+    $launch.WorkingDirectory=$sourceWorkDir
+    if($frozen){
+        $launch.Environment.Clear()
+        $launch.Environment['SystemRoot']='C:\Windows'
+        $launch.Environment['WINDIR']='C:\Windows'
+        $launch.Environment['SystemDrive']='C:'
+        $launch.Environment['PATH']='C:\Windows\System32;C:\Windows'
+        $launch.Environment['DOTNET_ROOT']='C:\Program Files\dotnet'
+        $launch.Environment['DOTNET_CLI_TELEMETRY_OPTOUT']='1'
+    }
+    $start=[Diagnostics.Stopwatch]::GetTimestamp()
+    $hz=[Diagnostics.Stopwatch]::Frequency
+    $spec=[ordered]@{workDeadline=[string]($start+12*$hz);tailDeadline=[string]($start+15*$hz)}
+    $launch.ArgumentList.Add([Convert]::ToBase64String($utf8.GetBytes(($spec|ConvertTo-Json -Compress))))
+    $p=[Diagnostics.Process]::Start($launch)
+    try{
+        $birth=[string]$p.StartTime.ToFileTimeUtc()
+        $stdout=$p.StandardOutput.ReadToEndAsync()
+        $stderr=$p.StandardError.ReadToEndAsync()
+        if(-not $p.WaitForExit(8000)){throw 'Public contrast original timed out; do not continue'}
+        $out=$stdout.GetAwaiter().GetResult()
+        $err=$stderr.GetAwaiter().GetResult()
+        if($out.Length -gt 4096 -or $err.Length -gt 4096){throw 'Public contrast output scope'}
+        [ordered]@{frozenEnvironment=$frozen;pid=$p.Id;birth=$birth;exit=$p.ExitCode;stdout=$out;stderr=$err;bothEof=$true}
+    }finally{$p.Dispose()}
+})
+$report=[ordered]@{schema='cc02-attempt2-public-fixed-host-environment-contrast-v1';at=[DateTimeOffset]::Now.ToString('o')
+    fixture=[ordered]@{source=$cs;dll=$dll;dllSha=Sha $managed;exe=$exe;exeSha=Sha ([IO.File]::ReadAllBytes((PathFor $exe)))}
+    runs=$runs;actualWorkerMainInvocations=0;formalSuiteAttempts=2;formalStartsThisContrast=0;credentialsRead=0;protectedWrites=0
+}
+Save $evidence ($utf8.GetBytes(($report|ConvertTo-Json -Depth 10 -Compress)+[char]10))
+$report|ConvertTo-Json -Depth 10 -Compress

@@ -1,0 +1,554 @@
+"""One management-side source epoch and private observer creation.
+
+This is the trusted Windows manager's execution endpoint. The controlled
+runtime subject begins at the private observer's suspended creation. Its
+source handles and ancestor identities are held before that creation.
+"""
+from contextlib import ExitStack
+import ctypes
+from ctypes import wintypes
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import types
+
+HERE=Path(__file__).resolve().parent
+BASE=HERE.parent
+CODE=Path(r'D:\G2-CC02-FormalHostCode-V1')
+SDK=CODE/'cc02_windows_host_1a8397bec67994ad.py'
+PYTHON=Path(r'C:\Program Files\Python314\python.exe')
+DIRECTORY=BASE/'G2_NATIVE_FORMAL_ATTEMPT_610'
+INPUTS=HERE/'inputs.bound.v1.json'
+INPUT_BYTES=57253
+INPUT_SHA='f4467419dadcb44451f2440f62ec1822d3b3ce3d9c6a1e43685eda1c8a4f784f'
+PRIVATE='O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)(A;;FRFX;;;S-1-5-21-3999791725-3004789629-844009965-1001)'
+SD_OWNERS=('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+ROLE_RUN='candidate-entry-birth-refusal-v592'
+
+def require(value,label):
+    if not value:raise ValueError(label)
+def exact(path,size,digest):
+    with path.open('rb',buffering=0) as source:raw=source.read(size+1)
+    require(len(raw)==size and sha256(raw).hexdigest()==digest,'MANAGEMENT_FROZEN_INPUT')
+    return raw
+sdk_raw=exact(SDK,187148,'1a8397bec67994ad92746c8de3f56b64e7fd80e1538203f107ba3c1e041a973d')
+sdk=types.ModuleType('_v577_management_sdk');sdk.__file__=str(SDK);sys.modules[sdk.__name__]=sdk
+exec(compile(sdk_raw,str(SDK),'exec'),sdk.__dict__)
+limits=sdk.default_limits()
+limits['R2'].update(work_calls=10000,tail_calls=4096,work_read_bytes=64*1024*1024,tail_read_bytes=8*1024*1024)
+limits['R3'].update(handles=512,named_bytes=64*1024*1024)
+limits['R4'].update(files=32,directories=1)
+limits['R6']['write_bytes']=4*1024*1024;limits['R7']['retained_bytes']=4*1024*1024
+limits['R8'].update(work_seconds=60,tail_seconds=30)
+api=sdk.Win32(sdk.new_budget(limits))
+plan=json.loads(exact(INPUTS,INPUT_BYTES,INPUT_SHA))
+require(plan['scope']==ROLE_RUN and plan['formal_native_starts']==0 and plan['maximum_observer_starts']==1,
+        'MANAGEMENT_INPUT_SCOPE')
+
+NANOSECONDS = 1_000_000_000
+ROLE_FIELDS = ('entry', 'root', 'supervisor')
+
+
+def require_clock(condition, issue):
+    if not condition:
+        raise ValueError(issue)
+
+
+def clock_json(value):
+    return json.dumps(value, ensure_ascii=True, separators=(',', ':'), allow_nan=False).encode('ascii')
+
+
+def manager_clock_window(budget, frequency, offsets, sampled_ns):
+    require_clock(type(frequency) is int and 0 < frequency <= 2**53, 'MANAGEMENT_QPC_FREQUENCY')
+    r8 = budget.limits['R8']
+    work_seconds, tail_seconds = r8['work_seconds'], r8['tail_seconds']
+    require_clock(all(type(value) is int and value > 0 for value in (work_seconds, tail_seconds)),
+                  'MANAGEMENT_R8_BUDGET_DURATIONS')
+    origin_ns = budget.work_until_ns - work_seconds * NANOSECONDS
+    require_clock(0 < origin_ns <= sampled_ns < budget.work_until_ns and
+                  budget.tail_until_ns == budget.work_until_ns + tail_seconds * NANOSECONDS,
+                  'MANAGEMENT_R8_ACTIVE_BUDGET')
+    ordered = ('supervisor_work_ms', 'supervisor_hard_ms', 'root_work_ms', 'root_hard_ms',
+               'entry_work_ms', 'entry_hard_ms', 'issuer_work_ms', 'issuer_hard_ms', 'outer_hard_ms')
+    require_clock(type(offsets) is dict and offsets.keys() == set(ordered)|{'approval_until_ms','approval_poll_cycles','approval_poll_interval_ms'} and
+                  all(type(offsets[key]) is int and 0 < offsets[key] <= 1000*(work_seconds+tail_seconds)
+                      for key in ordered), 'MANAGEMENT_R8_APPROVED_OFFSETS_REQUIRED')
+    approval=offsets['approval_until_ms']
+    cycles=offsets['approval_poll_cycles'];interval=offsets['approval_poll_interval_ms']
+    require_clock(all(type(value) is int for value in (approval,cycles,interval)) and
+                  0<approval<offsets['entry_work_ms'] and 2<=cycles<=128 and 1<=interval<=1000,
+                  'MANAGEMENT_R8_POST_COMMIT_OFFSETS')
+    absolute = {key: origin_ns + offsets[key]*1_000_000 for key in ordered}
+    require_clock(absolute['issuer_work_ms'] <= budget.work_until_ns and
+                  absolute['outer_hard_ms'] <= budget.tail_until_ns and
+                  absolute['issuer_hard_ms'] < budget.tail_until_ns - 5*NANOSECONDS,
+                  'MANAGEMENT_R8_OUTER_BUDGET')
+
+    ticks = {key: ns * frequency // NANOSECONDS for key, ns in absolute.items()}
+    epoch = origin_ns * frequency // NANOSECONDS
+    boundaries = [epoch, *(ticks[key] for key in ordered)]
+    require_clock(all(left < right for left, right in zip(boundaries, boundaries[1:])) and
+                  boundaries[-1] < 2**63, 'MANAGEMENT_R8_PHASE_ORDER_OR_TICK_COLLAPSE')
+    require_clock(sampled_ns * frequency < ticks['issuer_work_ms'] * NANOSECONDS,
+                  'MANAGEMENT_R8_ISSUER_WINDOW_EXPIRED')
+
+    window = {'schema': 'g2-absolute-qpc-window/1', 'frequency_hz': frequency, 'epoch_qpc': epoch,
+              'outer_hard_qpc': ticks['outer_hard_ms'], 'issuer_work_qpc': ticks['issuer_work_ms'],
+              'issuer_hard_qpc': ticks['issuer_hard_ms']}
+    approval_qpc=(origin_ns+approval*1_000_000)*frequency//NANOSECONDS
+    require_clock(sampled_ns*frequency<approval_qpc*NANOSECONDS and approval_qpc<ticks['entry_work_ms'],
+                  'MANAGEMENT_R8_POST_COMMIT_CUTOFF_EXPIRED_OR_QUANTIZED')
+    window.update(approval_until_qpc=approval_qpc,approval_poll_cycles=cycles,approval_poll_interval_ms=interval)
+    for role in ROLE_FIELDS:
+        window[role] = {'work_until_qpc': ticks[role+'_work_ms'], 'hard_until_qpc': ticks[role+'_hard_ms']}
+    return clock_json(window)
+
+
+def attach_clock_window(document, window_raw):
+    require_clock(type(document) is dict and document and 'r8_qpc_window' not in document,
+                  'MANAGEMENT_R8_UNIQUE_DOCUMENT_WINDOW')
+    require_clock(type(window_raw) is bytes and 0 < len(window_raw) <= 1024,
+                  'MANAGEMENT_R8_WINDOW_WIDTH')
+    window = json.loads(window_raw)
+    require_clock(type(window) is dict and window.get('schema') == 'g2-absolute-qpc-window/1' and
+                  clock_json(window) == window_raw, 'MANAGEMENT_R8_CANONICAL_WINDOW')
+    return clock_json(document)[:-1] + b',"r8_qpc_window":' + window_raw + b'}\n'
+
+
+def sample_manager_clock_window(offsets):
+    api.budget.charge("manager_clock_win32_load_resolve_query",calls=3,read=8)
+    kernel=ctypes.WinDLL(r"C:\Windows\System32\kernel32.dll",use_last_error=True)
+    frequency=ctypes.c_int64()
+    query=kernel.QueryPerformanceFrequency
+    query.argtypes=[ctypes.POINTER(ctypes.c_int64)];query.restype=wintypes.BOOL
+    api.win(query(ctypes.byref(frequency)),"manager clock frequency")
+    return manager_clock_window(api.budget,frequency.value,offsets,sdk.moment_ns())
+
+
+class ManagerRetention:
+    def __init__(self, maximum, unknown_reserve):
+        require(type(maximum) is int and type(unknown_reserve) is int and 0<unknown_reserve<=maximum,
+                'MANAGEMENT_R7_UNKNOWN_RESERVE_REQUIRED')
+        self.maximum=maximum
+        self.unknown_reserve=unknown_reserve
+        self.normal=0
+        self.unknown=0
+        self.claimed=set()
+        self.lock=threading.Lock()
+
+    def charge(self,path,width):
+        name=path.name.casefold()
+        with self.lock:
+            require(name not in self.claimed,'MANAGEMENT_R7_PATH_ONCE')
+            if name=='management.unknown.json':
+                require(width<=self.unknown_reserve,'MANAGEMENT_R7_UNKNOWN_WIDTH')
+                self.unknown=width
+            else:
+                require(self.normal+width<=self.maximum-self.unknown_reserve,'MANAGEMENT_R7_RETENTION_LIMIT')
+                self.normal+=width
+            self.claimed.add(name)
+
+    def snapshot(self):
+        with self.lock:
+            return {'ceiling':self.maximum,'normal_reserved':self.normal,
+                    'unknown_reserved':self.unknown,'unknown_ceiling':self.unknown_reserve}
+
+
+manager_retention=None
+
+
+def persist_manager_file(path,raw,*,report_identity=False):
+    require(path.parent==DIRECTORY and manager_retention is not None,'MANAGEMENT_R7_BOUND_DIRECTORY_REQUIRED')
+    manager_retention.charge(path,len(raw))
+    identity=None
+    with api.open(path,0xc0020080,create=True,sddl=PRIVATE,share=1) as target:
+        if report_identity:
+            identity=api.identity(target,path)
+            require(identity['bytes']==0,'MANAGEMENT_CREATE_NEW')
+        for at in range(0,len(raw),8192):
+            api.write(target,raw[at:at+8192])
+        api.flush(target)
+    return identity
+
+
+def record(path,value,*,window_raw=None):
+    raw=(json.dumps(value,ensure_ascii=True,indent=2)+'\n').encode('ascii')
+    if window_raw is not None:raw=attach_clock_window(value,window_raw)
+    require(len(raw)<=512*1024,'MANAGEMENT_RECORD_CAP')
+    identity=persist_manager_file(path,raw,report_identity=True)
+    return {'path':str(path),'identity':identity['identity'],'bytes':len(raw),'sha256':sha256(raw).hexdigest()}
+
+def pin_source(stack,ref,*,require_unique_link=False):
+    path=Path(ref['path']);handle=stack.enter_context(api.open(path,0x80020080,share=1))
+    before=api.identity(handle,path,require_unique_link=require_unique_link)
+    require(before['identity']==ref['identity'] and before['bytes']==ref['bytes'],'MANAGEMENT_SOURCE_ID')
+    digest=sha256();left=before['bytes']
+    while left:
+        count=min(left,65536);body=api.read(handle,count)
+        require(len(body)==count,'MANAGEMENT_SOURCE_SHORT');digest.update(body);left-=count
+    require(not api.read(handle,1) and digest.hexdigest()==ref['sha256'],'MANAGEMENT_SOURCE_SHA')
+    api.source_end_identity(handle,before)
+    return handle,before
+
+def recheck(sources,parents):
+    for handle,row in sources:api.source_end_identity(handle,row)
+    for handle,path,before in parents:
+        after=api.identity(handle,path,directory=True)
+        require(after['identity']==before['identity'],'MANAGEMENT_PARENT_CHANGED')
+
+"""Manager-side source custody functions embedded in the derived manager."""
+
+
+def codec_authority(plan):
+    runtime = plan['runtime_sources']
+    names = [os.path.normcase(row['path']) for row in runtime]
+    require(len(names) == len(set(names)) == plan['runtime_source_count'], 'MANAGEMENT_SOURCE_SET_SHAPE')
+    encodings = PYTHON.parent / 'Lib' / 'encodings'
+    expected = {os.path.normcase(str(encodings / 'utf_16_le.py')),
+                os.path.normcase(str(encodings / '__pycache__' / 'utf_16_le.cpython-314.pyc'))}
+    guards = {os.path.normcase(row['path']): row for row in plan['command_codec_objects']}
+    require(len(plan['command_codec_objects']) == len(guards) == 2 and set(guards) == expected,
+            'MANAGEMENT_CODEC_AUTHORITY_SET')
+    by_path = dict(zip(names, runtime, strict=True))
+    for path, authority in guards.items():
+        source = by_path.get(path)
+        require(source is not None and all(source[key] == authority[key] for key in ('identity', 'bytes', 'sha256')),
+                'MANAGEMENT_CODEC_RUNTIME_JOIN')
+        require(authority['owner'] in SD_OWNERS and not authority['ordinary_maximum'] & 0xD0156,
+                'MANAGEMENT_CODEC_EXPECTED_AUTHORITY')
+    for row in plan['protected_role_objects']:
+        path = os.path.normcase(row['path'])
+        source = by_path.get(path)
+        require(source is not None and path not in guards and
+                all(source[key] == row[key] for key in ('identity', 'bytes', 'sha256')) and
+                row['owner'] in SD_OWNERS and not row['ordinary_maximum'] & 0xD0156,
+                'MANAGEMENT_PROTECTED_ROLE_RUNTIME_JOIN')
+        guards[path] = row
+    require(len(guards) == 8, 'MANAGEMENT_ROLE_AUTHORITY_SET')
+    return guards
+
+
+def require_codec_descriptor(handle, expected, ordinary):
+    descriptor = api.descriptor(handle)
+    maximum = api.allowed_mask(descriptor['raw'], ordinary)
+    require(descriptor['sha256'] == expected['descriptor_sha256'] and descriptor['owner'] == expected['owner']
+            and maximum == expected['ordinary_maximum'] and not maximum & 0xD0156,
+            'MANAGEMENT_CODEC_ACTUAL_AUTHORITY')
+
+
+def pin_runtime_sources(held, ordinary, plan):
+    codec_guards = codec_authority(plan)
+    source_rows = []
+    parents = {}
+    codec_rows = []
+    for parent in DIRECTORY.parents:
+        canonical = os.path.normcase(str(parent))
+        handle = held.enter_context(api.open(parent, 0x120081, directory=True, share=3))
+        parents[canonical] = (handle, parent, api.identity(handle, parent, directory=True))
+    for source in plan['runtime_sources']:
+        path = Path(source['path'])
+        codec = codec_guards.get(os.path.normcase(str(path)))
+        handle, identity = pin_source(held, source, require_unique_link=codec is not None)
+        source_rows.append((handle, identity))
+        if codec is not None:
+            require_codec_descriptor(handle, codec, ordinary)
+            codec_rows.append((handle, codec))
+        for parent in path.parents:
+            canonical = os.path.normcase(str(parent))
+            if canonical in parents:
+                continue
+            parent_handle = held.enter_context(api.open(parent, 0x120081, directory=True, share=3))
+            parents[canonical] = (parent_handle, parent, api.identity(parent_handle, parent, directory=True))
+            descriptor = api.descriptor(parent_handle)
+            maximum = api.allowed_mask(descriptor['raw'], ordinary)
+            if canonical.startswith(('c:\\windows', 'c:\\program files', 'd:\\g2-cc02-formalhostcode-v1')):
+                require(descriptor['owner'] in SD_OWNERS and not maximum & 0xD0156,
+                        'MANAGEMENT_RUNTIME_DIRECTORY_AUTHORITY')
+    require(len(source_rows) == plan['runtime_source_count'] and len(codec_rows) == 8, 'MANAGEMENT_FULL_SOURCE_SET')
+    return source_rows, list(parents.values()), codec_rows
+
+
+def recheck_runtime_sources(source_rows, parent_rows, codec_rows, ordinary):
+    recheck(source_rows, parent_rows)
+    for handle, authority in codec_rows:
+        require_codec_descriptor(handle, authority, ordinary)
+
+
+def duplicate_query(original,remote,label):
+    raw=wintypes.HANDLE()
+    api.budget.charge('DuplicateHandle_'+label)
+    api.win(api.DuplicateHandle(original.value,int(remote),api.GetCurrentProcess(),ctypes.byref(raw),0x101000,False,0),label)
+    return sdk.OwnedHandle(api,raw.value,label)
+
+def retained_report(reason,extra=None):
+    try:record(DIRECTORY/'management.unknown.json',{'state':'UNKNOWN_RETAINED_NO_RETRY','reason':reason,
+        'extra':extra,'formal_native_starts':0,'automatic_retries':0})
+    except Exception:pass
+    try:print(json.dumps({'state':'UNKNOWN_RETAINED_NO_RETRY','reason':reason}),flush=True)
+    except Exception:pass
+    threading.Event().wait()
+
+def remaining_seconds(maximum,tail=False,reserve=5):
+    until=api.budget.tail_until_ns if tail else api.budget.work_until_ns
+    remaining=(until-sdk.moment_ns())/1_000_000_000-reserve
+    require(remaining>0,'MANAGEMENT_FINALIZATION_TIME_RESERVE')
+    return min(maximum,remaining)
+
+def wait_tail(process,milliseconds):
+    allowed=max(1,int(remaining_seconds(milliseconds/1000,tail=True)*1000))
+    return api.wait(process,allowed,tail=True)
+
+BOOT_RECIPE_LOADER='import ctypes\nimport json\nimport msvcrt\nimport os\nimport sys\nfrom _sha2 import sha256\nfrom contextlib import ExitStack\n\n\ndef require_boot(condition,label):\n    if not condition:\n        raise ValueError(label)\n\n\ndef source_file_id(stream):\n    kernel=ctypes.WinDLL(r\'C:\\Windows\\System32\\kernel32.dll\',use_last_error=True)\n    query=kernel.GetFileInformationByHandleEx\n    query.argtypes=[ctypes.c_void_p,ctypes.c_int,ctypes.c_void_p,ctypes.c_uint32]\n    query.restype=ctypes.c_int\n    data=(ctypes.c_ubyte*24)()\n    h=msvcrt.get_osfhandle(stream.fileno())\n    require_boot(query(h,18,ctypes.byref(data),24),\'BOOT_RECIPE_FILE_ID_QUERY\')\n    raw=bytes(data)\n    return f\'{int.from_bytes(raw[:8],"little"):016x}\'+raw[8:].hex()\n\n\ndef original_bytes(stream,record):\n    before=source_file_id(stream)\n    require_boot(before==record[\'identity\'],\'BOOT_RECIPE_ORIGINAL_FILE_ID\')\n    size=record[\'bytes\']\n    require_boot(type(size) is int and 0<size<=131072,\'BOOT_RECIPE_SOURCE_WIDTH\')\n    raw=stream.read(size+1)\n    require_boot(len(raw)==size and sha256(raw).hexdigest()==record[\'sha256\'],\'BOOT_RECIPE_SOURCE_DIGEST\')\n    require_boot(source_file_id(stream)==before,\'BOOT_RECIPE_SOURCE_ID_CHANGED\')\n    return raw\n\n\ndef read_bootstrap_recipe():\n    require_boot(len(sys.argv)==5,\'BOOT_RECIPE_ARGUMENTS\')\n    width,checksum=int(sys.argv[1]),sys.argv[2]\n    require_boot(0<width<=4096,\'BOOT_RECIPE_WIDTH\')\n    with ExitStack() as inputs:\n        originals=[]\n        for value in sys.argv[3:]:\n            handle=int(value)\n            descriptor=msvcrt.open_osfhandle(handle,os.O_RDONLY|os.O_BINARY)\n            try:\n                stream=os.fdopen(descriptor,\'rb\',buffering=0)\n            except BaseException:\n                os.close(descriptor)\n                raise\n            originals.append(inputs.enter_context(stream))\n        raw=sys.stdin.buffer.read(width+1)\n        require_boot(len(raw)==width and sha256(raw).hexdigest()==checksum,\'BOOT_RECIPE_WIRE_DIGEST\')\n        recipe=json.loads(raw)\n        require_boot(recipe[\'schema\']==\'g2-v625-observer-bootstrap-source-recipe/1\',\'BOOT_RECIPE_SCHEMA\')\n        plan_bytes=original_bytes(originals[0],recipe[\'plan\'])\n        driver=original_bytes(originals[1],recipe[\'driver\'])\n    plan=json.loads(plan_bytes)\n    dynamic=recipe[\'dynamic\']\n    require_boot(plan[\'runtime_source_count\']==167 and len(plan[\'runtime_sources\'])==167,\'BOOT_RECIPE_SOURCE_COUNT\')\n    capsule={\'directory\':dynamic[\'directory\'],\'private_sddl\':dynamic[\'private_sddl\'],\n             \'source_records\':plan[\'observer_source_records\'],\'runtime_sources\':plan[\'runtime_sources\'],\n             \'contract_ref\':dynamic[\'contract_ref\'],\'ack_read_handle\':dynamic[\'ack_read_handle\'],\n             \'shared_deadline\':dynamic[\'shared_deadline\']}\n    prefix=(\'CAPSULE = \'+repr(capsule)+\'\\n\').encode(\'utf-8\')\n    digest=sha256(prefix)\n    digest.update(driver)\n    size=len(prefix)+len(driver)\n    require_boot(size<=262144 and {\'bytes\':size,\'sha256\':digest.hexdigest()}==recipe[\'expanded\'],\n                 \'BOOT_RECIPE_EXPANDED_DIGEST\')\n    return capsule,driver\n\n\ncapsule,driver=read_bootstrap_recipe()\nexec(compile(driver,\'<v577-bound-bootstrap>\',\'exec\'),{\'__name__\':\'__main__\',\'CAPSULE\':capsule})\n'
+
+
+def pinned_bootstrap_original(held,ordinary,path,size,expected_sha):
+    require(path.is_relative_to(CODE) and '..' not in path.parts and type(size) is int and 0<size<=131072,
+            'MANAGEMENT_BOOTSTRAP_PROTECTED_SOURCE')
+    original=held.enter_context(api.open(path,0x80020080,share=1,inherit=True))
+    before=api.identity(original,path,require_unique_link=True)
+    descriptor=api.descriptor(original)
+    ordinary_mask=api.allowed_mask(descriptor['raw'],ordinary)
+    require(before['bytes']==size and descriptor['owner'] in SD_OWNERS and
+            descriptor['protected'] and not ordinary_mask&0xD0156,
+            'MANAGEMENT_BOOTSTRAP_ORIGINAL_AUTHORITY')
+    raw=api.read(original,size+1)
+    require(len(raw)==size and sha256(raw).hexdigest()==expected_sha,'MANAGEMENT_BOOTSTRAP_ORIGINAL_DIGEST')
+    api.source_end_identity(original,before)
+    api.budget.charge('bootstrap_resolve_original_seek',calls=2)
+    kernel=ctypes.WinDLL(r'C:\Windows\System32\kernel32.dll',use_last_error=True)
+    rewind=kernel.SetFilePointerEx
+    rewind.argtypes=[wintypes.HANDLE,ctypes.c_int64,ctypes.c_void_p,wintypes.DWORD]
+    rewind.restype=wintypes.BOOL
+    api.budget.charge('bootstrap_original_rewind')
+    api.win(rewind(original.value,0,None,0),'bootstrap original rewind')
+    return original,before,raw
+
+
+def prepare_bootstrap_recipe(held,ordinary,capsule):
+    plan_original,plan_facts,plan_raw=pinned_bootstrap_original(held,ordinary,INPUTS,INPUT_BYTES,INPUT_SHA)
+    driver_ref=plan['driver']
+    driver_original,driver_facts,driver=pinned_bootstrap_original(
+        held,ordinary,Path(driver_ref['path']),driver_ref['bytes'],driver_ref['sha256'])
+    require(json.loads(plan_raw)==plan and plan_facts['identity']!=driver_facts['identity'],
+            'MANAGEMENT_BOOTSTRAP_ORIGINAL_JOIN')
+    header=('CAPSULE = '+repr(capsule)+'\n').encode('utf-8')
+    expanded_digest=sha256(header)
+    expanded_digest.update(driver)
+    expanded_len=len(header)+len(driver)
+    require(expanded_len<=256*1024,'MANAGEMENT_FRAME_CAP')
+    dynamic={key:capsule[key] for key in ('directory','private_sddl','contract_ref','ack_read_handle','shared_deadline')}
+    recipe={'schema':'g2-v625-observer-bootstrap-source-recipe/1',
+            'plan':{'bytes':INPUT_BYTES,'sha256':INPUT_SHA,'identity':plan_facts['identity']},
+            'driver':{'bytes':driver_ref['bytes'],'sha256':driver_ref['sha256'],'identity':driver_facts['identity']},
+            'dynamic':dynamic,'expanded':{'bytes':expanded_len,'sha256':expanded_digest.hexdigest()}}
+    wire=(json.dumps(recipe,ensure_ascii=True,separators=(',',':'),allow_nan=False)+'\n').encode('ascii')
+    require(len(wire)<=4096,'MANAGEMENT_BOOTSTRAP_RECIPE_CAP')
+    return wire,recipe,(plan_original,driver_original),(plan_facts,driver_facts)
+
+
+def main():
+    global manager_retention
+    require(plan['dispatch_enabled'] is True and plan['candidate_attempt_remaining']==1,
+            'MANAGEMENT_SUCCESSOR_ADMISSION')
+    require(sys.argv[1:]==['--one-candidate-birth-refusal'],'MANAGEMENT_MODE')
+    manager_retention=ManagerRetention(api.budget.limits['R7']['retained_bytes'],
+                                       plan.get('r7_manager_unknown_reserve_bytes'))
+    window_raw=sample_manager_clock_window(plan.get('r8_window_offsets_ms'))
+    result={'schema':'g2-v577-management-source-and-birth/1','state':'UNKNOWN_NO_RETRY',
+            'maximum_observer_starts':1,'formal_native_starts':0,'automatic_retries':0,
+            'scope':ROLE_RUN,'management_host_pid':os.getpid(),'source_G4_complete':False}
+    held=ExitStack();p=thread=None;issuer=entry=None;captures=[];pipes=[];source_rows=[];parent_rows=[]
+    created=False;resumed=False;terminal=False;owned_tree_adopted=False;launch_copies=[]
+    directory_created=False;control_guard=None
+    try:
+        result['manager']=sdk.verified_admin(api,job_free=True)
+        require(os.getppid()==30756,'MANAGEMENT_EXISTING_CONSOLE_PARENT')
+        api.budget.charge('OpenProcess_existing_console')
+        console=held.enter_context(sdk.OwnedHandle(api,api.OpenProcess(0x101000,False,30756),'existing_console'))
+        console_before=api.fingerprint(console,expected_pid=30756)
+        require(str(console_before['created'])=='134406621264898708' and not console_before['exited'] and
+                not console_before['in_job'] and console_before['image']==r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
+                'MANAGEMENT_CONSOLE_IDENTITY')
+        ordinary=held.enter_context(api.linked_ordinary_token())
+        # Only this exclusive directory creation starts the preparation slot.
+        require(not DIRECTORY.exists(),'MANAGEMENT_PREPARATION_ALREADY_PRESENT')
+        api.create_directory(DIRECTORY,PRIVATE)
+        directory_created=True
+        guard=api.open(DIRECTORY,0x120081,directory=True,share=3);control_guard=guard
+        before=api.identity(guard,DIRECTORY,directory=True)
+        sd=api.descriptor(guard)
+        require(sd['owner']=='S-1-5-32-544' and sd['protected'] and
+                not api.allowed_mask(sd['raw'],ordinary)&0xD0156,'MANAGEMENT_PRIVATE_CONTROL_DIRECTORY')
+        parent_rows.append((guard,DIRECTORY,before))
+        source_rows, runtime_parents, codec_rows = pin_runtime_sources(held, ordinary, plan)
+        parent_rows.extend(runtime_parents)
+        result['source_guard_before_observer_create']={'files':len(source_rows),'directories':len(parent_rows),
+            'body_bytes':sum(row['bytes'] for _,row in source_rows),'private_code_set':True,
+            'scope':'before private observer creation through actual terminal; trusted management bootstrap is separate',
+            'authority_checked_source_objects':[row for _,row in codec_rows]}
+        contract={**plan['issuer_candidate_contract'],'state':'APPROVED','scope':ROLE_RUN,
+                  'approval_basis':'existing user delegated candidate controlled-verification authority',
+                  'formal_resources_approved':False,'formal_P_creates_allowed':0}
+        contract_ref=record(DIRECTORY/'issuer_control_contract.json',contract,window_raw=window_raw)
+        contract_actual,contract_bytes=api.file_bytes(DIRECTORY/'issuer_control_contract.json',8192)
+        require(contract_actual['identity']==contract_ref['identity'] and
+                len(contract_bytes)==contract_ref['bytes'] and sha256(contract_bytes).hexdigest()==contract_ref['sha256'],
+                'MANAGEMENT_CONTRACT_ACTUAL_READBACK')
+        contract_ref['readback_state']='PASS'
+        # Hand off exactly one private ACK reader in addition to stdio.
+        ack_reader,ack_writer=api.pipe(child_reads=True);pipes.extend((ack_reader,ack_writer))
+        capsule={'directory':str(DIRECTORY),'private_sddl':PRIVATE,'source_records':plan['observer_source_records'],
+                 'runtime_sources':plan['runtime_sources'],'contract_ref':contract_ref,'ack_read_handle':str(ack_reader.value),
+                 'shared_deadline':{'--work-until':str(api.budget.work_until_ns),'--tail-until':str(api.budget.tail_until_ns)}}
+        wire,recipe,boot_originals,boot_facts=prepare_bootstrap_recipe(held,ordinary,capsule)
+        bootstrap_ref=record(DIRECTORY/'bootstrap.frame.metadata.json',{'expanded':recipe['expanded'],
+            'recipe_bytes':len(wire),'recipe_sha256':sha256(wire).hexdigest(),'driver':plan['driver'],
+            'originals':list(boot_facts),'formal_native_starts':0})
+        frame_path=DIRECTORY/'observer.bootstrap.recipe.json'
+        persist_manager_file(frame_path,wire)
+        stdin=held.enter_context(api.open(frame_path,0x80020080,share=1,inherit=True))
+        api.inherited(stdin)
+        kernel=ctypes.WinDLL(r'C:\Windows\System32\kernel32.dll',use_last_error=True)
+        kernel.GetHandleInformation.argtypes=[wintypes.HANDLE,ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetHandleInformation.restype=wintypes.BOOL
+        inherited_flags=wintypes.DWORD()
+        api.budget.charge('GetHandleInformation_bootstrap_stdin',read=4)
+        api.win(kernel.GetHandleInformation(stdin.value,ctypes.byref(inherited_flags)),'bootstrap inheritance readback')
+        require(inherited_flags.value==1,'MANAGEMENT_BOOTSTRAP_STDIN_INHERITANCE')
+        stdout_reader,stdout_writer=api.pipe(child_reads=False)
+        stderr_reader,stderr_writer=api.pipe(child_reads=False)
+        pipes.extend((stdout_reader,stdout_writer,stderr_reader,stderr_writer))
+        launch_copies=[stdin,stdout_writer,stderr_writer,ack_reader]
+        # Code module for bounded concurrent events only, not a run entry.
+        obs_ref=next(row for row in plan['observer_source_records'] if row['role']=='Observer')
+        obs_raw=exact(Path(obs_ref['path']),obs_ref['bytes'],obs_ref['sha256'])
+        obs=types.ModuleType('_v577_management_events');obs.__file__=obs_ref['path'];sys.modules[obs.__name__]=obs
+        exec(compile(obs_raw,obs_ref['path'],'exec'),obs.__dict__)
+        captures=[obs.EventCapture(api,stdout_reader,32768,events=True),obs.EventCapture(api,stderr_reader,8192)]
+        notice=record(DIRECTORY/'management.create.intent.json',{'schema':'g2-v577-private-observer-intent/1',
+            'frame':bootstrap_ref,'maximum_starts':1,'automatic_retries':0,'formal_native_starts':0})
+        arguments=('-I','-S','-B','-u','-X','utf8','-c',BOOT_RECIPE_LOADER,
+                   str(len(wire)),sha256(wire).hexdigest(),*(str(item.value) for item in boot_originals))
+        p,thread,pid=api.create_process(PYTHON,arguments,[*launch_copies,*boot_originals],stdin,stdout_writer,
+                                        stderr_writer,appcontainer=False)
+        created=True
+        birth=api.fingerprint(p,expected_pid=pid);token=api.token(p);descriptor=api.descriptor(p)
+        require(not birth['in_job'] and not birth['exited'] and token['elevated']==1 and token['type']==1 and
+                descriptor['owner']=='S-1-5-32-544' and descriptor['protected'],'MANAGEMENT_PRIVATE_OBSERVER_BIRTH')
+        result['observer_birth']=birth
+        for original in boot_originals:
+            api.budget.charge("clear_bootstrap_parent_inheritance")
+            api.win(api.SetHandleInformation(original.value,1,0),"clear bootstrap parent inheritance")
+        for h in launch_copies:h.close()
+        recheck_runtime_sources(source_rows, parent_rows, codec_rows, ordinary)
+        for capture in captures:capture.start()
+        api.budget.charge('ResumeThread_private_observer_once');resumed=True
+        require(api.ResumeThread(thread.value)==1,'MANAGEMENT_OBSERVER_RESUME');thread.close();thread=None
+        offer=captures[0].event('OWNED_TREE_OFFER',seconds=remaining_seconds(45))
+        issuer=duplicate_query(p,offer['issuer_original'],'management_original_issuer_query')
+        entry=duplicate_query(p,offer['entry_query'],'management_original_entry_query')
+        issuer_birth=api.fingerprint(issuer,expected_pid=offer['issuer_pid'])
+        entry_birth=api.fingerprint(entry,expected_pid=offer['entry_pid'])
+        require(str(issuer_birth['created'])==offer['issuer_created'] and not issuer_birth['exited'] and
+                str(entry_birth['created'])==offer['entry_created'] and not entry_birth['exited'] and
+                issuer_birth['image']==str(CODE/'g2_native_source_issuer_v590.exe') and
+                entry_birth['image']==str(CODE/'g2_native_entry_authority_v590.exe'),'MANAGEMENT_ORIGINAL_TREE_JOIN')
+        result['issuer_birth']=issuer_birth;result['entry_birth']=entry_birth
+        owned_tree_adopted=True
+        api.write(ack_writer,b'A');ack_writer.close(tail=True)
+        api.budget.cleanup=True
+        if not wait_tail(p,60000):return retained_report('OBSERVER_TERMINAL_TIMEOUT')
+        terminal=True
+        require(all(capture.done.wait(remaining_seconds(5,tail=True)) and capture.eof and not capture.issue for capture in captures),'MANAGEMENT_OBSERVER_DUAL_EOF')
+        result['observer_terminal']=api.terminal_fingerprint(p,birth);result['observer_exit']=api.exit_code(p)
+        try:
+            measured=api.peak(p)
+            result['R5_observer_observation']={'state':'OBSERVED','peak_working_set':measured['working_set'],
+                'peak_pagefile_usage':measured['private_commit'],'scope':'original handle kernel counters; no hard R5 enforcement claim'}
+        except OSError as error:
+            result['R5_observer_observation']={'state':'UNKNOWN','winerror':error.winerror}
+        result['issuer_terminal']=api.terminal_fingerprint(issuer,issuer_birth)
+        result['entry_terminal']=api.terminal_fingerprint(entry,entry_birth)
+        result['issuer_exit']=api.exit_code(issuer);result['entry_exit']=api.exit_code(entry)
+        require(result['observer_exit']==0 and result['issuer_exit']==2 and result['entry_exit']==92,
+                'MANAGEMENT_EXPECTED_ORIGINAL_EXITS')
+        child_info,child_bytes=api.file_bytes(DIRECTORY/'observer.result.json',32768)
+        child=json.loads(child_bytes)
+        require(child['state']=='PASS_CANDIDATE_PRIVATE_ENTRY_BIRTH_REFUSAL','MANAGEMENT_CHILD_RESULT')
+        result['observer_result']={'path':str(DIRECTORY/'observer.result.json'),**child_info,'sha256':sha256(child_bytes).hexdigest()}
+        for original,before in zip(boot_originals,boot_facts,strict=True):api.source_end_identity(original,before)
+        recheck_runtime_sources(source_rows, parent_rows, codec_rows, ordinary)
+        for name,capture in zip(('stdout','stderr'),captures,strict=True):
+            raw=bytes(capture.raw);path=DIRECTORY/('management.observer.'+name+'.raw')
+            persist_manager_file(path,raw)
+            result[name]={'path':str(path),'bytes':len(raw),'sha256':sha256(raw).hexdigest(),'EOF':True}
+        issuer.close(tail=True);issuer=None;entry.close(tail=True);entry=None;p.close(tail=True);p=None
+        for h in reversed(pipes):h.close(tail=True)
+        held.close()
+        require(not api.budget.retained and api.budget.live_handles==1,'MANAGEMENT_ONLY_CONTROL_GUARD_REMAINS')
+        result['state']='PASS_CANDIDATE_PRIVATE_HOST_AND_ENTRY_REFUSAL'
+    except Exception as error:
+        api.budget.cleanup=True
+        result['issue']={'type':type(error).__name__,'message':str(error)[:192]}
+        if created:
+            if not resumed:
+                api.budget.charge('stop_owned_never_resumed_observer_once',tail=True)
+                api.win(api.TerminateProcess(p.value,96),'owned suspended observer disposition')
+                terminal=wait_tail(p,5000)
+                if not terminal:return retained_report('OBSERVER_SUSPENDED_DISPOSITION_UNKNOWN',result)
+                for h in launch_copies:h.close(tail=True)
+                for capture in captures:
+                    if capture.thread.ident is None:capture.start()
+                if not all(capture.done.wait(remaining_seconds(3,tail=True)) and capture.eof and not capture.issue for capture in captures):
+                    return retained_report('SUSPENDED_OBSERVER_ACTUAL_EOF_UNKNOWN',result)
+                result['state']='FAIL_PRIVATE_OBSERVER_BIRTH_ADMISSION'
+            elif api.wait(p,0,tail=True) and all(capture.done.wait(remaining_seconds(3,tail=True)) and capture.eof and not capture.issue for capture in captures):
+                terminal=True
+                child_result=DIRECTORY/'observer.result.json'
+                if child_result.is_file():
+                    _,raw=api.file_bytes(child_result,32768);failure=json.loads(raw)
+                    if failure.get('state') not in ('FAIL_ADMISSION_BEFORE_ENTRY','FAIL_OBSERVER_ADMISSION_BEFORE_CPP_CREATION'):
+                        return retained_report('MANAGEMENT_DOWNSTREAM_FAILURE_OWNERSHIP_UNKNOWN',result)
+                    result['child_failure']={'state':failure['state'],'issue':failure.get('issue'),
+                        'path':str(child_result),'bytes':len(raw),'sha256':sha256(raw).hexdigest()}
+                    result['state']='FAIL_CANDIDATE_ADMISSION_BEFORE_ENTRY'
+                elif not (DIRECTORY/'create_intent.json').exists():
+                    result['state']='FAIL_PRIVATE_OBSERVER_BEFORE_CPP_CREATION_INTENT'
+                else:return retained_report('MANAGEMENT_CPP_CREATION_OWNERSHIP_UNKNOWN',result)
+            else:return retained_report('MANAGEMENT_FIRST_FAILURE',result)
+            result['observer_exit']=api.exit_code(p)
+            if 'observer_birth' in result:result['observer_terminal']=api.terminal_fingerprint(p,result['observer_birth'])
+            for name,capture in zip(('stdout','stderr'),captures,strict=True):
+                raw=bytes(capture.raw);target_path=DIRECTORY/('management.observer.'+name+'.raw')
+                persist_manager_file(target_path,raw)
+                result[name]={'path':str(target_path),'bytes':len(raw),'sha256':sha256(raw).hexdigest(),'EOF':True}
+            if thread is not None:thread.close(tail=True);thread=None
+            for query in (issuer,entry):
+                if query is not None:
+                    if not api.wait(query,0,tail=True):return retained_report('MANAGEMENT_DERIVED_ORIGINAL_STILL_LIVE',result)
+                    query.close(tail=True)
+            issuer=entry=None
+            if p is not None:p.close(tail=True);p=None
+        if api.budget.retained:return retained_report('MANAGEMENT_HANDLE_RETURN_OR_CLOSE_UNKNOWN',result)
+        # Before creation there is no child to dispose; close only known input
+        # handles. An admission/preparation failure never starts another child.
+        for h in reversed(pipes):h.close(tail=True)
+        held.close()
+    api.budget.cleanup=True
+    result['owned_tree_adopted']=owned_tree_adopted
+    result['meter_snapshot_before_final_record']=api.budget.snapshot()
+    result['manager_R7_before_final_record']=manager_retention.snapshot()
+    result['remaining_scope']='formal G4, R5 enforcement, current ROOT/S positive run and complete all-owner budgets remain OPEN'
+    if directory_created:record(DIRECTORY/'management.result.json',result)
+    if control_guard is not None:control_guard.close(tail=True)
+    require(not api.budget.retained and api.budget.live_handles==0,'MANAGEMENT_FINAL_GUARD_CLOSE')
+    print(json.dumps(result,ensure_ascii=True),flush=True)
+    return 0 if result['state'].startswith('PASS_') else 2
+
+if __name__=='__main__':
+    try:raise SystemExit(main())
+    finally:
+        if api.budget.retained or api.budget.live_handles:retained_report('MANAGEMENT_FINAL_CLOSE_UNKNOWN')

@@ -1,0 +1,207 @@
+$ErrorActionPreference='Stop'
+$report=[IO.Path]::GetFullPath('CC02_FOUR_PHASE_APPEND_ACK_ADOPTION_ACTUAL_V1.json')
+if([IO.File]::Exists($report)){throw 'PUBLIC_ACK_ALREADY_RECORDED'}
+$dll=[IO.Path]::GetFullPath('CC02_RUNNER_V16_NATIVE.dll')
+$digest=(Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant()
+if($digest -cne 'd66006e948214067f844314265af36749f1ead5fc3a7cad6233f3ed1fe323903'){throw 'WRITER_ASSEMBLY_SHA'}
+Add-Type @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02PublicAppendAckGate
+{
+    const uint AppendOnly=0x00100084;
+    const int Magic=0x43325234;
+    [StructLayout(LayoutKind.Sequential,Size=56)]
+    struct ObjectBasic {public uint Attributes,GrantedAccess,Handles,References;}
+
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool DuplicateHandle(IntPtr source,SafeFileHandle original,IntPtr target,
+        out IntPtr result,uint access,bool inherit,uint options);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool CloseHandle(IntPtr raw);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryObject(SafeFileHandle file,int kind,out ObjectBasic value,int size,out int returned);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,[Out]byte[] bytes,uint count);
+
+    static void Win(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static void Need(bool ok,string reason){if(!ok)throw new InvalidOperationException(reason);}
+    static byte[] FileId(SafeFileHandle file){
+        var bytes=new byte[24];Win(GetFileInformationByHandleEx(file,18,bytes,24));return bytes;
+    }
+    static byte[] Pack(IntPtr alias,byte[] id){
+        var bytes=new byte[48];
+        BitConverter.GetBytes(Magic).CopyTo(bytes,0);
+        BitConverter.GetBytes(-1).CopyTo(bytes,4);
+        BitConverter.GetBytes(1).CopyTo(bytes,8);
+        BitConverter.GetBytes(1).CopyTo(bytes,12);
+        BitConverter.GetBytes(alias.ToInt64()).CopyTo(bytes,16);
+        id.CopyTo(bytes,24);
+        return bytes;
+    }
+    static IntPtr Copy(SafeFileHandle original,bool broad){
+        IntPtr self=GetCurrentProcess();
+        Win(DuplicateHandle(self,original,self,out IntPtr result,broad?0:AppendOnly,false,broad?2u:0u));
+        return result;
+    }
+
+    sealed class LocalAttempt
+    {
+        readonly byte[] wanted;
+        bool tried;
+        public int AccessProbes,IdentityProbes;
+        public LocalAttempt(byte[] expected){wanted=(byte[])expected.Clone();}
+        public SafeFileHandle Accept(byte[] frame){
+            Need(!tried,"ACK_ALREADY_ATTEMPTED");
+            tried=true;
+            Need(frame.Length==48 && BitConverter.ToInt32(frame,0)==Magic &&
+                BitConverter.ToInt32(frame,4)==-1 && BitConverter.ToInt32(frame,8)==1 &&
+                BitConverter.ToInt32(frame,12)==1,"ACK_HEADER");
+            Need(frame.AsSpan(24,24).SequenceEqual(wanted),"ACK_EXPECTED_FILE_ID");
+            long bits=BitConverter.ToInt64(frame,16);
+            Need(bits>0,"ACK_HANDLE_BITS");
+            var value=new IntPtr(bits);
+            // Only the caller's own test handle is inspected. Until the
+            // complete scope is validated, the wrapper never owns the value.
+            using(var borrowed=new SafeFileHandle(value,false)){
+                AccessProbes++;
+                Need(NtQueryObject(borrowed,0,out ObjectBasic actual,56,out int used)==0&&used==56&&
+                    actual.GrantedAccess==AppendOnly,"ACK_ACTUAL_ACCESS");
+                IdentityProbes++;
+                Need(FileId(borrowed).AsSpan().SequenceEqual(wanted),"ACK_ACTUAL_FILE_ID");
+            }
+            return new SafeFileHandle(value,true);
+        }
+    }
+
+    public sealed class Verdict
+    {
+        public string name,issue;
+        public int accessProbes,identityProbes;
+        public bool accepted,resourceStillHeld,pass;
+    }
+
+    static Verdict Reject(string name,SafeFileHandle file,byte[] wanted,byte[] framed,bool broad,
+        Action<byte[]> mutate,string expected,int access,int identity)
+    {
+        var row=new Verdict{name=name};
+        var instance=new LocalAttempt(wanted);
+        IntPtr duplicate=Copy(file,broad);
+        SafeFileHandle received=null;
+        try{
+            byte[] frame=Pack(duplicate,framed);
+            mutate?.Invoke(frame);
+            try{received=instance.Accept(frame);row.accepted=true;}
+            catch(InvalidOperationException stop){row.issue=stop.Message;}
+            row.accessProbes=instance.AccessProbes;row.identityProbes=instance.IdentityProbes;
+            using(var still=new SafeFileHandle(duplicate,false))
+                row.resourceStillHeld=FileId(still).AsSpan().SequenceEqual(FileId(file));
+            row.pass=!row.accepted&&row.issue==expected&&row.accessProbes==access&&row.identityProbes==identity&&row.resourceStillHeld;
+            return row;
+        }finally{
+            if(received!=null)received.Dispose();
+            else Win(CloseHandle(duplicate));
+        }
+    }
+
+    public sealed class Result
+    {
+        public Verdict[] rows;
+        public int workAfterReadiness,bytesAfterReadiness,narrowMask=(int)AppendOnly;
+        public bool equalFileContentsBeforeUse,distinctPhysicalIds,validWrittenAfterAdoption,
+            originalOwnerStillHeld,temporaryObjectsRemoved,pass;
+        public string issue;
+    }
+
+    public static Result Run(Assembly native,string first,string second)
+    {
+        var result=new Result();
+        bool madePrimary=false,madeClone=false;
+        try{
+            using var source=new FileStream(first,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.Read,1,
+                FileOptions.WriteThrough|FileOptions.DeleteOnClose);
+            madePrimary=true;
+            using var clone=new FileStream(second,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.Read,1,
+                FileOptions.WriteThrough|FileOptions.DeleteOnClose);
+            madeClone=true;
+            source.SetLength(16384);clone.SetLength(16384);
+            source.Flush(true);clone.Flush(true);
+            byte[] wanted=FileId(source.SafeFileHandle), another=FileId(clone.SafeFileHandle);
+            result.distinctPhysicalIds=!wanted.AsSpan().SequenceEqual(another);
+            byte[] copy1=new byte[16384],copy2=new byte[16384];
+            result.equalFileContentsBeforeUse=RandomAccess.Read(source.SafeFileHandle,copy1,0)==copy1.Length&&
+                RandomAccess.Read(clone.SafeFileHandle,copy2,0)==copy2.Length&&copy1.AsSpan().SequenceEqual(copy2);
+            var wrongSequence=Reject("sequence",source.SafeFileHandle,wanted,wanted,false,
+                bytes=>BitConverter.GetBytes(2).CopyTo(bytes,8),"ACK_HEADER",0,0);
+            var denied=Reject("not-allowed",source.SafeFileHandle,wanted,wanted,false,
+                bytes=>BitConverter.GetBytes(0).CopyTo(bytes,12),"ACK_HEADER",0,0);
+            var expectedMismatch=Reject("wrong-frame-id",source.SafeFileHandle,wanted,another,false,null,"ACK_EXPECTED_FILE_ID",0,0);
+            var physicalMismatch=Reject("matching-content-but-different-id",clone.SafeFileHandle,wanted,wanted,false,null,"ACK_ACTUAL_FILE_ID",1,1);
+            var broad=Reject("broader-actual-handle",source.SafeFileHandle,wanted,wanted,true,null,"ACK_ACTUAL_ACCESS",1,0);
+
+            var local=new LocalAttempt(wanted);
+            IntPtr one=Copy(source.SafeFileHandle,false);
+            SafeFileHandle adopted=null;
+            var correct=new Verdict{name="accepted-once"};
+            var replay=new Verdict{name="replayed-accepted-ack"};
+            try{
+                byte[] frame=Pack(one,wanted);
+                adopted=local.Accept(frame);
+                correct.accepted=true;correct.accessProbes=local.AccessProbes;correct.identityProbes=local.IdentityProbes;
+                correct.resourceStillHeld=FileId(adopted).AsSpan().SequenceEqual(wanted);
+                correct.pass=correct.accessProbes==1&&correct.identityProbes==1&&correct.resourceStillHeld;
+                try{using var impossible=local.Accept(frame);replay.accepted=true;}
+                catch(InvalidOperationException deniedReplay){replay.issue=deniedReplay.Message;}
+                replay.accessProbes=local.AccessProbes-correct.accessProbes;
+                replay.identityProbes=local.IdentityProbes-correct.identityProbes;
+                replay.resourceStillHeld=!adopted.IsClosed&&FileId(adopted).AsSpan().SequenceEqual(wanted);
+                replay.pass=!replay.accepted&&replay.issue=="ACK_ALREADY_ATTEMPTED"&&replay.accessProbes==0&&
+                    replay.identityProbes==0&&replay.resourceStillHeld;
+                using(var writer=new FileStream(adopted,FileAccess.Write,1,false)){
+                    var budgetType=native.GetType("CC02SyntheticRunner.Budget",true);
+                    var recordMethod=native.GetType("CC02SyntheticRunner.Native",true).GetMethod("WriteRecordPrefix");
+                    var budget=Activator.CreateInstance(budgetType,53713,false);
+                    budgetType.GetMethod("StartWork").Invoke(budget,new object[]{Stopwatch.GetTimestamp()});
+                    byte[] sample={39,98,0,255,12,10,77};
+                    recordMethod.Invoke(null,new object[]{budget,writer,sample,sample.Length,false});
+                    var read=new byte[7];
+                    result.validWrittenAfterAdoption=RandomAccess.Read(source.SafeFileHandle,read,16384)==7&&
+                        read.AsSpan().SequenceEqual(sample)&&RandomAccess.GetLength(source.SafeFileHandle)==16391;
+                    result.workAfterReadiness=(int)budgetType.GetField("Calls").GetValue(budget);
+                    result.bytesAfterReadiness=(int)budgetType.GetField("Writes").GetValue(budget);
+                }
+            }
+            finally{if(adopted!=null)adopted.Dispose();else Win(CloseHandle(one));}
+            result.originalOwnerStillHeld=!source.SafeFileHandle.IsClosed&&FileId(source.SafeFileHandle).AsSpan().SequenceEqual(wanted);
+            result.rows=new[]{wrongSequence,denied,expectedMismatch,physicalMismatch,broad,correct,replay};
+        }
+        catch(Exception problem){result.issue=problem.GetBaseException().Message;}
+        result.temporaryObjectsRemoved=madePrimary&&madeClone&&!File.Exists(first)&&!File.Exists(second);
+        result.pass=result.issue==null&&result.distinctPhysicalIds&&result.equalFileContentsBeforeUse&&
+            result.validWrittenAfterAdoption&&result.originalOwnerStillHeld&&result.temporaryObjectsRemoved&&
+            result.workAfterReadiness==2&&result.bytesAfterReadiness==7&&result.rows?.Length==7&&Array.TrueForAll(result.rows,row=>row.pass);
+        return result;
+    }
+}
+'@
+$dir=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+if([IO.Path]::GetPathRoot($dir) -ine 'C:\'){throw 'PUBLIC_C_VOLUME_REQUIRED'}
+$first=[IO.Path]::Combine($dir,'CC02_ACK_ORIGINAL_'+[Guid]::NewGuid().ToString('N')+'.tmp')
+$second=[IO.Path]::Combine($dir,'CC02_ACK_COPY_'+[Guid]::NewGuid().ToString('N')+'.tmp')
+$assembly=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($dll))
+$result=[CC02PublicAppendAckGate]::Run($assembly,$first,$second)
+$record=[ordered]@{schema='cc02-public-append-ack-adoption-v1';nativeSha=$digest;runtime=[Environment]::Version.ToString();
+    result=$result;noProductionActorInvoked=$true;actualFourPhaseStarts=0;credentialReads=0;protectedWrites=0}
+$j=$record|ConvertTo-Json -Depth 12 -Compress
+$raw=[Text.UTF8Encoding]::new($false).GetBytes($j+([string][char]10))
+$f=[IO.FileStream]::new($report,[IO.FileMode]::CreateNew)
+try{$f.Write($raw,0,$raw.Length);$f.Flush($true)}finally{$f.Dispose()}
+$j

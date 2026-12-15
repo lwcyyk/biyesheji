@@ -1,0 +1,123 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Read-Text([string]$leaf){[IO.File]::ReadAllText((Join-Path $root $leaf),$enc)}
+function Write-New([string]$file,[byte[]]$b){
+    $f=[IO.FileStream]::new($file,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Sha([byte[]]$bytes){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()}
+$prior=Read-Text 'CC02_FOUR_PHASE_PRE_RESUME_PREPARED_ABORT_ACTUAL_V1.json' | ConvertFrom-Json -AsHashtable
+$priorMeasure=Read-Text 'CC02_FOUR_PHASE_R2_PREDISPATCH_SOURCE_ACCOUNT_ACTUAL_V1.json' | ConvertFrom-Json -AsHashtable
+if($prior.candidateSha256 -cne $priorMeasure.candidate.sha256 -or
+    (Get-FileHash -LiteralPath $prior.candidate).Hash.ToLowerInvariant() -cne $prior.candidateSha256){
+    throw 'Prior executable binding'
+}
+$names=@(foreach($name in $prior.linkedSources){
+    $name.Replace('CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V3.cs.txt','CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V4.cs.txt')
+})
+if(@($names | Where-Object {$_ -ceq 'CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V4.cs.txt'}).Count -ne 1){
+    throw 'Exact candidate input boundary'
+}
+$oldBuild=Read-Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$i=$oldBuild.IndexOf('$runtime=')
+$j=$oldBuild.IndexOf('$test=Build ')
+if($i -lt 0 -or $j -le $i){throw 'Compiler extraction boundary'}
+$compiler=$oldBuild.Substring($i,$j-$i).Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication').
+    Replace('WithDeterministic($true)','WithDeterministic($true).WithMainTypeName("CC02OuterFormalEntryV1")')
+. ([ScriptBlock]::Create($compiler))
+$receiver=[regex]::Match((Read-Text 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$receiver){throw 'Frozen receiver boundary'}
+$parts=@($receiver)+@(foreach($n in $names){if($n -cne 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1'){Read-Text $n}})
+$candidate=Build 'CC02FourPhaseOuterCombinedPhysicalCandidateV8' $parts
+$assembly=[Reflection.Assembly]::Load($candidate)
+$outer=$assembly.GetType('CC02OuterFormalEntryV1',$true)
+$gate=$assembly.GetType('CC02OuterPhysicalPredispatchV1',$true)
+$meterType=$gate.GetNestedType('Meter',[Reflection.BindingFlags]'NonPublic')
+$attemptType=$outer.GetNestedType('Attempt',[Reflection.BindingFlags]'NonPublic')
+$pinType=$gate.GetNestedType('Pin',[Reflection.BindingFlags]'NonPublic')
+$pinCtor=$pinType.GetConstructors([Reflection.BindingFlags]'Public,NonPublic,Instance') |
+    Where-Object {$_.GetParameters().Count -eq 6}
+$static=[Reflection.BindingFlags]'NonPublic,Static'
+$instance=[Reflection.BindingFlags]'NonPublic,Instance'
+$meter=[Activator]::CreateInstance($meterType,$true)
+$attempt=[Activator]::CreateInstance($attemptType,$true)
+$ownedPins=$attemptType.GetField('Pins',$instance).GetValue($attempt)
+$members=$attemptType.GetField('Members',$instance)
+$personMethod=$gate.GetMethod('InspectPerson',$static)
+$loadMethod=$outer.GetMethod('LoadInputs',$static)
+$inspect=$gate.GetMethod('InspectPinned',$static)
+$plan=$gate.GetMethod('ExactPins',$static).Invoke($null,$null)
+function Snap($m){[ordered]@{calls=$m.Calls;readRequests=$m.ReadRequests;closes=$m.Closes}}
+$person=$personMethod.Invoke($null,[object[]]@($meter,[int]$PID,$null,[long]0,[int]0))
+$identity=Snap $meter
+try {
+    $null=$loadMethod.Invoke($null,[object[]]@($attempt,$meter))
+    $whole=Snap $meter
+    $source=[ordered]@{calls=$whole.calls-$identity.calls;
+        readRequests=$whole.readRequests-$identity.readRequests;
+        closes=$whole.closes-$identity.closes}
+    if($identity.calls -ne $priorMeasure.identity.calls -or $source.calls -ne $priorMeasure.sources.calls-9 -or
+        $source.readRequests -ne $priorMeasure.sources.readRequests+3312 -or $source.closes -ne 5 -or $ownedPins.Count -ne 4){
+        throw 'Frozen nine-source comparison'
+    }
+}finally {
+    foreach($p in $ownedPins){$p.Dispose()}
+    $ownedPins.Clear()
+    $members.SetValue($attempt,$null)
+}
+function Measure-Pin([string]$label,[string]$actual,[string]$expected,[int]$length,[string]$hash,
+    $id,$dacl,[string]$issue,[int]$calls,[int]$requests){
+    $m=[Activator]::CreateInstance($meterType,$true)
+    $pin=$pinCtor.Invoke([object[]]@($label,$expected,$length,$hash,$id,$dacl))
+    $file=[IO.FileStream]::new($actual,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try {
+        $observedIssue=$null;$accepted=$false
+        try {$value=$inspect.Invoke($null,[object[]]@($m,$pin,$file,$null));$accepted=$value.Sha -ceq $hash}
+        catch {if(!$_.Exception.InnerException){throw};$observedIssue=$_.Exception.InnerException.Message}
+        if(($issue -eq '' -and !$accepted) -or ($issue -ne '' -and $observedIssue -cne $issue) -or
+            $m.Calls -ne $calls -or $m.ReadRequests -ne $requests){throw "Unexpected $label / $observedIssue / $($m.Calls) / $($m.ReadRequests)"}
+        [ordered]@{case=$label;accepted=$accepted;issue=$observedIssue;calls=$m.Calls;requests=$m.ReadRequests}
+    }finally{$file.Dispose()}
+}
+$tempBase=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$ownedRoot=Join-Path $tempBase ('cc02-pin-all-'+[Guid]::NewGuid().ToString('N'))
+if([IO.Directory]::Exists($ownedRoot)){throw 'Temporary source collision'}
+$null=[IO.Directory]::CreateDirectory($ownedRoot)
+$frozen=Join-Path $ownedRoot 'exact.block'
+$link=Join-Path $ownedRoot 'extra.link'
+$sourceBytes=[byte[]]::new(65536);$sourceBytes[-1]=37
+$hash=Sha $sourceBytes
+try {
+    Write-New $frozen $sourceBytes
+    $matrix=@(
+        (Measure-Pin 'exactBlock' $frozen $frozen 65536 $hash $null $null '' 4 66985),
+        (Measure-Pin 'wrongCanonicalPath' $frozen $link 65536 $hash $null $null 'OUTER_PREFLIGHT_FINAL_PATH' 2 1424),
+        (Measure-Pin 'wrongFileId' $frozen $frozen 65536 $hash ('0'*48) $null 'OUTER_PREFLIGHT_FILE_ID' 3 1448),
+        (Measure-Pin 'wrongLength' $frozen $frozen 65535 $hash $null $null 'OUTER_PREFLIGHT_FILE_SHAPE' 3 1448),
+        (Measure-Pin 'wrongDigest' $frozen $frozen 65536 ('0'*64) $null $null 'OUTER_PREFLIGHT_SOURCE_DIGEST' 4 66985),
+        (Measure-Pin 'wrongDacl' $frozen $frozen 65536 $hash $null ('0'*64) 'OUTER_PREFLIGHT_DACL' 5 67497)
+    )
+    $null=New-Item -ItemType HardLink -Path $link -Value $frozen
+    $matrix+=Measure-Pin 'multipleLinks' $frozen $frozen 65536 $hash $null $null 'OUTER_PREFLIGHT_FILE_SHAPE' 3 1448
+}finally{
+    [IO.File]::Delete($link)
+    [IO.File]::Delete($frozen)
+    [IO.Directory]::Delete($ownedRoot,$false)
+}
+$name='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V8.dll'
+Write-New (Join-Path $root $name) $candidate
+$result=[ordered]@{schema='cc02-v8-physical-pin-file-all-v1';recordedAt=(Get-Date).ToString('o');
+    candidate=$name;candidateBytes=$candidate.Length;candidateSha256=(Sha $candidate);
+    candidateMvid=$assembly.ManifestModule.ModuleVersionId.ToString('D');linkedSources=$names;
+    activePrimaryElevation=$person.Elevation;
+    actualFrozenSources=$plan.Count;actualIdentity=$identity;actualSourcePreRead=$source;
+    actualTogetherWithoutFormalPackage=$whole;unchangedConditionalPackageCalls=4;
+    callsSaved=$priorMeasure.sources.calls-$source.calls;readRequestsAdded=$source.readRequests-$priorMeasure.sources.readRequests;
+    conditionalPreDispatchCalls=$whole.calls+4;conditionalPreDispatchReadRequestsUpper=$whole.readRequests+12297;
+    maximumContentBlockWithEofByte=65537;originalCanonicalPathAndFullFileIdRetained=$true;
+    publicMatrix=$matrix;temporaryScopeRemoved=![IO.Directory]::Exists($ownedRoot);
+    formalStarts=0;credentialReads=0;protectedWrites=0;formalMainInvoked=$false;formalAdmission='INCOMPLETE'}
+Write-New (Join-Path $root 'CC02_FOUR_PHASE_OUTER_PIN_FILE_ALL_ACTUAL_V1.json') ($enc.GetBytes(($result|ConvertTo-Json -Depth 13 -Compress)+[char]10))
+$result|ConvertTo-Json -Depth 13 -Compress

@@ -1,0 +1,314 @@
+"""Synthetic issuer derives a receipt from process handles and a pinned fixture image."""
+import _winapi
+import ctypes
+from ctypes import wintypes
+import hashlib
+import json
+import msvcrt
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import types
+
+HERE = Path(__file__).resolve().parent
+BASE = HERE.parent
+IMAGE = HERE / "control.exe"
+PRE_PATH = BASE / "G2_V474_NATIVE_PRE_RESUME_RECEIPT_CONTROL_V1/observe.py"
+GUARD_PATH = BASE / "G2_V489_NATIVE_GUARDED_CREATOR_RECEIVER_COMPONENT_V1/observe.py"
+EXPECTED = {
+    IMAGE: "466c7e70a2361b3a3b4e17b43803aa86c936f09427c9be445809fb8a758f9b26",
+    HERE / "control.c": "1600e769b0034a7519c3af932790dbce2e068487582eb7f50874b9d1b3413b1c",
+    HERE / "issuer_fixture.inc": "325b14422a1f0b951024b8da7a58bd6fc13e9694b7049d72d7ef522c9fc8413a",
+    HERE / "issuer_carrier.h": "4e433acb3de0302e3019354e40a81429d9f56171cc5c142005b376a492b944cf",
+    HERE / "supervisor_candidate.c": "267bfd8a3a86ea200e66709c9774d5d9ad3d6acedef9e1ab7b38bedb5847c578",
+    HERE / "entry_fixture.inc": "150f93b75d82c30329f9d1ccd2db4c651ac1fb0cb9e1499a23ae76c4f13af7e6",
+    HERE / "root_fixture.inc": "aece98f0919e7ad46621cc1b8632c905b7380cf29bae3b2b9ea9188412557c9b",
+    PRE_PATH: "ce9e4956f4d1662d55331f30b7fec690c2acff631add8d6660f10f5b234a87ed",
+    GUARD_PATH: "431bf924d3a8301e9ec0fbcc59a4b15ca25ccb7aad9c38552656e09bc8ebe6c0",
+}
+
+
+def need(value, reason):
+    if not value:
+        raise ValueError(reason)
+
+
+def locked(path):
+    data = path.read_bytes()
+    need(hashlib.sha256(data).hexdigest() == EXPECTED[path], "SOURCE_CHANGED")
+    return data
+
+
+def module(path, name):
+    raw = locked(path)
+    result = types.ModuleType(name)
+    result.__file__ = str(path)
+    sys.modules[name] = result
+    exec(compile(raw, str(path), "exec"), result.__dict__)
+    return result
+
+
+def seal(path, body):
+    with path.open("xb", buffering=0) as stream:
+        need(stream.write(body) == len(body), "SHORT_SEAL")
+        os.fsync(stream.fileno())
+    return {"path": str(path), "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+
+
+def json_seal(path, value):
+    return seal(path, (json.dumps(value, ensure_ascii=True, indent=2) + "\n").encode("ascii"))
+
+
+def birth(pre, handle):
+    times = [wintypes.FILETIME() for _ in range(4)]
+    pre.win(pre.times_of(handle, *(ctypes.byref(t) for t in times)))
+    pid = pre.pid_of(handle)
+    created = str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+    exited = str((times[1].dwHighDateTime << 32) | times[1].dwLowDateTime)
+    need(pid and int(created) > 0 and exited == "0" and _winapi.WaitForSingleObject(handle, 0) == 258,
+         "LIVE_ORIGINAL")
+    return {"pid": pid, "created": created, "exited": exited}
+
+
+def terminal(pre, handle, initial):
+    need(_winapi.WaitForSingleObject(handle, 0) == 0, "ORIGINAL_TERMINAL")
+    times = [wintypes.FILETIME() for _ in range(4)]
+    pre.win(pre.times_of(handle, *(ctypes.byref(t) for t in times)))
+    pid = pre.pid_of(handle)
+    created = str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+    exited = str((times[1].dwHighDateTime << 32) | times[1].dwLowDateTime)
+    code = wintypes.DWORD()
+    pre.win(pre.exit_of(handle, ctypes.byref(code)))
+    need(pid == initial["pid"] and created == initial["created"] and int(exited) >= int(created), "TERMINAL_ID")
+    return {"pid": pid, "created": created, "exited": exited, "exit": code.value}
+
+
+def main():
+    pre = module(PRE_PATH, "_v526_pre")
+    guarded = module(GUARD_PATH, "_v526_guard")
+    sdk = guarded.load_sdk()
+    pre.HERE, pre.IMAGE = HERE, IMAGE
+    capture_type = sdk.PipeCapture
+    sdk.PipeCapture = lambda api, handle, _maximum: capture_type(api, handle, 8192)
+    limits = sdk.default_limits()
+    limits["R1"]["process_starts"] = 1
+    limits["R2"].update(work_calls=3000, tail_calls=1500, work_read_bytes=4194304, tail_read_bytes=1048576)
+    limits["R3"]["handles"] = 96
+    api = sdk.Win32(sdk.new_budget(limits))
+    actor = types.SimpleNamespace(value=api.GetCurrentProcess())
+    need(api.token(actor) == {"user_sid": sdk.OWNER_SID, "type": 1, "elevated": 0,
+                              "appcontainer": False, "package_sid": None, "capability_count": 0}, "ACTOR")
+    slot = {"schema": "g2-v527-backed-issuer-lifetime-fixture/1", "formal_starts": 0, "protected_writes": 0,
+            "max_issuer": 1, "max_entry": 1, "max_root": 1, "max_s": 1, "automatic_retries": 0,
+            "synthetic_authority_claims": True, "test_only_S_qualification_forced": True}
+    json_seal(HERE / "fixture.slot.json", slot)
+    report = {**slot, "state": "UNKNOWN_NO_RETRY"}
+    sources, captures, launch = [], {}, []
+    primary = ordinary = issuer = reader = issuer_query = proc = root = supervisor = None
+    root_in = root_out = None
+
+    class RetainingIssuer(guarded.Original):
+        def close(self):
+            if self.process is not None and not self.terminal:
+                marker = HERE / "issuer.pending.json"
+                if not marker.exists():
+                    json_seal(marker, {"state": "ORIGINAL_RETAINED", "pid": self.pid, "observer_pid": os.getpid()})
+                print("ISSUER_ORIGINAL_RETAINED", flush=True)
+                _winapi.WaitForSingleObject(self.process.value, _winapi.INFINITE)
+                self.terminal = True
+            super().close()
+
+    try:
+        for path, expected in EXPECTED.items():
+            locked(path)
+            handle, facts = sdk.hash_and_pin(api, path, expected)
+            sources.append((handle, facts))
+        image_facts = next(f for _, f in sources if Path(f["path"]) == IMAGE)
+        p = wintypes.HANDLE()
+        api.budget.charge("open_primary_token_duplicate")
+        api.win(api.OpenProcessToken(actor.value, 0x0A, ctypes.byref(p)), "primary")
+        primary = sdk.OwnedHandle(api, p.value, "primary")
+        q = wintypes.HANDLE()
+        api.budget.charge("duplicate_identification_token")
+        api.win(api.DuplicateTokenEx(primary.value, 8, None, 1, 2, ctypes.byref(q)), "ordinary")
+        ordinary = sdk.OwnedHandle(api, q.value, "ordinary")
+        issuer = RetainingIssuer(sdk, api, IMAGE, ("--fixture-issuer",))
+        desc = api.descriptor(issuer.process)
+        mask = api.allowed_mask(desc["raw"], ordinary, mapping=sdk.GenericMapping(0x20000, 0x20000, 0x20000, 0x1fffff))
+        need(desc["protected"] and desc["owner"] == sdk.OWNER_SID and mask == 0x20000, "ISSUER_DESCRIPTOR")
+        report["issuer_descriptor"] = {"owner": desc["owner"], "protected": desc["protected"],
+                                       "sha256": desc["sha256"], "ordinary_maximum": mask}
+        report["issuer_access_before"] = guarded.rejected_opens(api, issuer.pid)
+        issuer.resume()
+        issuer_ready = issuer.lines(1)[0]
+        need(issuer_ready["stage"] == "ISSUER_READY" and issuer_ready["pid"] == issuer.pid and
+             issuer_ready["writer_private"] and issuer_ready["self_backing_verified"] and not issuer_ready["formal_issuer_qualified"], "ISSUER_READY")
+        duplicate = wintypes.HANDLE()
+        api.budget.charge("duplicate_issuer_reader", read=ctypes.sizeof(duplicate))
+        api.win(api.DuplicateHandle(issuer.process.value, int(issuer_ready["reader_handle"]), api.GetCurrentProcess(),
+                                    ctypes.byref(duplicate), 0, True, 2), "issuer reader")
+        reader = sdk.OwnedHandle(api, duplicate.value, "issuer_reader")
+        query = wintypes.HANDLE()
+        api.budget.charge("duplicate_issuer_query", read=ctypes.sizeof(query))
+        api.win(api.DuplicateHandle(api.GetCurrentProcess(), issuer.process.value, api.GetCurrentProcess(),
+                                    ctypes.byref(query), 0x101000, True, 0), "issuer query")
+        issuer_query = sdk.OwnedHandle(api, query.value, "issuer_query")
+        root_notice = queue.Queue(maxsize=1)
+        for name in ("S_stdout", "S_stderr", "ROOT_stdout", "ROOT_stderr"):
+            rd, wr = _winapi.CreatePipe(None, 4096)
+            os.set_handle_inheritable(wr, True)
+            launch.append(wr)
+            stream = os.fdopen(msvcrt.open_osfhandle(rd, os.O_RDONLY | os.O_BINARY), "rb", buffering=0)
+            captures[name] = pre.Capture(stream, root_notice if name == "ROOT_stdout" else None)
+        root_in, root_out = _winapi.CreatePipe(None, 4096)
+        os.set_handle_inheritable(root_in, True)
+        inherited = [reader.value, launch[0], launch[1], root_in, launch[2], launch[3], issuer_query.value]
+        startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": inherited})
+        report["entry_create_issued"] = True
+        proc = subprocess.Popen([str(IMAGE), "--fixture-entry", *map(str, inherited)], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, startupinfo=startup,
+                                close_fds=True, bufsize=0, cwd=HERE)
+        entry_original = int(proc._handle)
+        entry_birth = pre.facts(entry_original)
+        need(entry_birth["pid"] == proc.pid and entry_birth["exited"] == "0", "ENTRY_BIRTH")
+        entry_notice = queue.Queue(maxsize=1)
+        captures["ENTRY_stdout"] = pre.Capture(proc.stdout, entry_notice)
+        captures["ENTRY_stderr"] = pre.Capture(proc.stderr)
+        reader.close(); reader = None
+        issuer_query.close(); issuer_query = None
+        _winapi.CloseHandle(root_in); root_in = None
+        for handle in launch:
+            _winapi.CloseHandle(handle)
+        launch.clear()
+        root_notice_data = json.loads(entry_notice.get(timeout=8))
+        need(root_notice_data["stage"] == "ROOT_SUSPENDED" and root_notice_data["launch_copies_closed"] and root_notice_data["self_backing_verified"] and
+             root_notice_data["root_file_id"] == image_facts["identity"] and
+             root_notice_data["root_sha256"] == image_facts["sha256"], "ROOT_NOTICE")
+        current = _winapi.GetCurrentProcess()
+        root = _winapi.DuplicateHandle(entry_original, int(root_notice_data["owner_process_handle"]), current,
+                                       0x101040, False, 0)
+        root_birth = birth(pre, root)
+        need(root_birth["pid"] == root_notice_data["pid"] and root_birth["created"] == root_notice_data["created"],
+             "ROOT_ORIGINAL")
+        need(proc.stdin.write(b"R") == 1, "ENTRY_ACK")
+        proc.stdin.close()
+        s_notice_data = json.loads(root_notice.get(timeout=8))
+        need(s_notice_data["stage"] == "S_SUSPENDED" and s_notice_data["launch_copies_closed"] and
+             s_notice_data["self_backing_verified"] and s_notice_data["root_file_id"] == image_facts["identity"] and
+             s_notice_data["root_sha256"] == image_facts["sha256"], "S_NOTICE")
+        root_live = pre.facts(root)
+        need(root_live["pid"] == root_birth["pid"] and root_live["created"] == root_birth["created"] and
+             root_live["exited"] == "0", "ROOT_IMAGE")
+        supervisor = _winapi.DuplicateHandle(root, int(s_notice_data["owner_process_handle"]), current,
+                                             0x101000, False, 0)
+        s_birth = birth(pre, supervisor)
+        need(s_birth["pid"] == s_notice_data["pid"] and s_birth["created"] == s_notice_data["created"], "S_ORIGINAL")
+        remote_root, remote_s = wintypes.HANDLE(), wintypes.HANDLE()
+        for source, target, label in ((root, remote_root, "root"), (supervisor, remote_s, "S")):
+            api.budget.charge("duplicate_original_" + label + "_to_issuer", read=ctypes.sizeof(target))
+            api.win(api.DuplicateHandle(api.GetCurrentProcess(), source, issuer.process.value,
+                                       ctypes.byref(target), 0x101000, False, 0), "duplicate to issuer")
+        need(remote_root.value and remote_s.value and remote_root.value != remote_s.value, "REMOTE_HANDLE_VALUES")
+        command = ("C%d %d\n" % (remote_root.value, remote_s.value)).encode("ascii")
+        api.write(issuer.in_write, command)
+        sent = issuer.lines(2)[1]
+        need(sent["stage"] == "ISSUER_SENT" and sent["writer_closed"] and sent["process_fields_from_handles"] and
+             sent["file_fields_from_self_handle"] and sent["guard_held"] and sent["test_only_authority_claims"] and
+             not sent["formal_issuer_qualified"], "ISSUER_SEND")
+        body = bytes.fromhex(sent["receipt_hex"])
+        need(len(body) == sent["bytes"] and hashlib.sha256(body).hexdigest() == sent["sha256"], "ISSUER_BODY")
+        packet = json.loads(body)
+        need(packet["root_pid"] == root_birth["pid"] and packet["root_created"] == root_birth["created"] and
+             packet["supervisor_pid"] == s_birth["pid"] and packet["supervisor_created"] == s_birth["created"] and
+             packet["observer_pid"] == issuer.pid and int(packet["observer_created"]) == issuer.birth["created"] and
+             packet["root_file_id"] == image_facts["identity"] and packet["root_sha256"] == image_facts["sha256"] and
+             packet["manifest_sha256"] == root_notice_data["manifest"] and
+             packet["joint_proof_sha256"] == root_notice_data["joint"], "ISSUER_DERIVATION")
+        report["receipt"] = seal(HERE / "receipt.raw", body)
+        report["issuer_sent"] = {k: v for k, v in sent.items() if k != "receipt_hex"}
+        report["issuer_access_after_writer_close"] = guarded.rejected_opens(api, issuer.pid)
+        written, status = _winapi.WriteFile(root_out, b"R", False)
+        need(written == 1 and status == 0, "ROOT_ACK")
+        _winapi.CloseHandle(root_out); root_out = None
+        report["entry_exit"] = proc.wait(timeout=15)
+        report["ENTRY"] = {"birth": entry_birth, "terminal": terminal(pre, entry_original, entry_birth)}
+        report["ROOT"] = {"birth": root_birth, "live_image": root_live, "terminal": terminal(pre, root, root_birth)}
+        report["S"] = {"birth": s_birth, "terminal": terminal(pre, supervisor, s_birth)}
+        need(_winapi.WaitForSingleObject(issuer.process.value, 0) == 258, "ISSUER_TERMINATED_EARLY")
+        api.write(issuer.in_write, b"F")
+        issuer.in_write.close()
+        report["issuer"] = issuer.finish()
+        issuer_lines = [json.loads(line) for line in bytes.fromhex(report["issuer"]["stdout_hex"]).splitlines()]
+        report["issuer_final"] = issuer_lines[-1]
+        report["streams"] = {name: capture.seal("chain", name) for name, capture in captures.items()}
+        need(all(row["EOF"] and row["issue"] is None for row in report["streams"].values()) and
+             all(row["EOF"] and row["issue"] is None for row in report["issuer"]["streams"]), "STREAM_EOF")
+        entry_lines = [json.loads(line) for line in bytes(captures["ENTRY_stdout"].raw).splitlines()]
+        root_lines = [json.loads(line) for line in bytes(captures["ROOT_stdout"].raw).splitlines()]
+        s_lines = [json.loads(line) for line in bytes(captures["S_stdout"].raw).splitlines()]
+        need(len(entry_lines) == len(root_lines) == len(s_lines) == 2 and entry_lines[1]["terminal"] and
+             entry_lines[1]["originals_closed"] and root_lines[1]["terminal"] and root_lines[1]["originals_closed"] and
+             s_lines[0]["self_backing_verified"] and s_lines[1]["accepted"] and s_lines[1]["sender_bound"] and s_lines[1]["observer_closed"] and
+             s_lines[1]["test_only_qualification_forced"] and s_lines[1]["receipt_sha"] == report["receipt"]["sha256"] and
+             s_lines[1]["receipt_bytes"] == len(body) and report["issuer_final"]["guard_rechecked"] and report["issuer_final"]["closed"] and
+             report["issuer"]["exit"] == 0 and report["entry_exit"] == 0 and
+             all(report[k]["terminal"]["exit"] == 0 for k in ("ENTRY", "ROOT", "S")), "CHAIN_RESULT")
+        report["S_decision"] = s_lines[1]
+        report["image"] = image_facts
+        for handle, facts in sources:
+            api.source_end_identity(handle, facts)
+        report["state"] = "PASS_BACKING_LIFETIME_COMPONENT"
+    except Exception as error:
+        report["issue"] = {"type": type(error).__name__, "message": str(error)[:512]}
+    finally:
+        if proc is not None and proc.poll() is None:
+            json_seal(HERE / "entry.pending.json", {"state": "ORIGINAL_RETAINED", "pid": proc.pid,
+                                                      "observer_pid": os.getpid()})
+            print("ENTRY_ORIGINAL_RETAINED", flush=True)
+            proc.wait()
+        if proc is not None:
+            if captures and "streams" not in report:
+                report["streams"] = {}
+                for name, capture in captures.items():
+                    try:
+                        report["streams"][name] = capture.seal("chain", name)
+                    except Exception as error:
+                        report["streams"][name] = {"state": "UNKNOWN", "error": type(error).__name__}
+            proc._handle.Close()
+            report["ENTRY_original_closed"] = True
+        if supervisor is not None:
+            _winapi.CloseHandle(supervisor)
+            report["S_query_closed"] = True
+        if root is not None:
+            _winapi.CloseHandle(root)
+            report["ROOT_query_closed"] = True
+        for handle in launch:
+            _winapi.CloseHandle(handle)
+        for handle in (root_in, root_out):
+            if handle is not None:
+                _winapi.CloseHandle(handle)
+        if reader is not None:
+            reader.close(tail=True)
+        if issuer_query is not None:
+            issuer_query.close(tail=True)
+        if issuer is not None:
+            issuer.close()
+            report["issuer_original_closed"] = issuer.process is None
+        if ordinary is not None:
+            ordinary.close(tail=True)
+        if primary is not None:
+            primary.close(tail=True)
+        for handle, _ in reversed(sources):
+            handle.close(tail=True)
+        report["named_sdk_budget"] = api.budget.snapshot()
+        if api.budget.live_handles or api.budget.retained:
+            report["state"] = "UNKNOWN_CLEANUP"
+        json_seal(HERE / "fixture.actual.json", report)
+    print(report["state"], flush=True)
+    return 0 if report["state"] == "PASS_BACKING_LIFETIME_COMPONENT" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,104 @@
+$ErrorActionPreference = 'Stop'
+$root = (Get-Location).ProviderPath
+$encoding = [Text.UTF8Encoding]::new($false, $true)
+function Read-Source([string]$leaf) {
+    [IO.File]::ReadAllText((Join-Path $root $leaf), $encoding)
+}
+function Write-New([string]$leaf, [byte[]]$bytes) {
+    $file = [IO.FileStream]::new((Join-Path $root $leaf), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try { $file.Write($bytes); $file.Flush($true) } finally { $file.Dispose() }
+}
+function Get-Sha([byte[]]$bytes) {
+    [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))
+}
+function Replace-Once([string]$source, [string]$original, [string]$replacement) {
+    $index = $source.IndexOf($original, [StringComparison]::Ordinal)
+    if ($index -lt 0 -or $index -ne $source.LastIndexOf($original, [StringComparison]::Ordinal)) {
+        throw ('Source anchor is missing or repeated: ' + $original)
+    }
+    $source.Remove($index, $original.Length).Insert($index, $replacement)
+}
+$current = Read-Source 'CC02_FOUR_PHASE_ARGUMENT_LIFETIME_HOST_CHAIN_BUILD_V1.json' | ConvertFrom-Json -AsHashtable
+$outer = $current.outer
+$base = Read-Source 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$start = $base.IndexOf('$runtime=')
+$end = $base.IndexOf('$test=Build ')
+if ($start -lt 0 -or $end -le $start) { throw 'Compiler source boundary' }
+$compiler = $base.Substring($start, $end - $start).Replace('::DynamicallyLinkedLibrary', '::ConsoleApplication').
+    Replace('.WithOptimizationLevel(', '.WithAllowUnsafe($true).WithOptimizationLevel(').
+    Replace('WithDeterministic($true)', 'WithDeterministic($true).WithMainTypeName("CC02OuterFormalEntryV1")')
+. ([ScriptBlock]::Create($compiler))
+$receiverLeaf = 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V27.ps1'
+$receiver = [regex]::Match((Read-Source $receiverLeaf), '(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if (-not $receiver) { throw 'Receiver source boundary' }
+$control = Build 'CC02FourPhaseOuterFormalEntryCandidateV21' (@($receiver) + @(foreach ($leaf in $outer.linkedSources) {
+    if ($leaf -cne $receiverLeaf) { Read-Source $leaf }
+}))
+if ($control.Length -ne $outer.bytes -or (Get-Sha $control) -cne $outer.sha256) { throw 'V21 deterministic build mismatch' }
+$terminalOld = 'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V17.cs.txt'
+$terminalNew = 'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V18.cs.txt'
+$lanesOld = 'CC02_FOUR_PHASE_OUTER_INHERITED_LANES_V8.cs.txt'
+$lanesNew = 'CC02_FOUR_PHASE_OUTER_INHERITED_LANES_V9.cs.txt'
+$terminal = Read-Source $terminalOld
+$lanes = Read-Source $lanesOld
+$eol = if ($terminal.Contains("`r`n")) { "`r`n" } else { "`n" }
+$terminal = Replace-Once $terminal '    internal sealed class Result' ('    internal enum ReapPrefix { None, Signaled, ExitTimeVerified }' + $eol + $eol + '    internal sealed class Result')
+$terminal = Replace-Once $terminal '        internal State State;' ('        internal State State;' + $eol + '        internal ReapPrefix OriginalReapPrefix;')
+$anchor = '        if(WaitForSingleObject(supervisor,wait)!=0){r.Issue="OUTER_SUPERVISOR_TERMINAL_UNKNOWN";return;}'
+$terminal = Replace-Once $terminal $anchor ($anchor + $eol + '        r.OriginalReapPrefix=ReapPrefix.Signaled;')
+$anchor = '        Charge(r,deadline,read:4);'
+$terminal = Replace-Once $terminal $anchor ('        r.OriginalReapPrefix=ReapPrefix.ExitTimeVerified;' + $eol + $anchor)
+$anchor = '        internal readonly uint? OriginalExit;'
+$terminal = Replace-Once $terminal $anchor ($anchor + $eol + '        internal readonly ReapPrefix OriginalReapPrefix;')
+$anchor = '            OriginalExit=Terminal?raw.Exit:null;'
+$terminal = Replace-Once $terminal $anchor ($anchor + $eol + '            OriginalReapPrefix=raw?.OriginalReapPrefix??ReapPrefix.None;')
+$oldReap = @'
+                long remaining=absoluteTail-Stopwatch.GetTimestamp();
+                uint millis=(uint)Math.Min(150000,Math.Max(0,remaining*1000.0/Stopwatch.Frequency));
+                meter.Operation();
+                if(WaitForSingleObject(birth.Process,millis)!=0)
+                    return new ReapResult(meter.Operations,false,null,"OUTER_LANES_ORIGINAL_TERMINAL_UNKNOWN");
+                meter.Read(32);
+                Win(GetProcessTimes(birth.Process,out long born,out long ended,out _,out _));
+                Need(born==target.Created&&ended>=born,"OUTER_LANES_REAP_EPOCH");
+'@
+$newReap = @'
+                var prefix=settledSeal?.OriginalReapPrefix??CC02OuterTerminalWitnessV6.ReapPrefix.None;
+                if(prefix==CC02OuterTerminalWitnessV6.ReapPrefix.None){
+                    long remaining=absoluteTail-Stopwatch.GetTimestamp();
+                    uint millis=(uint)Math.Min(150000,Math.Max(0,remaining*1000.0/Stopwatch.Frequency));
+                    meter.Operation();
+                    if(WaitForSingleObject(birth.Process,millis)!=0)
+                        return new ReapResult(meter.Operations,false,null,"OUTER_LANES_ORIGINAL_TERMINAL_UNKNOWN");
+                }
+                if(prefix!=CC02OuterTerminalWitnessV6.ReapPrefix.ExitTimeVerified){
+                    meter.Read(32);
+                    Win(GetProcessTimes(birth.Process,out long born,out long ended,out _,out _));
+                    Need(born==target.Created&&ended>=born,"OUTER_LANES_REAP_EPOCH");
+                }
+'@
+$lanesEol = if ($lanes.Contains("`r`n")) { "`r`n" } else { "`n" }
+$lanes = Replace-Once $lanes ($oldReap -replace '\r?\n', $lanesEol) ($newReap -replace '\r?\n', $lanesEol)
+$linked = @($outer.linkedSources | ForEach-Object { $_.Replace($terminalOld, $terminalNew).Replace($lanesOld, $lanesNew) })
+$candidate = Build 'CC02FourPhaseOuterFormalEntryCandidateV22' (@($receiver) + @(foreach ($leaf in $linked) {
+    switch -CaseSensitive ($leaf) {
+        $receiverLeaf { }
+        $terminalNew { $terminal }
+        $lanesNew { $lanes }
+        default { Read-Source $leaf }
+    }
+}))
+$dll = 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V22.dll'
+$assembly = [Reflection.Assembly]::Load($candidate)
+Write-New $terminalNew ($encoding.GetBytes($terminal))
+Write-New $lanesNew ($encoding.GetBytes($lanes))
+Write-New $dll $candidate
+$result = [ordered]@{
+    schema = 'cc02-late-terminal-prefix-build-v1'; recordedAt = [DateTimeOffset]::Now.ToString('o')
+    prior = $outer; exactPriorControl = $true
+    outer = [ordered]@{ build = $dll; bytes = $candidate.Length; sha256 = Get-Sha $candidate
+        mvid = $assembly.ManifestModule.ModuleVersionId.ToString('D'); linkedSources = $linked }
+    changedSource = @($terminalNew, $lanesNew); jointAdmission = 'INCOMPLETE'; formalStarts = 0; remaining = 1
+}
+Write-New 'CC02_FOUR_PHASE_LATE_TERMINAL_PREFIX_BUILD_V1.json' ($encoding.GetBytes(($result | ConvertTo-Json -Depth 10 -Compress) + "`n"))
+$result.outer | Select-Object build, bytes, sha256, mvid | ConvertTo-Json -Compress

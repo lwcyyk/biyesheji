@@ -1,0 +1,172 @@
+import ctypes as ct
+from ctypes import wintypes as w
+import json
+import msvcrt
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import uuid
+
+
+kernel = ct.WinDLL('kernel32', use_last_error=True)
+
+
+def win(name, args, result):
+    function = getattr(kernel, name)
+    function.argtypes = args
+    function.restype = result
+    return function
+
+
+named_pipe = win('CreateNamedPipeW', [w.LPCWSTR, w.DWORD, w.DWORD, w.DWORD,
+                                    w.DWORD, w.DWORD, w.DWORD, ct.c_void_p], w.HANDLE)
+open_file = win('CreateFileW', [w.LPCWSTR, w.DWORD, w.DWORD, ct.c_void_p,
+                               w.DWORD, w.DWORD, w.HANDLE], w.HANDLE)
+connect_pipe = win('ConnectNamedPipe', [w.HANDLE, ct.c_void_p], w.BOOL)
+write_file = win('WriteFile', [w.HANDLE, ct.c_void_p, w.DWORD, ct.POINTER(w.DWORD), ct.c_void_p], w.BOOL)
+close_handle = win('CloseHandle', [w.HANDLE], w.BOOL)
+get_pid = win('GetProcessId', [w.HANDLE], w.DWORD)
+get_times = win('GetProcessTimes', [w.HANDLE] + [ct.POINTER(w.FILETIME)] * 4, w.BOOL)
+invalid = ct.c_void_p(-1).value
+
+
+def checked_handle(handle):
+    if not handle or handle == invalid:
+        raise ct.WinError(ct.get_last_error())
+    return handle
+
+
+def process_tuple(process):
+    handle = int(process._handle)
+    pid = get_pid(handle)
+    values = [w.FILETIME() for _ in range(4)]
+    if not pid or not get_times(handle, *(ct.byref(value) for value in values)):
+        raise ct.WinError(ct.get_last_error())
+    created, exited = (value.dwLowDateTime | value.dwHighDateTime << 32 for value in values[:2])
+    return {'pid': pid, 'created': str(created), 'exited': str(exited)}
+
+
+def write_message(writer, message):
+    buffer = ct.create_string_buffer(message, len(message))
+    written = w.DWORD()
+    if not write_file(writer, buffer, len(message), ct.byref(written), None):
+        raise ct.WinError(ct.get_last_error())
+    if written.value != len(message):
+        raise RuntimeError('SHORT_FIXTURE_MESSAGE')
+
+
+def save(path, raw):
+    with path.open('xb') as output:
+        if output.write(raw) != len(raw):
+            raise OSError('SHORT_FIXTURE_RECEIPT_WRITE')
+
+
+def run(build, label, messages=(), *, byte_mode=False, close_first=False, delay=0):
+    path = rf'\\.\pipe\G2-Entry-V4-Fixture-{uuid.uuid4().hex}'
+    pipe_mode = 8 | (0 if byte_mode else 4 | 2 | 1)
+    reader = checked_handle(named_pipe(path, 0x80000 | 1, pipe_mode, 1, 0, 32768, 1000, None))
+    reader_fd = None
+    writer = None
+    process = None
+    try:
+        writer = checked_handle(open_file(path, 0x40000000, 0, None, 3, 0, None))
+        if not connect_pipe(reader, None) and ct.get_last_error() != 535:
+            raise ct.WinError(ct.get_last_error())
+        if not delay:
+            for message in messages:
+                write_message(writer, message)
+        if close_first:
+            if not close_handle(writer):
+                raise ct.WinError(ct.get_last_error())
+            writer = None
+        executable = build / 'g2_native_entry_v4_message_component.exe'
+        argv = [str(executable)]
+        reader_fd = msvcrt.open_osfhandle(reader, os.O_RDONLY | os.O_BINARY)
+        process = subprocess.Popen(argv, stdin=reader_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   close_fds=True, cwd=build)
+        before = process_tuple(process)
+        if delay:
+            time.sleep(delay)
+            for message in messages:
+                write_message(writer, message)
+        timed_out = False
+        try:
+            stdout, stderr = process.communicate(timeout=22)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            process.kill()
+            stdout, stderr = process.communicate(timeout=5)
+        after = process_tuple(process)
+    finally:
+        if writer is not None:
+            close_handle(writer)
+        if reader_fd is None:
+            close_handle(reader)
+        else:
+            os.close(reader_fd)
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)
+
+    save(build / f'{label}.stdout.raw', stdout)
+    save(build / f'{label}.stderr.raw', stderr)
+    assert before['pid'] == after['pid'] == process.pid and before['created'] == after['created']
+    assert int(after['exited']) >= int(after['created']) > 0
+    return {'exit': process.returncode, 'original': after, 'stdout_eof': process.stdout.closed,
+            'stderr_eof': process.stderr.closed, 'timed_out': timed_out,
+            'input_mode': 'BYTE_WAIT' if byte_mode else 'MESSAGE_NOWAIT',
+            'writer_closed_before_create': close_first, 'sent_bytes': [len(msg) for msg in messages],
+            'stdout_bytes': len(stdout), 'stderr_bytes': len(stderr),
+            'actual': json.loads(stdout) if stdout else None}
+
+
+def accepted_frame(run_result, known_length):
+    actual = run_result['actual']
+    return (run_result['exit'] == 0 and actual['received'] and actual['fixture_matched'] and
+            actual['read_calls'] == 1 and actual['source_requests'] == 4096 and
+            actual['read_returned'] == known_length and not actual['issue'])
+
+
+def rejected_frame(run_result, reason, body_requests=0):
+    actual = run_result['actual']
+    return (run_result['exit'] == 2 and not actual['received'] and not actual['fixture_matched'] and
+            actual['issue'] == reason and actual['source_requests'] == body_requests)
+
+
+def main():
+    base = Path(__file__).resolve().parent
+    build = base / 'G2_NATIVE_ENTRY_V4_MESSAGE_BUILD_V1'
+    frame = ('G2NATIVE1\n' + 'd' * 64 + '\n' + str(base / 'fixture-plan.json') + '\n').encode('utf-8')
+    cases = {
+        'one_open_writer': run(build, 'one_open_writer', (frame,)),
+        'one_closed_writer': run(build, 'one_closed_writer', (frame,), close_first=True),
+        'delayed_delivery': run(build, 'delayed_delivery', (frame,), delay=0.65),
+        'extra_message': run(build, 'extra_message', (frame, b'extra')),
+        'oversized_message': run(build, 'oversized_message', (b'x' * 4097,)),
+        'wrong_pipe_mode': run(build, 'wrong_pipe_mode', (frame,), byte_mode=True),
+        'disconnected': run(build, 'disconnected', close_first=True),
+        'empty_live_writer': run(build, 'empty_live_writer'),
+    }
+    checks = {
+        'single_frame_open_writer': accepted_frame(cases['one_open_writer'], len(frame)),
+        'single_frame_closed_writer': accepted_frame(cases['one_closed_writer'], len(frame)),
+        'finite_delayed_read': accepted_frame(cases['delayed_delivery'], len(frame)) and cases['delayed_delivery']['actual']['sleeps'] > 0,
+        'extra_message_refused_before_read': rejected_frame(cases['extra_message'], 'ENTRY_DISPATCH_FRAME'),
+        'oversize_refused_before_read': rejected_frame(cases['oversized_message'], 'ENTRY_DISPATCH_FRAME'),
+        'byte_pipe_refused': rejected_frame(cases['wrong_pipe_mode'], 'ENTRY_DISPATCH_NONBLOCKING_MESSAGE_REQUIRED'),
+        'disconnect_refused': rejected_frame(cases['disconnected'], 'ENTRY_DISPATCH_TRANSPORT_PEEK'),
+        'timeout_without_read': rejected_frame(cases['empty_live_writer'], 'ENTRY_DISPATCH_FRAME_TIMEOUT') and
+                                cases['empty_live_writer']['actual']['peek_calls'] == 64 and cases['empty_live_writer']['actual']['sleeps'] == 64,
+        'same_original_exit_and_both_streams_completed': all(r['stdout_eof'] and r['stderr_eof'] and not r['timed_out'] and r['stderr_bytes'] == 0 for r in cases.values()),
+    }
+    outcome = {'schema': 'g2-native-entry-v4-message-component/1', 'accepted': all(checks.values()),
+               'checks': checks, 'cases': cases, 'frame_bytes': len(frame), 'formal_Native_starts': 0}
+    save(build / 'acceptance.json', (json.dumps(outcome, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+    print(json.dumps(outcome, indent=2))
+    return 0 if outcome['accepted'] else 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,59 @@
+from pathlib import Path
+from _sha2 import sha256
+import json
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+P=Path(r'D:\毕业设计\auth-lifecycle')
+def fresh(p,b):
+ with p.open('xb')as f: assert f.write(b)==len(b)
+p=P/'native/g2_native_supervisor_v11.c';b=p.read_bytes()
+assert sha256(b).hexdigest()=='334b1edb62c3840f62682d5760abc069cb3309d1f6ca68c5948460c4199abb42'
+s=b.decode().replace('\r\n','\n')
+old='''if(C.guardian){unsigned poll;if(!guardian_account())C.uncertain=TRUE;else{
+   if(C.guardian_active&&!C.stop_issued)if(!stop_guardian())C.uncertain=TRUE;
+   for(poll=0;C.guardian_active&&poll<20&&now()<C.deadline;poll++){CALL(O_SLEEP,0,0,(Sleep(25),1));if(!guardian_account())break;}
+   safe=!C.guardian_active&&(!C.process||C.child.terminal);
+  }}else safe=FALSE;'''
+new='''if(C.guardian){unsigned poll;BOOL account_known=guardian_account();if(!account_known)C.uncertain=TRUE;else{
+   if(C.guardian_active&&!C.stop_issued)if(!stop_guardian())C.uncertain=TRUE;
+   for(poll=0;C.guardian_active&&poll<20&&now()<C.deadline;poll++){CALL(O_SLEEP,0,0,(Sleep(25),1));account_known=guardian_account();if(!account_known){C.uncertain=TRUE;break;}}
+   safe=account_known&&!C.guardian_active&&(!C.process||C.child.terminal);
+  }}else safe=FALSE;'''
+assert s.count(old)==1;s=s.replace(old,new)
+# compile01/source.c preserves the exact pre-review source.
+assert (R/'G2_NATIVE_SUPERVISOR_BUILD_V11/compile01/source.c').read_bytes()==b
+p.write_bytes(s.replace('\n','\r\n').encode())
+start=s.index('static BOOL cleanup_subject(void){');end=s.index('\nstatic void safety_json',start)
+seam=s[start:end].replace('cleanup_subject','model_cleanup').replace('guardian_account()','fake_account()').replace('stop_guardian()','fake_stop()').replace('wait_terminal(','fake_wait(').replace('now()','fake_now()').replace('sink_finalize(','fake_sink(').replace('close_held(','fake_close(')
+seam=seam.replace('CALL(O_ATTRIBUTE_DELETE,0,0,(DeleteProcThreadAttributeList((LPPROC_THREAD_ATTRIBUTE_LIST)attribute_storage),1))','fake_delete()').replace('CALL(O_SLEEP,0,0,(Sleep(25),1))','fake_sleep()')
+assert 'CALL('not in seam
+harness=s.replace('int wmain(int argc,wchar_t**argv){','int S_entry_not_run(int argc,wchar_t**argv){')
+harness+=r'''
+static unsigned case_id,account_calls,stop_calls,wait_calls,close_calls,sink_calls,sleep_calls;
+static BOOL fake_account(void){account_calls++;if(case_id==4||case_id==7)return FALSE;if(case_id==5){C.guardian_active=1;return TRUE;}if(case_id==8&&account_calls>1){C.guardian_active=0;return FALSE;}C.guardian_active=case_id==8?1:0;return TRUE;}
+static BOOL fake_stop(void){stop_calls++;C.stop_issued=TRUE;return TRUE;}
+static BOOL fake_wait(DWORD ms){(void)ms;wait_calls++;C.child.terminal=case_id==2||case_id==3||case_id==4||case_id==5||case_id==6||case_id==8;return C.child.terminal;}
+static double fake_now(void){return 1;}
+static BOOL fake_close(HANDLE h){if(h==C.process||h==C.thread)close_calls++;return TRUE;}
+static BOOL fake_sink(Sink*s,BOOL tail){(void)s;(void)tail;sink_calls++;return TRUE;}
+static BOOL fake_sleep(void){sleep_calls++;return TRUE;}
+static BOOL fake_delete(void){return TRUE;}
+'''+seam+r'''
+int wmain(void){unsigned i;BOOL result,safe;
+ for(i=0;i<9;i++){
+  ZeroMemory(&C,sizeof(C));custody_safe=FALSE;case_id=i;account_calls=stop_calls=wait_calls=close_calls=sink_calls=sleep_calls=0;
+  C.deadline=100;C.create_issued=i!=0;C.guardian=i==6?NULL:(HANDLE)(ULONG_PTR)10;
+  C.process=(i==0||i==3)?NULL:(HANDLE)(ULONG_PTR)11;C.thread=(i==0||i==3)?NULL:(HANDLE)(ULONG_PTR)12;
+  C.sinks[0].guard=(HANDLE)(ULONG_PTR)13;C.sinks[1].guard=(HANDLE)(ULONG_PTR)14;
+  result=model_cleanup();safe=i==0||i==2||i==3;
+  if(custody_safe!=safe||result!=safe||close_calls!=(safe&&C.process?2u:0u)||sink_calls!=(safe?2u:0u))return 10+i;
+  printf("{\"case\":%u,\"safe\":%s,\"owned_closes\":%u,\"account_calls\":%u,\"wait_calls\":%u,\"stop_calls\":%u}\n",i,safe?"true":"false",close_calls,account_calls,wait_calls,stop_calls);
+ }
+ puts("{\"cases_pass\":9,\"native_process_or_Job_creates\":0,\"scope\":\"PRODUCTION_CLEANUP_BODY_WITH_DETERMINISTIC_API_SEAMS\"}");return 0;
+}
+'''
+fresh(R/'G2_S11_CUSTODY_MEMORY_V1.c',harness.encode())
+recipe=(P/'scripts/build_g2_native_supervisor_v11.ps1').read_bytes().decode('utf-8-sig')
+recipe=recipe.replace("$source=Join-Path $project 'native\\g2_native_supervisor_v11.c'","$source=Join-Path $research 'G2_S11_CUSTODY_MEMORY_V1.c'").replace('G2_NATIVE_SUPERVISOR_BUILD_V11','G2_S11_CUSTODY_MEMORY_BUILD_V1')
+fresh(R/'G2_S11_CUSTODY_MEMORY_BUILD_V1.ps1',b'\xef\xbb\xbf'+recipe.encode())
+out={'schema':'g2-S11-query-failure-custody-review/1','old_source_sha256':sha256(b).hexdigest(),'source_sha256':sha256(p.read_bytes()).hexdigest(),'memory_source_sha256':sha256(harness.encode()).hexdigest(),'finding':'Stale guardian_active after failed query could incorrectly permit close; safe now requires final successful accounting','old_preserved':str(R/'G2_NATIVE_SUPERVISOR_BUILD_V11/compile01/source.c'),'formal_Native_runs':0}
+fresh(R/'G2_S11_CUSTODY_REVIEW_ACTUAL_V1.json',json.dumps(out,indent=2).encode()+b'\n');print(json.dumps(out))

@@ -1,0 +1,92 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Write-New([string]$leaf,[byte[]]$content){
+    $f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($content);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+function Read-Json([string]$leaf){Get-Content -Raw -LiteralPath $leaf|ConvertFrom-Json -AsHashtable}
+$pub=Read-Json 'CC02_PROBE_V13_PROTECTED_PUBLICATION_ORDINARY_ACTUAL_V1.json'
+$terminal=$pub.originalProcess
+$identity=$pub.ordinaryReadback
+$nested=$pub.protectedReceipt.payload
+$pre=Read-Json 'CC02_FOUR_PHASE_PROBE_SAME_HANDLE_ID_REUSE_ACTUAL_V1.json'
+if(!$pub.pass -or $terminal.apiDispatches -ne 1 -or $terminal.exitCode -ne 0 -or !$terminal.originalProcessHandleTerminal -or
+    !$identity.actualOrdinaryReopen -or $identity.targetSha -cne $pre.candidateSha256 -or
+    $identity.targetObjectId -cne $nested.result.targetObjectId -or
+    $identity.targetSdSha -cne $nested.result.targetSdSha -or !$nested.result.sameHandleReadback -or
+    $nested.schema -cne 'cc02-probe-v13-publication-result-v1' -or $nested.scopeSha -cne $terminal.scopeSha256 -or
+    $pub.combinedPublicationPrepareReadBytes -ne 131000){throw 'Actual V13 protection proof'}
+$old='CC02_SYNTHETIC_SLOT_RUNNER_V28.ps1'
+$oldEvidence=Read-Json 'CC02_FOUR_PHASE_V28_RUNNER_SOURCE_BINDING_ACTUAL_V1.json'
+$oldBytes=[IO.File]::ReadAllBytes((Join-Path $root $old))
+if($oldBytes.Length -ne $oldEvidence.bytes -or (Sha $oldBytes) -cne $oldEvidence.sha256){throw 'V28 source freeze'}
+$source=$enc.GetString($oldBytes)
+$swaps=[ordered]@{
+    'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V12.ps1'='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V13.ps1'
+    '$ProbeLength -eq 63310'=('$ProbeLength -eq '+$pre.candidateBytes)
+    'd7fd8e32ebb5ffa1854e3939fceebb544d86596dc46116193ab9315f42c0f4a9'=$identity.targetSha
+    'b15eeaec8deaec5ec7f0110000002b000000000000000000'=$identity.targetObjectId
+    '$normalProbePlan=81+113+104+134'='$normalProbePlan=80+107+103+131'
+    '-4*495616-33*1024-14*632'='-4*495616-33*1024-14*632-144'
+}
+foreach($item in $swaps.GetEnumerator()){
+    if(([regex]::Matches($source,[regex]::Escape($item.Key))).Count -ne 1){throw "Unique V28 scope $($item.Key)"}
+    $source=$source.Replace($item.Key,$item.Value)
+}
+$t=$null;$e=$null
+$ast=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$t,[ref]$e)
+if($e.Count){throw 'V29 parser'}
+function Require([bool]$ok,[string]$issue){if(!$ok){throw $issue}}
+$shape=$ast.Find({param($node) $node -is [Management.Automation.Language.CommandAst] -and
+    $node.GetCommandName() -ceq 'Require' -and $node.Extent.Text.EndsWith("'PROBE_VOLUME_FACTS_SOURCE'")},$true)
+if(!$shape){throw 'Actual V29 predicate'}
+$guard=[scriptblock]::Create($shape.Extent.Text)
+function Decide([int]$ProbeLength,[string]$ProbeSha256,[string]$ProbeFileId){
+    try{& $guard;'ACCEPTED'}
+    catch{if($_.Exception.Message -cne 'PROBE_VOLUME_FACTS_SOURCE'){throw};'REJECTED'}
+}
+$matrix=[ordered]@{
+    exact=Decide $pre.candidateBytes $identity.targetSha $identity.targetObjectId
+    wrongLength=Decide ($pre.candidateBytes-1) $identity.targetSha $identity.targetObjectId
+    wrongDigest=Decide $pre.candidateBytes ('0'*64) $identity.targetObjectId
+    oldFileId=Decide $pre.candidateBytes $identity.targetSha $oldEvidence.probeFileId
+}
+if($matrix.exact -cne 'ACCEPTED' -or @($matrix.Values|Where-Object {$_ -ceq 'REJECTED'}).Count -ne 3){
+    throw 'V29 exact and negative matrix'
+}
+$new='CC02_SYNTHETIC_SLOT_RUNNER_V29.ps1'
+$newBytes=$enc.GetBytes($source)
+$sha=Sha $newBytes
+$priorPack=Read-Json 'CC02_FOUR_PHASE_STARTUP_PACK_ACTUAL_V1.json'
+$priorPackBytes=[IO.File]::ReadAllBytes($priorPack.pack.path)
+if((Sha $priorPackBytes) -cne $priorPack.pack.sha256 -or $priorPack.pack.members[0].sha256 -cne $oldEvidence.sha256){
+    throw 'V9 physical startup pack baseline'
+}
+$bundle=[byte[]]::new($priorPackBytes.Length-$oldBytes.Length+$newBytes.Length)
+[Buffer]::BlockCopy($newBytes,0,$bundle,0,$newBytes.Length)
+[Buffer]::BlockCopy($priorPackBytes,$oldBytes.Length,$bundle,$newBytes.Length,$priorPackBytes.Length-$oldBytes.Length)
+$offset=$newBytes.Length
+$members=@([ordered]@{leaf=$new;bytes=$newBytes.Length;sha256=$sha})
+foreach($part in @($priorPack.pack.members|Select-Object -Skip 1)){
+    $final=[byte[]]::new($part.bytes)
+    [Buffer]::BlockCopy($bundle,$offset,$final,0,$final.Length)
+    if((Sha $final) -cne $part.sha256){throw 'Preserve unchanged startup member'}
+    $members+=@([ordered]@{leaf=$part.leaf;bytes=$part.bytes;sha256=$part.sha256})
+    $offset+=$final.Length
+}
+if($offset -ne $bundle.Length){throw 'V29 startup pack width'}
+$packName='CC02_FOUR_PHASE_STARTUP_PACK_V2.bin'
+Write-New $new $newBytes
+Write-New $packName $bundle
+$out=[ordered]@{schema='cc02-v29-published-v13-source-binding-v1';recordedAt=(Get-Date).ToString('o');
+    source=$new;bytes=$newBytes.Length;sha256=$sha;probeBytes=$pre.candidateBytes;probeSha=$identity.targetSha;
+    probeFileId=$identity.targetObjectId;probeDaclSha=$identity.targetSdSha;originalPublicationScope=$terminal.scopeSha256;
+    matrix=$matrix;workProbeStages=$pre.conditionalPhaseWork;
+    startupPack=[ordered]@{leaf=$packName;bytes=$bundle.Length;sha256=Sha $bundle;members=$members};
+    actualProtectionReadback=$true;hostAndOuterRebound=$false;completeR2='INCOMPLETE';
+    formalStarts=0;mainInvocations=0;credentialReads=0}
+$json=$out|ConvertTo-Json -Depth 13 -Compress
+Write-New 'CC02_FOUR_PHASE_V29_RUNNER_SOURCE_BINDING_ACTUAL_V1.json' ($enc.GetBytes($json+[char]10))
+$json

@@ -1,0 +1,120 @@
+"""Selected generic source helpers only; physical source IO denied while qualifying."""
+from pathlib import Path
+from _sha2 import sha256
+import ast,json,sys,threading,traceback,linecache,tokenize,_io,io,os,argparse,queue
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+SOURCE=Path(r'D:\毕业设计\auth-lifecycle\tests\test_job_membership_native_qualification_zip_source_view_v7.py')
+raw=SOURCE.read_bytes();assert sha256(raw).hexdigest()=='4020eb28061d0042ad8b75857a02c02e4ff26414d13ad967bdb91d62602e7ad9'
+assert sys.version_info[:3]==(3,12,14)
+inputs=json.loads((R/'G2_P4_ERROR_IMPORT_PLAN_V2.json').read_bytes())
+archive=inputs['archive']['path'];packed=Path(archive).read_bytes()
+assert sha256(packed).hexdigest()==inputs['archive']['sha256']
+expected={str(SOURCE):raw.decode('utf-8').replace('\r\n','\n').replace('\r','\n').splitlines(True)}
+for item in inputs['members']:
+ body=Path(item['data']['path']).read_bytes();assert sha256(body).hexdigest()==item['data']['sha256']
+ lines=body.decode('utf-8').replace('\r\n','\n').replace('\r','\n').splitlines(True)
+ if lines and not lines[-1].endswith('\n'):lines[-1]+='\n'
+ expected[archive+'\\'+item['member'].replace('/','\\')]=lines
+tree=ast.parse(raw)
+def node(name):return next(n for n in tree.body if getattr(n,'name',None)==name)
+ns=dict(SELF=str(SOURCE),PYTHON=inputs['interpreter']['path'],MAX_SOURCE_READ_BYTES=33554432)
+chosen=[node(n)for n in ('Refusal','need','runtime','canonical','pinned','diagnostic','_source_view_lines','_source_view_prepare')]
+exec(compile(ast.Module(body=chosen,type_ignores=[]),str(SOURCE),'exec'),ns)
+good=next(n for n in node('Native').body if isinstance(n,ast.FunctionDef)and n.name=='good')
+raise_node=next(n for n in ast.walk(good)if isinstance(n,ast.Raise))
+fn=ast.FunctionDef(name='memory_good',args=ast.arguments(posonlyargs=[],args=[],kwonlyargs=[],kw_defaults=[],defaults=[]),body=[raise_node],decorator_list=[])
+ast.copy_location(fn,good);ast.fix_missing_locations(fn)
+ns.update(error=2**32-1,name='InitializeProcThreadAttributeList')
+exec(compile(ast.Module(body=[fn],type_ignores=[]),str(SOURCE),'exec'),ns)
+try:ns['memory_good']()
+except OSError as error:captured=error.with_traceback(error.__traceback__.tb_next)
+origin=json.loads((R/'G2_ORIGIN_COMPONENT_V1_ROOT/runtime_certificate.json').read_bytes())
+old_getlines,old_checkcache=linecache.getlines,linecache.checkcache
+old_code,old_token_open,old_stat,old_lstat=_io.open_code,tokenize._builtin_open,os.stat,os.lstat
+hook_before=sys.__excepthook__;checks=[];denied=[];race_errors=[]
+def check(name,yes):checks.append(dict(name=name,state='PASS'if yes else'FAIL'));assert yes,name
+def blocked(*args,**kwargs):denied.append(repr(args[:1]));raise AssertionError('PHYSICAL_SOURCE_OR_METADATA_IO_DENIED')
+def emit(error):
+ old=sys.stderr;target=io.StringIO()
+ try:sys.stderr=target;sys.__excepthook__(type(error),error,error.__traceback__)
+ finally:sys.stderr=old
+ return target.getvalue()
+ns['traceback']=traceback;ns['json']=json
+linecache.clearcache();baseline=ns['diagnostic'](captured);baseline_terminal=emit(captured)
+references={str(SOURCE):raw,archive:packed}
+def read_input(path,category,maximum):
+ data=references[path];assert len(data)<=maximum;return data
+ns['read_input']=read_input
+def setup():
+ ns['runtime']()
+ for path,data in references.items():
+  ns['pinned']({'path':path,'bytes':len(data),'sha256':sha256(data).hexdigest()},'source')
+def deep_size(value,seen=None):
+ if seen is None:seen=set()
+ identity=id(value)
+ if identity in seen:return 0
+ seen.add(identity);size=sys.getsizeof(value)
+ if isinstance(value,dict):size+=sum(deep_size(k,seen)+deep_size(v,seen)for k,v in value.items())
+ elif isinstance(value,(list,tuple)):size+=sum(deep_size(x,seen)for x in value)
+ return size
+try:
+ setup();check('PINS_RETAIN_BOTH_VERIFIED_BYTES',set(ns['INPUT']['_source_raw'])==set(references))
+ check('UNPREPARED_VIEW_IS_UNAVAILABLE',ns['_source_view_lines'](str(SOURCE))==())
+ _io.open_code=blocked;tokenize._builtin_open=blocked;os.stat=blocked;os.lstat=blocked
+ ns['_source_view_prepare'](origin)
+ check('READY_65_FULL_TEXTS',ns['INPUT']['_source_view_state']=='READY'and len(ns['INPUT']['_source_lines'])==65)
+ check('TEMPORARY_BUILTIN_IO_RESTORED',_io.open_code is blocked)
+ check('ALL65_MATCH_FROZEN_ORACLES',all(tuple(expected[name])==ns['_source_view_lines'](name)for name in expected))
+ check('DIAGNOSTIC_EXACTLY_EQUAL',ns['diagnostic'](captured)==baseline)
+ check('ORIGINAL_TERMINAL_TEXT_EXACTLY_EQUAL',emit(captured)==baseline_terminal)
+ check('ORIGINAL_EXCEPTOOK_UNCHANGED',sys.__excepthook__ is hook_before)
+ normal=dict(entries=len(ns['INPUT']['_source_lines']),source_bytes=ns['INPUT']['_source_view_bytes'],
+  line_count=ns['INPUT']['_source_view_line_count'],retained_deep_bytes=deep_size((ns['INPUT']['_source_raw'],ns['INPUT']['_source_lines'])))
+ for _ in range(40):
+  linecache.clearcache()
+  for name in expected:assert tuple(expected[name])==ns['_source_view_lines'](name)
+ check('40_CACHE_CLEARS_ZERO_PHYSICAL_IO',not denied)
+ def lookup():
+  try:
+   for _ in range(4):
+    for name in expected:assert tuple(expected[name])==ns['_source_view_lines'](name)
+  except BaseException as error:race_errors.append(type(error).__name__+repr(error.args))
+ threads=[threading.Thread(target=lookup,daemon=True)for _ in range(4)]
+ for thread in threads:thread.start()
+ for thread in threads:thread.join(5)
+ check('FOUR_CONCURRENT_READERS_TERMINAL',not any(x.is_alive()for x in threads)and not race_errors)
+ check('CONCURRENT_VIEW_READS_ZERO_PHYSICAL_IO',not denied)
+ failures=[]
+ for label in ('missing_self','corrupt_archive','member_count','wrong_member','mid_prepare_MemoryError'):
+  setup();old_bytesio=_io.BytesIO
+  bad_origin=json.loads(json.dumps(origin))
+  if label=='missing_self':ns['INPUT']['_source_raw'].pop(str(SOURCE))
+  elif label=='corrupt_archive':ns['INPUT']['_source_raw'][archive]=packed[:-1]+bytes([packed[-1]^1])
+  elif label=='member_count':bad_origin['code_archive']['members']=bad_origin['code_archive']['members'][:-1]
+  elif label=='wrong_member':bad_origin['code_archive']['members'][0]='not_a_member.py'
+  calls=[0]
+  def fail_bytesio(*args,**kwargs):
+   calls[0]+=1
+   if calls[0]==12:raise MemoryError('FIXED_PREPARE_MEMORY_BOUNDARY')
+   return old_bytesio(*args,**kwargs)
+  if label=='mid_prepare_MemoryError':_io.BytesIO=fail_bytesio
+  try:
+   try:ns['_source_view_prepare'](bad_origin)
+   except BaseException as error:failures.append(dict(case=label,type=type(error).__name__,args=repr(error.args)))
+   else:raise AssertionError('EXPECTED_PREPARE_REJECTION_'+label)
+  finally:_io.BytesIO=old_bytesio
+  check('INCOMPLETE_ATOMIC_'+label,ns['INPUT']['_source_view_state']=='INCOMPLETE'and ns['_source_view_lines'](str(SOURCE))==()and not ns['INPUT']['_source_lines'])
+  check('RESTORE_TEMP_IO_'+label,_io.open_code is blocked)
+ check('ALL_TESTS_ZERO_PHYSICAL_SOURCE_IO',not denied)
+finally:
+ _io.open_code=old_code;tokenize._builtin_open=old_token_open;os.stat=old_stat;os.lstat=old_lstat
+ linecache.getlines=old_getlines;linecache.checkcache=old_checkcache
+result=dict(schema='g2-generic-source-view-isolated-helper-qualification/1',state='PASS_SOURCE_VIEW_HELPERS_NO_PHYSICAL_SOURCE_IO',
+ source_sha256=sha256(raw).hexdigest(),checks=checks,normal=normal,failures=failures,physical_source_attempts=len(denied),
+ diagnostic_and_original_C_terminal_identical=True,source_byte_fidelity=True,
+ memory_scope='Exact retained object sizes for raw bytes/line containers; complete interpreter peak/allocator overhead separate',
+ full_P7_module_imports_or_executions=0,original_admit_controller_Native_instances=0,formal_Native_starts=0,Root_S_P_H_L_W_starts=0,Job_creates=0,
+ research_separation_claim=False,new_research_mechanisms=0)
+b=json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n'
+with(R/'G2_SOURCE_VIEW_HELPER_MEMORY_ACTUAL_V4.json').open('xb')as f:assert f.write(b)==len(b)
+print(json.dumps(dict(state=result['state'],checks=len(checks),normal=normal,physical_source_attempts=0)))

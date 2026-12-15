@@ -1,0 +1,54 @@
+from pathlib import Path
+from _sha2 import sha256
+import json
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS');P=Path(r'D:\毕业设计\auth-lifecycle')
+def fresh(p,b):
+ with p.open('xb')as f:assert f.write(b)==len(b)
+def ref(p):
+ b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+p=P/'native/g2_native_supervisor_v12.c';s=p.read_bytes().decode().replace('\r\n','\n');assert ref(p)['sha256']=='63c67d4c5920ebd14bc804435aee7611e93f4df2d7536774a780eda161df338e'
+s=s.replace('g2_native_outer_entry_v8.exe','g2_native_outer_entry_v9.exe')
+s=s.replace('O_WORKING_SET_SET,O_DUPLICATE_HANDLE,O_LAST','O_WORKING_SET_SET,O_DUPLICATE_HANDLE,O_TICK_MS,O_LAST')
+s=s.replace('"SetProcessWorkingSetSizeEx","DuplicateHandle"};','"SetProcessWorkingSetSizeEx","DuplicateHandle","GetTickCount64"};')
+s=s.replace('static DWORD creation_error,data_lease_count;','static DWORD creation_error,data_lease_count;\nstatic uint64_t policy_tick_ms,policy_tick_qpc_before,policy_tick_qpc_after;static double policy_monotonic_epoch;static BOOL policy_clock_captured;')
+s=s.replace('+sizeof(data_lease_count))','+sizeof(data_lease_count)+sizeof(policy_tick_ms)+sizeof(policy_tick_qpc_before)+sizeof(policy_tick_qpc_after)+sizeof(policy_monotonic_epoch)+sizeof(policy_clock_captured))')
+helper='''static BOOL policy_clock_from_tick(uint64_t tick,double*out){int64_t ns;volatile double d;
+ if(tick<1000||tick>((uint64_t)INT64_MAX)/1000000)return FALSE;
+ ns=(int64_t)(tick*1000000);
+ if(ns%1000000000==0)d=(double)(ns/1000000000);else{d=(double)ns;d/=1e9;}
+ *out=d;return TRUE;
+}
+static BOOL capture_policy_clock(void){uint64_t tick=(uint64_t)CALL(O_TICK_MS,8,0,GetTickCount64());
+ if(C.issue[0]||!C.active||!policy_clock_from_tick(tick,&policy_monotonic_epoch))return fail("POLICY_GETTICKCOUNT64_RANGE_OR_CAPTURE",C.last_error);
+ policy_tick_ms=tick;policy_tick_qpc_before=C.active->before;policy_tick_qpc_after=C.active->after;policy_clock_captured=TRUE;return TRUE;
+}
+'''
+marker='static BOOL policy_instance(';i=s.index(marker);s=s[:i]+helper+s[i:]
+old='sprintf_s(e,sizeof(e),"%.17g",C.epoch)';assert s.count(old)==1;s=s.replace(old,'sprintf_s(e,sizeof(e),"%.17g",policy_monotonic_epoch)')
+i=s.index('{',s.index('static BOOL policy_instance('));s=s[:i+1]+'\n if(!policy_clock_captured)return fail("POLICY_CLOCK_SOURCE_UNBOUND",0);'+s[i+1:]
+old='source_inspect?"true":"false",data_lease_count);';assert s.count(old)==1
+# Additional domain fields follow the existing namespace array, with standard JSON numbers/strings.
+needle='}appendf("]},");\n}\nstatic void report'
+replacement='''}appendf("],\\"policy_clock\\":{\\"captured\\":%s,\\"source\\":\\"CPYTHON312_GETTICKCOUNT64_SECONDS\\",\\"tick_ms\\":\\"%llu\\",\\"qpc_before\\":\\"%llu\\",\\"qpc_after\\":\\"%llu\\",\\"epoch_seconds\\":%.17g}},",policy_clock_captured?"true":"false",(unsigned long long)policy_tick_ms,(unsigned long long)policy_tick_qpc_before,(unsigned long long)policy_tick_qpc_after,policy_monotonic_epoch);
+}
+static void report'''
+assert s.count(needle)==1;s=s.replace(needle,replacement)
+needle='if(!component&&!root_arguments(argc,argv))goto finish;';assert s.count(needle)==1;s=s.replace(needle,'if(!capture_policy_clock())goto finish;\n '+needle)
+source=P/'native/g2_native_supervisor_v13.c';fresh(source,s.replace('\n','\r\n').encode())
+recipe=(P/'scripts/build_g2_native_supervisor_v12.ps1').read_bytes().decode('utf-8-sig').replace('g2_native_supervisor_v12','g2_native_supervisor_v13').replace('BUILD_V12','BUILD_V13');fresh(P/'scripts/build_g2_native_supervisor_v13.ps1',b'\xef\xbb\xbf'+recipe.encode())
+probe=r'''
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+'''+helper[:helper.index('static BOOL capture_policy_clock')]+r'''
+int main(void){uint64_t cases[]={0,1,999,1000,1001,15625,184159484,9007199254ULL,9007199255ULL,9223372036854ULL,9223372036855ULL,UINT64_MAX};unsigned i;double d;
+ for(i=0;i<sizeof(cases)/sizeof(cases[0]);i++){uint64_t bits=0;BOOL ok=policy_clock_from_tick(cases[i],&d);if(ok)memcpy(&bits,&d,8);printf("{\"tick\":\"%llu\",\"valid\":%s,\"bits\":\"%016llx\",\"value\":%.17g}\n",(unsigned long long)cases[i],ok?"true":"false",(unsigned long long)bits,ok?d:0);}
+ {ULONGLONG tick=GetTickCount64();uint64_t bits; if(!policy_clock_from_tick(tick,&d))return 2;memcpy(&bits,&d,8);printf("{\"actual_tick\":\"%llu\",\"bits\":\"%016llx\",\"value\":%.17g}\n",tick,(unsigned long long)bits,d);}return 0;
+}
+'''
+fresh(R/'G2_CLOCK_CONVERSION_MEMORY_V1.c',probe.encode())
+mr=recipe.replace("$source=Join-Path $project 'native\\g2_native_supervisor_v13.c'","$source=Join-Path $research 'G2_CLOCK_CONVERSION_MEMORY_V1.c'").replace('G2_NATIVE_SUPERVISOR_BUILD_V13','G2_CLOCK_CONVERSION_MEMORY_BUILD_V1');fresh(R/'G2_CLOCK_CONVERSION_MEMORY_BUILD_V1.ps1',b'\xef\xbb\xbf'+mr.encode())
+out=dict(schema='g2-S13-CPython312-clock-domain-source/1',state='SOURCE_PENDING_STRICT_BUILD_AND_CONVERSION_TESTS',source=ref(source),probe=ref(R/'G2_CLOCK_CONVERSION_MEMORY_V1.c'),old_source=ref(p),policy_clock='GetTickCount64 converted exactly as reference CPython312 pytime',outer_clock='QPC unchanged',additional_grace=0,Root9_source='PENDING_S13_BINARY',formal_Native_starts=0,full_R1_R8=False)
+fresh(R/'G2_S_CLOCK_DOMAIN_SOURCE_ACTUAL_V1.json',json.dumps(out,indent=2).encode()+b'\n');print(json.dumps(out))

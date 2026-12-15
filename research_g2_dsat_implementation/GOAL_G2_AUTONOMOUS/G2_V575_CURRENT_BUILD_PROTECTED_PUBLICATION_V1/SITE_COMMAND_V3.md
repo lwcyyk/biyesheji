@@ -1,0 +1,5 @@
+在既有PID30756管理员Windows PowerShell粘贴整行执行一次，回传最后一行。仅发布五件固定源码及独立保护退出回证，不启动验证角色或读取凭据。原柄或双流不明时保留全局保管对象，不自动重跑。
+
+```powershell
+$cc02Wrapper='D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS\G2_V575_CURRENT_BUILD_PROTECTED_PUBLICATION_V1\publish_from_existing_console_v3.ps1'; $cc02Handle=[IO.FileStream]::new($cc02Wrapper,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read); try { $cc02Bytes=[byte[]]::new(11826); if($cc02Handle.Length -ne $cc02Bytes.Length -or $cc02Handle.Read($cc02Bytes,0,$cc02Bytes.Length) -ne $cc02Bytes.Length){throw 'V575_WRAPPER_LENGTH'}; $cc02Hash=[Security.Cryptography.SHA256]::Create(); try {$cc02Digest=([BitConverter]::ToString($cc02Hash.ComputeHash($cc02Bytes))).Replace('-','').ToLowerInvariant()} finally {$cc02Hash.Dispose()}; if($cc02Digest -cne '1ed9869d10bde2197d24795843ff6adb0c731307e0d8e3979d10abde6d7b49d2'){throw 'V575_WRAPPER_SHA'}; & ([ScriptBlock]::Create([Text.UTF8Encoding]::new($false,$true).GetString($cc02Bytes))) -ExpectedWrapperSha256 '1ed9869d10bde2197d24795843ff6adb0c731307e0d8e3979d10abde6d7b49d2' } finally {$cc02Handle.Dispose()}
+```

@@ -1,0 +1,176 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Text([string]$n){[IO.File]::ReadAllText((Join-Path $root $n),$enc)}
+function Json([string]$n){Text $n|ConvertFrom-Json -AsHashtable}
+function Sha([byte[]]$b){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($b))}
+function Read-Locked([string]$n,[string]$sha,[int]$count=0){
+    $raw=[IO.File]::ReadAllBytes((Join-Path $root $n))
+    if((Sha $raw) -cne $sha -or ($count -gt 0 -and $raw.Length -ne $count)){throw ('SOURCE_LOCK '+$n)}
+    return ,$raw
+}
+function Write-New([string]$n,[byte[]]$b){
+    $f=[IO.FileStream]::new((Join-Path $root $n),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Edit([string]$s,[System.Collections.IDictionary]$changes){
+    foreach($item in $changes.GetEnumerator()){
+        if(-not $s.Contains($item.Key)){throw ('SOURCE_ANCHOR '+$item.Key)}
+        $s=$s.Replace($item.Key,$item.Value)
+    }
+    return $s
+}
+function Pack([byte[]]$bytes){
+    $out=[IO.MemoryStream]::new()
+    try{
+        $zip=[IO.Compression.DeflateStream]::new($out,[IO.Compression.CompressionLevel]::Optimal,$true)
+        try{$zip.Write($bytes)}finally{$zip.Dispose()}
+        return ,$out.ToArray()
+    }finally{$out.Dispose()}
+}
+function Member([string]$leaf,[byte[]]$bytes){[ordered]@{leaf=$leaf;bytes=$bytes.Length;sha256=Sha $bytes}}
+$old=Json 'CC02_FOUR_PHASE_ALIGNED_HOST_CHAIN_BUILD_V1.json'
+$delta=Json 'CC02_FOUR_PHASE_LAUNCH_ARGUMENT_LIFETIME_BUILD_V3.json'
+$witness=Json 'CC02_FOUR_PHASE_LAUNCH_ARGUMENT_LIFETIME_ACTUAL_V6.json'
+if(-not $witness.pass -or $witness.nativeSha256 -cne $delta.native.sha256){throw 'ARGUMENT_LIFETIME_PREREQUISITE'}
+$native=Read-Locked $delta.native.leaf $delta.native.sha256 $delta.native.bytes
+$runner=Read-Locked $delta.runner.leaf $delta.runner.sha256 $delta.runner.bytes
+$null=Read-Locked $old.outer.build $old.outer.sha256 $old.outer.bytes
+$runtimeSpec=Json 'CC02_FOUR_PHASE_RUNTIME_REBOOT_REBASE_ACTUAL_V1.json'
+if((Get-CimInstance Win32_OperatingSystem).LastBootUpTime -ne [datetime]$runtimeSpec.bootTime){throw 'CURRENT_BOOT'}
+$tpa=Read-Locked $runtimeSpec.tpaLeaf $runtimeSpec.tpaSha256 $runtimeSpec.tpaBytes
+$assemblyPaths=$enc.GetString($tpa).Split([IO.Path]::PathSeparator)
+$compiler=Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$begin=$compiler.IndexOf('$runtime=');$end=$compiler.IndexOf('$test=Build ')
+$compiler=$compiler.Substring($begin,$end-$begin)
+. ([ScriptBlock]::Create($compiler))
+$packedRunner=Pack $runner
+$packedNative=Pack $native
+$runnerPackedLeaf='CC02_FOUR_PHASE_RUNNER_V36_DEFLATE_V1.bin'
+$nativePackedLeaf='CC02_FOUR_PHASE_NATIVE_V30_DEFLATE_V1.bin'
+Write-New $runnerPackedLeaf $packedRunner
+Write-New $nativePackedLeaf $packedNative
+$members=@((Member $runnerPackedLeaf $packedRunner),(Member $nativePackedLeaf $packedNative))
+$oldMembers=$old.binding.startupPack.members
+$binderSource=Edit (Text 'CC02_FOUR_PHASE_SHORT_SOURCE_BINDER_V7.cs.txt') ([ordered]@{
+    'CC02ShortSourceBinderV7'='CC02ShortSourceBinderV8'
+    ('PackedRunnerBytes = '+$oldMembers[0].bytes)=('PackedRunnerBytes = '+$packedRunner.Length)
+    ('DecodedRunnerBytes = '+$old.binding.bytes)=('DecodedRunnerBytes = '+$runner.Length)
+    ('PackedNativeBytes = '+$oldMembers[1].bytes)=('PackedNativeBytes = '+$packedNative.Length)
+    ('DecodedNativeBytes = '+$old.binding.native.bytes)=('DecodedNativeBytes = '+$native.Length)
+    $oldMembers[0].sha256=(Sha $packedRunner);$oldMembers[1].sha256=(Sha $packedNative)
+})
+$binder=Build 'CC02ShortSourceBinderV8ArgumentLifetime' @($binderSource,(Text 'CC02_FOUR_PHASE_JOURNAL_SOURCE_ENVELOPE_V3.cs.txt'))
+Write-New 'CC02_FOUR_PHASE_SHORT_SOURCE_BINDER_V8.cs.txt' ($enc.GetBytes($binderSource))
+Write-New 'CC02_FOUR_PHASE_SHORT_SOURCE_BINDER_V8.dll' $binder
+$boot=Edit (Text $oldMembers[2].leaf) ([ordered]@{
+    'CC02ShortSourceBinderV7'='CC02ShortSourceBinderV8'
+    ('$length='+$oldMembers[3].bytes)=('$length='+$binder.Length)
+    $oldMembers[3].sha256=(Sha $binder)
+})
+$boot=$enc.GetBytes($boot)
+Write-New 'CC02_FOUR_PHASE_SHORT_SOURCE_BOOTSTRAP_V10.ps1.txt' $boot
+$members+=@((Member 'CC02_FOUR_PHASE_SHORT_SOURCE_BOOTSTRAP_V10.ps1.txt' $boot),(Member 'CC02_FOUR_PHASE_SHORT_SOURCE_BINDER_V8.dll' $binder))
+$bundle=[byte[]]::new($packedRunner.Length+$packedNative.Length+$boot.Length+$binder.Length)
+$at=0
+foreach($bytes in @($packedRunner,$packedNative,$boot,$binder)){[Buffer]::BlockCopy($bytes,0,$bundle,$at,$bytes.Length);$at+=$bytes.Length}
+$bundleLeaf='CC02_FOUR_PHASE_STARTUP_PACK_V7.bin'
+Write-New $bundleLeaf $bundle
+$binding=[ordered]@{schema='cc02-argument-lifetime-source-binding-v1';recordedAt=[DateTimeOffset]::Now.ToString('o')
+    source=$delta.runner.leaf;bytes=$runner.Length;sha256=Sha $runner;native=$delta.native
+    probeBytes=$old.binding.probeBytes;probeSha=$old.binding.probeSha;probeFileId=$old.binding.probeFileId;probeDaclSha=$old.binding.probeDaclSha
+    startupPack=(Member $bundleLeaf $bundle);sourceEndAtMaximumScope=(16384+136+8192+$packedRunner.Length+$packedNative.Length)
+    journal=131072;annex=122600;packetBytes=($binder.Length+8)}
+$binding.startupPack.members=$members
+if($binding.sourceEndAtMaximumScope -gt 65536){throw 'SOURCE_REGION_EXCEEDS_BOUND'}
+Write-New 'CC02_FOUR_PHASE_ARGUMENT_LIFETIME_HOST_SOURCE_BINDING_V1.json' ($enc.GetBytes(($binding|ConvertTo-Json -Depth 8 -Compress)+[char]10))
+$hostCompiler=$compiler.Replace("[IO.Directory]::EnumerateFiles("+[char]36+"runtime,'*.dll')",'$assemblyPaths').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication').Replace('function Build(','function Build-Host(')
+. ([ScriptBlock]::Create($hostCompiler))
+$hostSource=Text $old.host.sources[0]
+$template=[regex]::Match($hostSource,'const string Template="([A-Za-z0-9+/=]+)";').Groups[1].Value
+if(-not $template){throw 'FIXED_BOOTSTRAP_TEMPLATE'}
+$hostExe='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V11.exe'
+$hostDll='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V11.dll'
+$hostSource=Edit $hostSource ([ordered]@{
+    $old.host.exe=$hostExe;$old.binding.sha256=$binding.sha256;$old.binding.native.sha256=$binding.native.sha256
+    $oldMembers[2].sha256=$members[2].sha256;$template=[Convert]::ToBase64String($boot)
+    ('bytes.Length=='+$oldMembers[2].bytes)=('bytes.Length=='+$boot.Length)
+    ('runner?.Length=='+$old.binding.bytes)=('runner?.Length=='+$runner.Length)
+    ('native?.Length=='+$old.binding.native.bytes)=('native?.Length=='+$native.Length)
+})
+$payload=Build-Host 'CC02HostedRunnerEntryV11' @($hostSource)
+$cpp=Edit (Text $old.host.sources[1]) ([ordered]@{
+    $old.host.dll=$hostDll
+    ($old.host.dllBytes.ToString()+',"'+$old.host.dllSha+'"')=($payload.Length.ToString()+',"'+(Sha $payload)+'"')
+})
+$hostCpp='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_EMBEDDED_TPA_V13.cpp'
+$hostCs='CC02_FOUR_PHASE_HOSTED_RUNNER_FIXED_ENTRY_V11.cs'
+Write-New $hostCpp ($enc.GetBytes($cpp));Write-New $hostCs ($enc.GetBytes($hostSource));Write-New $hostDll $payload
+if(Test-Path -LiteralPath $hostExe){throw 'NEW_HOST_ALREADY_EXISTS'}
+& 'C:\Strawberry\c\bin\g++.exe' '-std=c++17' '-Wall' '-Wextra' '-Wno-cast-function-type' '-Os' '-municode' '-DNTDDI_VERSION=0x0A000000' '-D_WIN32_WINNT=0x0A00' '-static-libgcc' '-static-libstdc++' '-o' $hostExe $hostCpp '-lbcrypt'
+if($LASTEXITCODE -ne 0){throw 'NATIVE_HOST_COMPILE'}
+$exe=[IO.File]::ReadAllBytes((Join-Path $root $hostExe))
+$literal=[Text.Encoding]::Latin1.GetString($exe);$tpaLiteral=[Text.Encoding]::Latin1.GetString($tpa)
+$offset=$literal.IndexOf($tpaLiteral,[StringComparison]::Ordinal)
+if($offset -lt 0 -or $literal.IndexOf($tpaLiteral,$offset+1,[StringComparison]::Ordinal) -ge 0 -or -not $literal.Contains((Sha $payload))){throw 'EMBEDDED_HOST_SOURCE'}
+$supervisorCompiler=$compiler.Replace('::DynamicallyLinkedLibrary','::ConsoleApplication').Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(')
+. ([ScriptBlock]::Create($supervisorCompiler))
+$supervisorSource=Edit (Text $old.supervisor.source) ([ordered]@{
+    $old.host.exe=$hostExe;$old.host.exeSha=(Sha $exe)
+    ('Pin(m,RunnerImage,'+$old.host.exeBytes+','+$old.host.exeBytes+',')=('Pin(m,RunnerImage,'+$exe.Length+','+$exe.Length+',')
+    $old.binding.sha256=$binding.sha256;$old.binding.native.sha256=$binding.native.sha256
+    ('RunnerScriptBytes = '+$old.binding.bytes)=('RunnerScriptBytes = '+$runner.Length)
+    ('BootstrapBytes = '+$oldMembers[2].bytes)=('BootstrapBytes = '+$boot.Length)
+    ('BinderBytes = '+$oldMembers[3].bytes)=('BinderBytes = '+$binder.Length)
+    $oldMembers[2].sha256=$members[2].sha256;$oldMembers[3].sha256=$members[3].sha256
+})
+$supervisorCs='CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V54.cs'
+$supervisorDll='CC02_FOUR_PHASE_SUPERVISOR_ARGUMENT_LIFETIME_V1.dll'
+$rx='CC02_SYNTHETIC_SLOT_SUPERVISOR_V27.ps1'
+$receiverSource=Edit (Text 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V26.ps1') ([ordered]@{
+    ('BinderBytes='+$oldMembers[3].bytes)=('BinderBytes='+$binder.Length);$oldMembers[3].sha256=$members[3].sha256
+})
+Write-New $rx ($enc.GetBytes($receiverSource));Write-New $supervisorCs ($enc.GetBytes($supervisorSource))
+$receiver=[regex]::Match($receiverSource,'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(-not $receiver){throw 'RECEIVER_SOURCE'}
+$links=@(foreach($name in $old.supervisor.links){$name.Replace('CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V53.cs',$supervisorCs).Replace('CC02_SYNTHETIC_SLOT_SUPERVISOR_V26.ps1',$rx)})
+$supervisor=Build 'CC02SupervisorV54ArgumentLifetime' (@($receiver)+@(foreach($name in $links){if($name -cne $rx){Text $name}}))
+Write-New $supervisorDll $supervisor
+$supervisorAssembly=[Reflection.Assembly]::Load($supervisor);$mvid=$supervisorAssembly.ManifestModule.ModuleVersionId.ToString('D')
+$import='CC02_FOUR_PHASE_OUTER_SUPERVISOR_GATE_IMPORT_V12.cs.txt'
+$gate='CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V16.cs.txt'
+$entry='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V17.cs.txt'
+$outerDll='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V21.dll'
+$importText=Edit $supervisorSource ([ordered]@{'    static void CheckGuard(JsonElement scope)'='    internal static void CheckGuard(JsonElement scope)';'    static void CheckScopeSources(JsonElement scope)'='    internal static void CheckScopeSources(JsonElement scope)'})
+function Tuple($m){$m.leaf+'",'+$m.bytes+',"'+$m.sha256+'"'}
+$replacements=[ordered]@{
+    ($old.supervisor.build+'",'+$old.supervisor.bytes+',"'+$old.supervisor.sha256+'"')=($supervisorDll+'",'+$supervisor.Length+',"'+(Sha $supervisor)+'"')
+    ($old.host.dll+'",'+$old.host.dllBytes+',"'+$old.host.dllSha+'"')=($hostDll+'",'+$payload.Length+',"'+(Sha $payload)+'"')
+    (Tuple $old.binding.startupPack)=(Tuple $binding.startupPack)
+}
+for($i=0;$i -lt 4;$i++){$replacements[(Tuple $oldMembers[$i])]=Tuple $members[$i]}
+$gateText=Edit (Text 'CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V15.cs.txt') $replacements
+$entryText=Edit (Text 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V16.cs.txt') ([ordered]@{$old.supervisor.build=$supervisorDll;$old.supervisor.mvid=$mvid})
+Write-New $import ($enc.GetBytes($importText));Write-New $gate ($enc.GetBytes($gateText));Write-New $entry ($enc.GetBytes($entryText))
+$outerCompiler=$supervisorCompiler.Replace('function Build(','function Build-Outer(').Replace('WithDeterministic($true)','WithDeterministic($true).WithMainTypeName("CC02OuterFormalEntryV1")')
+. ([ScriptBlock]::Create($outerCompiler))
+$outerLinks=@(foreach($name in $old.outer.linkedSources){$name.Replace('CC02_SYNTHETIC_SLOT_SUPERVISOR_V26.ps1',$rx).Replace('CC02_FOUR_PHASE_OUTER_SUPERVISOR_GATE_IMPORT_V11.cs.txt',$import).Replace('CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V15.cs.txt',$gate).Replace('CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V16.cs.txt',$entry)})
+$outer=Build-Outer 'CC02FourPhaseOuterFormalEntryCandidateV21' (@($receiver)+@(foreach($name in $outerLinks){if($name -cne $rx){Text $name}}))
+Write-New $outerDll $outer
+$outerAssembly=[Reflection.Assembly]::Load($outer)
+$check=$supervisorAssembly.GetType('CC02FourPhaseEntryV32',$true).GetMethod('CheckStartupMembers',[Reflection.BindingFlags]'Static,NonPublic')
+$null=$check.Invoke($null,[object[]]@($boot,$binder))
+$checkReceiver=$supervisorAssembly.GetType('CC02RunReceiverV18',$true).GetMethod('ValidateBinder',[Reflection.BindingFlags]'Static,NonPublic')
+$null=$checkReceiver.Invoke($null,[object[]]@(,$binder))
+$oldRejected=$null
+try{$null=$checkReceiver.Invoke($null,[object[]]@(,[IO.File]::ReadAllBytes((Join-Path $root $oldMembers[3].leaf))))}catch{$oldRejected=$_.Exception.InnerException.Message}
+if($oldRejected -cne 'SOURCE_BOOT_BINDER_SHA'){throw 'OLD_BINDER_ACCEPTED'}
+$record=[ordered]@{schema='cc02-argument-lifetime-host-chain-build-v1';recordedAt=[DateTimeOffset]::Now.ToString('o');binding=$binding
+    host=@{exe=$hostExe;exeBytes=$exe.Length;exeSha=Sha $exe;dll=$hostDll;dllBytes=$payload.Length;dllSha=Sha $payload;sources=@($hostCs,$hostCpp);tpaBytes=$tpa.Length;tpaSha=$runtimeSpec.tpaSha256;actualTpaOffset=$offset;paths=279}
+    supervisor=@{source=$supervisorCs;build=$supervisorDll;bytes=$supervisor.Length;sha256=Sha $supervisor;mvid=$mvid;links=$links}
+    outer=@{build=$outerDll;bytes=$outer.Length;sha256=Sha $outer;mvid=$outerAssembly.ManifestModule.ModuleVersionId.ToString('D');linkedSources=$outerLinks}
+    exactStartupBinderPass=$true;oldBinderRejected=$oldRejected;runtimeTrust='INCOMPLETE';jointAdmission='INCOMPLETE'
+    R2='INCOMPLETE';R3='INCOMPLETE';R5='UNKNOWN';R8='INCOMPLETE';formalStarts=0;remaining=1;credentialReads=0;protectedWrites=0}
+Write-New 'CC02_FOUR_PHASE_ARGUMENT_LIFETIME_HOST_CHAIN_BUILD_V1.json' ($enc.GetBytes(($record|ConvertTo-Json -Depth 16 -Compress)+[char]10))
+[ordered]@{outerSha=Sha $outer;outerBytes=$outer.Length;supervisorSha=Sha $supervisor;supervisorBytes=$supervisor.Length;sourceEnd=$binding.sourceEndAtMaximumScope;formalStarts=0}|ConvertTo-Json -Compress

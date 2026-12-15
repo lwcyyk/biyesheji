@@ -1,0 +1,132 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$read={param($name) [IO.File]::ReadAllText((Join-Path $root $name))}
+function Sha([byte[]]$bytes){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()}
+$rx=[regex]::Match((& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V14.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$rx){throw 'RECEIVER_SOURCE_MEMBER'}
+$members=@(
+    (& $read 'CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V20.cs'),$rx,
+    (& $read 'CC02_FOUR_PHASE_PROTECTED_MASTER_PROVIDER_V1.cs.txt'),
+    (& $read 'CC02_FOUR_PHASE_ARMED_SOURCE_ENVELOPE_V2.cs.txt'),
+    (& $read 'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V1.cs.txt')
+)
+$runtime='C:\Program Files\dotnet\shared\Microsoft.NETCore.App\9.0.10'
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $PSHOME 'Microsoft.CodeAnalysis.dll'))
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $PSHOME 'Microsoft.CodeAnalysis.CSharp.dll'))
+$references=[Collections.Generic.List[Microsoft.CodeAnalysis.MetadataReference]]::new()
+foreach($ref in [IO.Directory]::EnumerateFiles($runtime,'*.dll')){
+    try{[void][Reflection.AssemblyName]::GetAssemblyName($ref)}catch [BadImageFormatException]{continue}
+    $references.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($ref))
+}
+[Microsoft.CodeAnalysis.SyntaxTree[]]$trees=@(foreach($member in $members){[Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($member)})
+$options=[Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary)
+$options=$options.WithAllowUnsafe($true).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release).WithDeterministic($true)
+$compiled=[Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('CC02FourPhaseSupervisorCandidateV20',$trees,$references,$options)
+$stream=[IO.MemoryStream]::new()
+try{
+    $emit=$compiled.Emit($stream)
+    $problems=@($emit.Diagnostics|Where-Object Severity -In 'Warning','Error')
+    if(!$emit.Success -or $problems.Count){$problems|ForEach-Object ToString;throw 'CANDIDATE_COMPILE'}
+    $assemblyBytes=$stream.ToArray()
+}finally{$stream.Dispose()}
+$joined=[Reflection.Assembly]::Load($assemblyBytes)
+foreach($name in @('CC02FourPhaseEntryV20','CC02RunReceiverV14','CC02ProtectedMasterProviderV1','CC02ArmedSourceEnvelopeV2','CC02OuterTerminalWitnessV1')){
+    if($null -eq $joined.GetType($name,$true,$false)){throw 'JOINT_BUILD_MISSING_TYPE'}
+}
+$entry=$joined.GetType('CC02FourPhaseEntryV20',$true,$false)
+$flags=[Reflection.BindingFlags]'Static,NonPublic'
+$run=$entry.GetMethod('RunPrepared',$flags)
+$validate=$entry.GetMethod('CheckScopeSources',$flags)
+$shape=$entry.GetMethod('RunnerCommand',$flags)
+$pinBytes=[IO.File]::ReadAllBytes((Join-Path $root 'CC02_RUNNER_V22_NATIVE.dll'))
+$nativeSha=Sha $pinBytes
+if($nativeSha -cne '38d266e570098454512dfa20079f47abcfd05e8f0a116b69a08b9778fc2d7d45'){throw 'NATIVE_SHA'}
+$null=[Reflection.Assembly]::Load($pinBytes)
+$runner=[IO.File]::ReadAllBytes((Join-Path $root 'CC02_SYNTHETIC_SLOT_RUNNER_V23.ps1'))
+$bootstrap=[IO.File]::ReadAllBytes((Join-Path $root 'CC02_FOUR_PHASE_SHORT_SOURCE_BOOTSTRAP_V2.ps1.txt'))
+$readback=((& $read 'CC02_PROBE_V9_PROTECTED_PUBLICATION_ORDINARY_ACTUAL_V1.json')|ConvertFrom-Json -AsHashtable).independentInspect
+if($readback.state -cne 'ORDINARY_READBACK_PASS'){throw 'INDEPENDENT_PUBLICATION_RECEIPT'}
+$scope=[ordered]@{mode='run';runnerBytes=$runner.Length;runnerSha=(Sha $runner);probeBytes=53713;probeSha=$readback.targetSha;
+    probeFileId=$readback.targetObjectId;probePublicationDaclSha256=$readback.targetSdSha;
+    desktopPid=[int]::MaxValue;desktopCreated=[long]::MaxValue.ToString();evidenceId=('a'*32);jointAdmissionSha256=('0'*64);
+    budget=[ordered]@{workCalls=896;workRead=3670016;tailCalls=128;tailRead=524288;peakProcesses=3;peakHandles=48;
+        namedBufferBytes=262144;workWrite=393216;tailWrite=131072;persistBytes=524288;peakWorkingSet=268435456;
+        peakPrivateCommit=268435456;combinedProofComplete=$false}}
+$text=$scope|ConvertTo-Json -Depth 6 -Compress
+$doc=[System.Text.Json.JsonDocument]::Parse([string]$text)
+try{
+    $null=$validate.Invoke($null,[object[]]@($doc.RootElement))
+    $shapeArgs=[object[]]@($doc.RootElement,(Sha ($utf8.GetBytes($text))),[int]::MaxValue,[long]::MaxValue,[long]::MaxValue,[long]::MaxValue,
+        [byte[]]::new(24),[byte[]]::new(32),$bootstrap)
+    $command=[string]($shape.Invoke($null,$shapeArgs))
+    $tokens=$errors=$null
+    $null=[Management.Automation.Language.Parser]::ParseInput($command,[ref]$tokens,[ref]$errors)
+    if($errors.Count -or $command.Contains('@@') -or !$command.Contains("-ProbeFileId '"+$scope.probeFileId+"'")){
+        throw 'PHYSICAL_SOURCE_NOT_RENDERED'
+    }
+    $image=$entry.GetField('PowerShell',$flags).GetRawConstantValue()
+    $commandChars=$image.Length+2+' -NoLogo -NoProfile -NonInteractive -EncodedCommand '.Length+
+        [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command)).Length
+    if($commandChars -gt 16000){throw 'COMMAND_LIMIT'}
+}finally{$doc.Dispose()}
+$declines=foreach($mode in @('joint-proof-incomplete','different-file-id','different-dacl-commitment')){
+    $change=$text|ConvertFrom-Json -AsHashtable
+    switch($mode){
+        'different-file-id'{$change.probeFileId='1'+$change.probeFileId.Substring(1);$change.budget.combinedProofComplete=$true}
+        'different-dacl-commitment'{$change.probePublicationDaclSha256='0'*64;$change.budget.combinedProofComplete=$true}
+    }
+    $bytes=$utf8.GetBytes(($change|ConvertTo-Json -Depth 6 -Compress))
+    $arguments=[object[]]@($null,$bytes,(Sha $bytes),$runner,$pinBytes,$bootstrap,$null,$null,$null,$null,$null,$null,$null)
+    $exit=$run.Invoke($null,$arguments)
+    $account=$arguments[8]
+    $expected=if($mode -eq 'joint-proof-incomplete'){'COMBINED_EXECUTION_GATE'}else{'SCOPE_SOURCE_FIELDS'}
+    if($exit -ne 2 -or $arguments[7] -cne ('PREPARED_SCOPE:'+$expected) -or $account.Calls -ne 0 -or $null -ne $arguments[9]){
+        throw ('INCORRECT_SCOPE_REJECTION_'+$mode)
+    }
+    [ordered]@{mode=$mode;reason=$arguments[7];calls=$account.Calls}
+}
+$temp=[IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetTempPath(),'cc02-id-bound-'+[Guid]::NewGuid().ToString('N')))
+$null=[IO.Directory]::CreateDirectory($temp)
+$payload=[byte[]]@(41,12,19,33,51,12,19)
+$p=@([IO.Path]::Combine($temp,'a'),[IO.Path]::Combine($temp,'b'))
+try{
+    foreach($file in $p){
+        $own=[IO.FileStream]::new($file,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try{$own.Write($payload);$own.Flush($true)}finally{$own.Dispose()}
+    }
+    $sha=Sha $payload
+    $baseline=[CC02SyntheticRunner.Budget]::new(53713);$wanted=''
+    $loose=[CC02SyntheticRunner.Native]::PinFile($baseline,$p[0],$payload.Length,$sha,$false,[ref]$wanted)
+    $loose.Dispose()
+    $meter=[CC02SyntheticRunner.Budget]::new(53713);$actual=''
+    $pin=[CC02SyntheticRunner.Native]::PinFile($meter,$p[0],$payload.Length,$sha,$false,$wanted,[ref]$actual)
+    try{
+        if($actual -cne $wanted -or $meter.Calls -ne $baseline.Calls -or $pin.SafeFileHandle.IsClosed){throw 'BOUND_ID_POSITIVE'}
+    }finally{$pin.Dispose()}
+    $bad=[CC02SyntheticRunner.Budget]::new(53713);$discard='';$reason=$null
+    try{
+        $unexpected=[CC02SyntheticRunner.Native]::PinFile($bad,$p[1],$payload.Length,$sha,$false,$wanted,[ref]$discard)
+        $unexpected.Dispose()
+    }catch{$reason=$_.Exception.GetBaseException().Message}
+    if($reason -cne 'PINNED_FILE_ID_SCOPE' -or $meter.Reads-$bad.Reads -ne $payload.Length -or $bad.TailCalls -ne 1){
+        throw 'SAME_CONTENT_CLONE_REJECTED_BEFORE_HASH_REQUIRED'
+    }
+    $fileCases=[ordered]@{legacyAndBoundActualCalls=$meter.Calls;boundReadBytes=$meter.Reads;cloneReadBytes=$bad.Reads;
+        cloneBodyReads=0;cloneTailCloses=$bad.TailCalls;cloneRejected=$reason;actualBoundFileIdReturned=$actual -ceq $wanted}
+}finally{
+    foreach($file in $p){if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}
+    [IO.Directory]::Delete($temp,$false)
+}
+$bin=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_SUPERVISOR_CANDIDATE_V20.dll'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$bin.Write($assemblyBytes);$bin.Flush($true)}finally{$bin.Dispose()}
+$out=[ordered]@{schema='cc02-physical-probe-source-v1';candidateBytes=$assemblyBytes.Length;candidateSha=(Sha $assemblyBytes);
+    targetRuntime='.NET 9.0.10';candidateHasCliEntry=($null -ne $joined.EntryPoint);commandChars=$commandChars;
+    compilationWarningsOrErrors=$problems.Count;boundSource=$readback.targetObjectId;historicalDacl=$readback.targetSdSha;
+    fileCases=$fileCases;scopeDeclines=$declines;fourPhaseStarts=0;credentialReads=0;protectedWrites=0}
+$json=$out|ConvertTo-Json -Depth 6 -Compress
+$file=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_PROBE_PHYSICAL_SOURCE_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$file.Write($utf8.GetBytes($json+"`n"));$file.Flush($true)}finally{$file.Dispose()}
+$json

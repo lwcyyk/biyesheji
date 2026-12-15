@@ -1,0 +1,130 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text.Json;
+using System.Threading.Tasks;
+
+internal static class CC02ProcessExitPinFixture
+{
+    const int PinCount = 8;
+    static readonly TimeSpan Limit = TimeSpan.FromSeconds(5);
+    static FileStream[] exitOwned;
+
+    sealed record ChildReport(int ExplicitPinCloses, bool AwaitingExit, int PinCount);
+
+    static void Require(bool condition, string issue)
+    {
+        if (!condition) throw new InvalidOperationException(issue);
+    }
+
+    static int Child(string[] args)
+    {
+        bool explicitClose = args[1] == "explicit";
+        int exit = int.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture);
+        var pins = new FileStream[PinCount];
+        for (int i = 0; i < pins.Length; i++)
+            pins[i] = new FileStream(args[3 + i], FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+        if (!explicitClose) exitOwned = pins;
+        Console.WriteLine("READY");
+        Require(Console.ReadLine() == "REPORT", "REPORT_LANE");
+        int closes = 0;
+        if (explicitClose) {
+            foreach (var pin in pins) { pin.Dispose(); closes++; }
+        }
+        Console.WriteLine(JsonSerializer.Serialize(new ChildReport(closes, !explicitClose, pins.Length)));
+        Require(Console.ReadLine() == "EXIT", "EXIT_LANE");
+        GC.KeepAlive(exitOwned);
+        return exit;
+    }
+
+    static int WriteOpens(string[] files, bool expectSharingDenial)
+    {
+        int observed = 0;
+        foreach (string path in files) {
+            try {
+                using var probe = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 1);
+                Require(!expectSharingDenial, "SOURCE_PIN_DID_NOT_DENY_WRITER");
+                observed++;
+            } catch (IOException error) when (expectSharingDenial && (error.HResult & 0xffff) == 32) {
+                observed++;
+            }
+        }
+        return observed;
+    }
+
+    static object Case(string interpreter, string config, string name, int expectedExit, string[] paths, FileStream[] originals)
+    {
+        var info = new ProcessStartInfo(interpreter) { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (string arg in new[] { "exec", "--runtimeconfig", config, typeof(CC02ProcessExitPinFixture).Assembly.Location,
+            "child", name, expectedExit.ToString() }) info.ArgumentList.Add(arg);
+        foreach (string path in paths) info.ArgumentList.Add(path);
+        using var child = Process.Start(info);
+        var original = child.SafeHandle;
+        var stderr = child.StandardError.ReadToEndAsync();
+        int pid = child.Id;
+        long created = child.StartTime.ToFileTimeUtc();
+        try {
+            Require(child.StandardOutput.ReadLineAsync().WaitAsync(Limit).GetAwaiter().GetResult() == "READY", "CHILD_READY");
+            int readyDenials = WriteOpens(paths, true);
+            child.StandardInput.WriteLine("REPORT");
+            string line = child.StandardOutput.ReadLineAsync().WaitAsync(Limit).GetAwaiter().GetResult();
+            var report = JsonSerializer.Deserialize<ChildReport>(line);
+            bool implicitClose = name == "exit-owned";
+            Require(report != null && report.AwaitingExit == implicitClose && report.ExplicitPinCloses == (implicitClose ? 0 : 8)
+                && report.PinCount == 8 && !child.HasExited, "PRE_TERMINAL_REPORT");
+            int afterReport = WriteOpens(paths, implicitClose);
+            child.StandardInput.WriteLine("EXIT");
+            child.StandardInput.Close();
+            string tail = child.StandardOutput.ReadToEndAsync().WaitAsync(Limit).GetAwaiter().GetResult();
+            Require(child.WaitForExit(5000) && child.ExitCode == expectedExit && ReferenceEquals(child.SafeHandle, original),
+                "ORIGINAL_PROCESS_TERMINAL");
+            string errors = stderr.WaitAsync(Limit).GetAwaiter().GetResult();
+            Require(tail.Length == 0 && errors.Length == 0, "UNEXPECTED_OUTPUT");
+            int afterExit = WriteOpens(paths, false);
+            for (int i = 0; i < originals.Length; i++) {
+                originals[i].Position = 0;
+                Require(originals[i].ReadByte() == 65 + i && originals[i].ReadByte() == -1, "SOURCE_BYTES_CHANGED");
+            }
+            return new { name, pid, created = created.ToString(), exit = child.ExitCode, report.ExplicitPinCloses,
+                readyDenials, afterReport, deniedAfterReport = implicitClose, afterExit, stdoutEof = true, stderrEof = true,
+                originalHandleTerminal = true, sourceBytesUnchanged = true };
+        } finally {
+            if (!child.HasExited) {
+                child.StandardInput.Close();
+                Require(child.WaitForExit(5000), "FIXTURE_CHILD_RETAINED");
+            }
+        }
+    }
+
+    public static int Main(string[] args)
+    {
+        if (args.Length == 3 + PinCount && args[0] == "child") return Child(args);
+        if (args.Length != 3 || args[0] != "parent") return 2;
+        string prefix = Path.Combine(Path.GetTempPath(), "cc02-pin-disposition-" + Guid.NewGuid().ToString("N"));
+        var paths = new string[PinCount];
+        var live = new List<FileStream>(PinCount);
+        object[] rows;
+        try {
+            for (int i = 0; i < PinCount; i++) {
+                string path = prefix + "-" + i + ".tmp";
+                using (var created = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1))
+                    created.WriteByte((byte)(65 + i));
+                paths[i] = path;
+                live.Add(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1));
+            }
+            var originals = live.ToArray();
+            rows = new[] { Case(args[1], args[2], "explicit", 0, paths, originals),
+                Case(args[1], args[2], "exit-owned", 0, paths, originals), Case(args[1], args[2], "exit-owned", 23, paths, originals) };
+        } finally {
+            foreach (var pin in live) pin.Dispose();
+            foreach (string path in paths) if (path != null) File.Delete(path);
+        }
+        foreach (string path in paths) Require(!File.Exists(path), "FIXTURE_SOURCE_DISPOSITION");
+        Console.WriteLine(JsonSerializer.Serialize(new { schema = "cc02-exit-pin-public-actual-v1", rows,
+            fixtureOwnedAndRemoved = true, formalFourPhaseStarts = 0, remainingFormalFourPhaseRuns = 1,
+            productionMainInvoked = false, credentialReads = 0, protectedWrites = 0 }));
+        return 0;
+    }
+}

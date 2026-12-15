@@ -1,0 +1,206 @@
+$ErrorActionPreference='Stop'
+$recordPath=[IO.Path]::GetFullPath('CC02_FOUR_PHASE_SCOPE_ON_CAPTURE_LANE_ACTUAL_V1.json')
+if([IO.File]::Exists($recordPath)){throw 'PUBLIC_PIPE_FIXTURE_ALREADY_RECORDED'}
+$native=@'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02PublicScopeLane
+{
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetNamedPipeServerProcessId(SafePipeHandle file, out uint pid);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetNamedPipeClientProcessId(SafePipeHandle file, out uint pid);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool SetStdHandle(int kind, IntPtr file);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern IntPtr GetStdHandle(int kind);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool WriteFile(IntPtr file, byte[] bytes, uint count, out uint wrote, IntPtr overlap);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern uint GetProcessId(SafeProcessHandle process);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern uint WaitForSingleObject(SafeProcessHandle process, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool GetProcessTimes(SafeProcessHandle process, out long birth, out long terminal, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint result);
+    [DllImport("advapi32.dll", SetLastError=true)]
+    static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeFileHandle token);
+
+    public static byte[] Scope()
+    {
+        var bytes = new byte[48];
+        for (int i = 0; i < bytes.Length; i++) bytes[i] = (byte)(19 + 101*i);
+        return bytes;
+    }
+    public static uint Client(SafePipeHandle file)
+    {
+        uint result;
+        if (!GetNamedPipeClientProcessId(file, out result))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return result;
+    }
+    public static string User(SafeProcessHandle process)
+    {
+        SafeFileHandle token;
+        if (!OpenProcessToken(process, 8, out token)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        using (token)
+        using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
+            return identity.User.Value;
+    }
+    static bool WriteStd(int descriptor, SafePipeHandle endpoint, byte[] message)
+    {
+        IntPtr raw = endpoint.DangerousGetHandle();
+        if (!SetStdHandle(descriptor, raw) || GetStdHandle(descriptor) != raw) return false;
+        uint done;
+        return WriteFile(raw, message, (uint)message.Length, out done, IntPtr.Zero) && done == message.Length;
+    }
+    public static int Receive(string name, uint expected)
+    {
+        using (var output = new NamedPipeClientStream(".", name+"-o", PipeDirection.InOut))
+        using (var errors = new NamedPipeClientStream(".", name+"-e", PipeDirection.Out))
+        {
+            output.Connect(6000);
+            errors.Connect(6000);
+            uint mainPeer, errorPeer;
+            if (!GetNamedPipeServerProcessId(output.SafePipeHandle, out mainPeer) ||
+                !GetNamedPipeServerProcessId(errors.SafePipeHandle, out errorPeer) ||
+                mainPeer != expected || errorPeer != expected) return 25;
+            var got = new byte[48];
+            if (output.Read(got, 0, got.Length) != got.Length) return 22;
+            byte[] expectedScope = Scope();
+            for (int i = 0; i < got.Length; i++) if (got[i] != expectedScope[i]) return 23;
+            if (!WriteStd(-11, output.SafePipeHandle, new byte[]{0x52, 0, 0xff, 10, 48}) ||
+                !WriteStd(-12, errors.SafePipeHandle, new byte[]{0x45, 0, 0xfe, 10})) return 26;
+            return 0;
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $native -CompilerOptions '/langversion:5'
+$lf=[string][char]10
+$childCode='$ErrorActionPreference=''Stop'';$ProgressPreference=''SilentlyContinue'';'+$lf+'Add-Type -TypeDefinition @'+[char]39+$lf+$native+$lf+[char]39+'@'+$lf+
+    'exit [CC02PublicScopeLane]::Receive($env:CC02_PUBLIC_PIPE,[uint32]$env:CC02_PUBLIC_SERVER)'
+$idleCode='[Console]::WriteLine(''IDLE'');$null=[Console]::ReadLine();exit 0'
+$exe='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+function Start-Local([string]$body,[string]$name) {
+    $psi=[Diagnostics.ProcessStartInfo]::new($exe)
+    $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+    $psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true;$psi.RedirectStandardInput=$true
+    $psi.Environment['CC02_PUBLIC_PIPE']=$name
+    $psi.Environment['CC02_PUBLIC_SERVER']=[string]$PID
+    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
+    foreach($arg in '-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$encoded){$psi.ArgumentList.Add($arg)}
+    return [Diagnostics.Process]::Start($psi)
+}
+function Birth($processHandle) {
+    [long]$begin=0;[long]$end=0;[long]$kernel=0;[long]$user=0
+    if(-not [CC02PublicScopeLane]::GetProcessTimes($processHandle,[ref]$begin,[ref]$end,[ref]$kernel,[ref]$user) -or $begin -le 0){throw 'PROCESS_TIMES'}
+    [ordered]@{birth=[string]$begin;exitTime=[string]$end}
+}
+function End($processHandle,$expectedBirth) {
+    if([CC02PublicScopeLane]::WaitForSingleObject($processHandle,9000) -ne 0){throw 'ORIGINAL_WAIT_UNKNOWN'}
+    $times=Birth $processHandle
+    [uint32]$exit=0
+    if($times.birth -cne $expectedBirth -or [long]$times.exitTime -lt [long]$times.birth -or
+       -not [CC02PublicScopeLane]::GetExitCodeProcess($processHandle,[ref]$exit)){throw 'EXIT_IDENTITY'}
+    [ordered]@{exit=$exit;physical=$times}
+}
+function Drain($stream) {
+    $buf=[byte[]]::new(1024)
+    $got=0
+    while($got -lt $buf.Length){
+        $read=$stream.ReadAsync($buf,$got,$buf.Length-$got)
+        if(-not $read.Wait(2500)){throw 'RAW_DRAIN_UNKNOWN'}
+        if($read.Result -eq 0){return [ordered]@{bytes=$got;eof=$true;raw=[Convert]::ToHexString($buf,0,$got)}}
+        $got+=$read.Result
+    }
+    throw 'RAW_DRAIN_WIDTH'
+}
+$rows=[Collections.Generic.List[object]]::new()
+foreach($mode in 'selected','same-sid-other-pid'){
+    $name='cc02-public-lane-'+[Guid]::NewGuid().ToString('N')
+    $row=[ordered]@{mode=$mode;childStarts=0;scopeWrites=0;scopeBytes=0;namedPipes=2;issue=$null;pass=$false}
+    $main=$null;$errs=$null;$target=$null;$peer=$null;$captured=$null;$th=$null;$ph=$null
+    $targetEnd=$false;$peerEnd=$false
+    try{
+        $options=[IO.Pipes.PipeOptions]::Asynchronous -bor [IO.Pipes.PipeOptions]::CurrentUserOnly
+        $main=[IO.Pipes.NamedPipeServerStream]::new($name+'-o',[IO.Pipes.PipeDirection]::InOut,1,[IO.Pipes.PipeTransmissionMode]::Byte,$options,128,128)
+        $errs=[IO.Pipes.NamedPipeServerStream]::new($name+'-e',[IO.Pipes.PipeDirection]::In,1,[IO.Pipes.PipeTransmissionMode]::Byte,$options,128,128)
+        if($mode -eq 'same-sid-other-pid'){
+            $target=Start-Local $idleCode $name
+            $row.childStarts++
+            $th=$target.SafeHandle
+            $boot=Birth $th
+            $row.intendedBirth=$boot.birth
+            $ready=$target.StandardOutput.ReadLineAsync()
+            if(-not $ready.Wait(6000) -or $ready.Result -cne 'IDLE'){throw 'OTHER_EXPECTED_PROCESS_NOT_BOUND'}
+        }
+        $one=$main.WaitForConnectionAsync()
+        $two=$errs.WaitForConnectionAsync()
+        $peer=Start-Local $childCode $name
+        $row.childStarts++
+        $ph=$peer.SafeHandle
+        $actual=Birth $ph
+        $row.peerBirth=$actual.birth
+        if($mode -eq 'selected'){$th=$ph;$row.intendedBirth=$actual.birth}
+        if(-not $one.Wait(7500) -or -not $two.Wait(7500)){throw 'PIPE_CONNECT_UNKNOWN'}
+        $row.expectedPid=[CC02PublicScopeLane]::GetProcessId($th)
+        $row.peerPid=[CC02PublicScopeLane]::GetProcessId($ph)
+        $row.stdoutClient=[CC02PublicScopeLane]::Client($main.SafePipeHandle)
+        $row.stderrClient=[CC02PublicScopeLane]::Client($errs.SafePipeHandle)
+        $row.sameActualSid=[CC02PublicScopeLane]::User($th) -ceq [CC02PublicScopeLane]::User($ph)
+        $row.expectedStillLive=[CC02PublicScopeLane]::WaitForSingleObject($th,0) -eq 258
+        $row.kernelPeerMatchesExpected=$row.stdoutClient -eq $row.expectedPid -and $row.stderrClient -eq $row.expectedPid
+        if($row.kernelPeerMatchesExpected){
+            $len=[CC02PublicScopeLane]::Scope()
+            $row.scopeWrites++;$row.scopeBytes=$len.Length
+            $main.Write($len,0,$len.Length)
+            $row.namedOut=Drain $main
+            $row.namedErr=Drain $errs
+        }else{
+            $main.Dispose();$errs.Dispose()
+            $main=$null;$errs=$null
+        }
+        $row.peerExit=End $ph $actual.birth
+        $peerEnd=$true
+        $row.preBindStdout=Drain $peer.StandardOutput.BaseStream
+        $row.preBindStderr=Drain $peer.StandardError.BaseStream
+        if($null -ne $target){
+            $target.StandardInput.WriteLine('STOP')
+            $target.StandardInput.Close()
+            $row.intendedExit=End $th $row.intendedBirth
+            $targetEnd=$true
+        }
+        if($mode -eq 'selected'){
+            $row.pass=$row.kernelPeerMatchesExpected -and $row.peerExit.exit -eq 0 -and $row.scopeWrites -eq 1 -and
+              $row.sameActualSid -and $row.namedOut.eof -and $row.namedErr.eof -and $row.namedOut.raw -ceq '5200FF0A30' -and
+              $row.namedErr.raw -ceq '4500FE0A' -and $row.preBindStdout.bytes -eq 0 -and $row.preBindStderr.bytes -eq 0
+        }else{
+            $row.pass=-not $row.kernelPeerMatchesExpected -and $row.sameActualSid -and $row.expectedStillLive -and
+              $row.stdoutClient -eq $row.peerPid -and $row.stderrClient -eq $row.peerPid -and $row.scopeBytes -eq 0 -and
+              $row.peerExit.exit -ne 0 -and $row.intendedExit.exit -eq 0
+        }
+    }catch{$row.issue=$_.Exception.GetBaseException().Message}
+    finally{
+        if($null -ne $main){$main.Dispose()}
+        if($null -ne $errs){$errs.Dispose()}
+        if($null -ne $peer){$peer.StandardInput.Close();if($peerEnd){$peer.Dispose()}}
+        if($null -ne $target){$target.StandardInput.Close();if($targetEnd){$target.Dispose()}}
+    }
+    $rows.Add($row)
+    if(-not $row.pass){break}
+}
+$record=[ordered]@{schema='cc02-public-scope-on-capture-v1';actualFourPhaseStarts=0;credentialReads=0;protectedWrites=0;
+    rows=$rows;pass=$rows.Count -eq 2 -and $rows[0].pass -and $rows[1].pass}
+$j=$record|ConvertTo-Json -Depth 15 -Compress
+$data=[Text.UTF8Encoding]::new($false).GetBytes($j+$lf)
+$f=[IO.FileStream]::new($recordPath,[IO.FileMode]::CreateNew)
+try{$f.Write($data,0,$data.Length);$f.Flush($true)}finally{$f.Dispose()}
+$j

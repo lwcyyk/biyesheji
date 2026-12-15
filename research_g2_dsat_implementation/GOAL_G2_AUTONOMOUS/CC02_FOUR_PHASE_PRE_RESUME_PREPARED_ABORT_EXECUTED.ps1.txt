@@ -1,0 +1,141 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$encoding=[Text.UTF8Encoding]::new($false,$true)
+$baseline=Join-Path $root 'CC02_FOUR_PHASE_BOUNDED_LATE_SETTLEMENT_EXECUTED.ps1.txt'
+$sha='b8c5bc6434323216e25ea2588133de2de2e4480e2d3cdf25dea17db0390be7a9'
+if((Get-FileHash -LiteralPath $baseline).Hash.ToLowerInvariant() -cne $sha){throw 'Public fixture baseline binding'}
+$previous=[IO.File]::ReadAllText($baseline,$encoding)
+$cut=$previous.IndexOf('$comparison=Build-Comparison')
+if($cut -le 0){throw 'Public fixture measurement boundary'}
+$setup=$previous.Substring(0,$cut)
+$setup=$setup.Replace("'CC02_FOUR_PHASE_OUTER_INHERITED_LANES_V7.cs.txt'","'CC02_FOUR_PHASE_OUTER_INHERITED_LANES_V8.cs.txt'").
+    Replace("'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V5.cs.txt')","'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V6.cs.txt')."+[char]10+
+    "        Replace('CC02_FOUR_PHASE_OUTER_BOOT_WINDOW_V5.cs.txt','CC02_FOUR_PHASE_OUTER_BOOT_WINDOW_V6.cs.txt')").
+    Replace('CC02FourPhaseOuterSettlementCandidateV6','CC02FourPhaseOuterPreparedStopCandidateV7').
+    Replace("'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V5.cs.txt')}).Count -ne 4",
+        "'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V6.cs.txt','CC02_FOUR_PHASE_OUTER_BOOT_WINDOW_V6.cs.txt')}).Count -ne 5")
+. ([ScriptBlock]::Create($setup))
+
+$fixtureCode=Replace-One $fixtureCode '            resumed=true;stage.Resume(Meter());' @'
+            resumed=true;stage.Resume(Meter());
+            long resumedAt=Stopwatch.GetTimestamp();
+            var afterResume=await lanes.StopPreparedAsync(resumedAt+Stopwatch.Frequency,
+                resumedAt+2*Stopwatch.Frequency).ConfigureAwait(false);
+            Need(!afterResume.Released&&afterResume.StopCalls==0&&afterResume.CloseCalls==0&&
+                afterResume.Issue=="OUTER_PREPARED_STOP_UNAVAILABLE","FIXTURE_STOP_AFTER_RESUME");
+'@
+$fixtureCode=Replace-One $fixtureCode 'pendingOwnership,lateSettled,unchanged,earlyReapCalls' 'pendingOwnership,lateSettled,unchanged,afterResumeStopCalls=afterResume.StopCalls,earlyReapCalls'
+$fixtureCode=Replace-One $fixtureCode '    public static async Task<int> Main(string[] args)' @'
+    static async Task<object> ExercisePreparedStop(string dll,string bootPath,string binderPath)
+    {
+        const string dotnet=@"C:\Program Files\dotnet\dotnet.exe";
+        var window=CC02FourPhaseRunWindowV1.Capture();
+        string root=Path.Combine(Path.GetTempPath(),"cc02-public-prepared-stop-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        string leaf=Path.Combine(root,"after.json");
+        CC02OuterSupervisorCreationV1.Created created=null;
+        CC02OuterBootWindowV4 boot=null;
+        FileStream original=null;
+        bool knownTerminated=false;
+        try{
+            var security=new Security{Size=Marshal.SizeOf<Security>()};
+            using var directory=CreateFileW(root,0x00120082,3,ref security,3,0x02200000,IntPtr.Zero);
+            Win(!directory.IsInvalid);
+            using var who=System.Security.Principal.WindowsIdentity.GetCurrent();
+            var acl=new System.Security.AccessControl.RawSecurityDescriptor("D:P(A;;FA;;;SY)(A;;FA;;;"+who.User.Value+")");
+            var descriptor=new byte[acl.BinaryLength];acl.GetBinaryForm(descriptor,0);
+            var master=CC02ArmedSourceEnvelopeV4.FreshMaster.CreateRelative(new CC02ProtectedMasterProviderV1.Meter(Deadline()),
+                directory.DangerousGetHandle(),descriptor,out var unknownMaster);
+            Need(unknownMaster==null,"FIXTURE_STOP_MASTER_UNKNOWN");
+            var lanes=new CC02OuterInheritedLanesV1();
+            lanes.OpenProtected(Meter());
+            string command="\""+dotnet+"\" \""+dll+"\" child "+Environment.ProcessId+" small";
+            created=lanes.Launch(Meter(),command,Path.GetDirectoryName(dll),master);
+            boot=lanes.BindBoot(Meter(),master,Deadline(),window);
+            var target=lanes.OriginalTarget;
+            var owned=MakeOwned(bootPath,binderPath,window,3094,out _,out var scope,out var proof);
+            await boot.StageAsync(owned).ConfigureAwait(false);
+            original=boot.OriginalMaster;
+            lanes.PrepareTerminal(CC02OuterTerminalWitnessV6.OuterEpoch.Capture(Meter()),scope,proof);
+            var expired=new CC02ArmedSourceEnvelopeV4.Meter(Stopwatch.GetTimestamp()-1);
+            bool resumeRejected=false;
+            try{boot.Resume(expired);}
+            catch(InvalidDataException e) when(e.Message=="SOURCE_ARM_DEADLINE"){resumeRejected=true;}
+            Need(resumeRejected&&expired.Operations==0,"FIXTURE_PRE_NATIVE_RESUME_REJECTION");
+            long now=Stopwatch.GetTimestamp();
+            var wrongTime=await lanes.StopPreparedAsync(now-1,now+Stopwatch.Frequency).ConfigureAwait(false);
+            Need(!wrongTime.Released&&wrongTime.StopCalls==0&&wrongTime.CloseCalls==0&&
+                wrongTime.Issue=="OUTER_PREPARED_STOP_WINDOW"&&WaitForSingleObject(created.Process,0)==258,
+                "FIXTURE_EXPIRED_PREPARED_STOP");
+            var stopped=await lanes.StopPreparedAsync(now+4*Stopwatch.Frequency,now+8*Stopwatch.Frequency).ConfigureAwait(false);
+            knownTerminated=stopped.Sealed?.Terminal==true;
+            Need(stopped.Released&&stopped.StopCalls==2&&stopped.CloseCalls==4&&
+                stopped.Sealed.Confirmed&&knownTerminated&&stopped.Sealed.OriginalExit==254&&
+                stopped.Sealed.ActualCoreCalls==8&&stopped.Sealed.ActualCoreWriteRequests==256&&
+                stopped.Sealed.ActualCoreReadRequests==884&&!stopped.Sealed.EvidenceReady&&
+                created.Process.IsClosed&&created.Thread.IsClosed,"FIXTURE_PREPARED_STOP_REAL_RESULT");
+
+            var prefix=new byte[CC02OuterTerminalWitnessV6.RecordBytes];
+            Need(RandomAccess.Read(original.SafeFileHandle,prefix,CC02ArmedSourceEnvelopeV4.OuterResultStart)==prefix.Length&&
+                prefix.AsSpan(0,8).SequenceEqual("CC02ORC3"u8)&&BitConverter.ToInt32(prefix,12)==1&&
+                BitConverter.ToInt32(prefix,16)==9&&BitConverter.ToInt32(prefix,20)==created.Pid&&
+                BitConverter.ToUInt32(prefix,24)==254&&BitConverter.ToInt64(prefix,32)==target.Created&&
+                BitConverter.ToInt64(prefix,40)>=target.Created&&
+                SHA256.HashData(prefix.AsSpan(0,224)).AsSpan().SequenceEqual(prefix.AsSpan(224))&&
+                Hex(SHA256.HashData(prefix))==stopped.Sealed.ReceiptSha,"FIXTURE_PREPARED_STOP_DURABLE_RECEIPT");
+
+            var duplicate=await lanes.StopPreparedAsync(now+4*Stopwatch.Frequency,now+8*Stopwatch.Frequency).ConfigureAwait(false);
+            Need(!duplicate.Released&&duplicate.StopCalls==0&&duplicate.CloseCalls==0,
+                "FIXTURE_PREPARED_STOP_DUPLICATE");
+            var resumeAfter=Meter();
+            bool resumeAfterStoppedDenied=false;
+            try{boot.Resume(resumeAfter);}
+            catch(InvalidOperationException e) when(e.Message=="OUTER_BOOT_RELEASE_BEFORE_RESUME"){resumeAfterStoppedDenied=true;}
+            Need(resumeAfterStoppedDenied&&resumeAfter.Operations==0,"FIXTURE_RESUME_AFTER_STOP");
+
+            return new{pid=created.Pid,birth=target.Created.ToString(),requestBeforeNative=expired.Operations,
+                expiredStopCalls=wrongTime.StopCalls,stopCalls=stopped.StopCalls,closeCalls=stopped.CloseCalls,
+                sealCalls=stopped.Sealed.ActualCoreCalls,sealReads=stopped.Sealed.ActualCoreReadRequests,
+                sealWrites=stopped.Sealed.ActualCoreWriteRequests,actualExit=stopped.Sealed.OriginalExit,
+                originalTerminal=true,receiptSha=stopped.Sealed.ReceiptSha,stdoutEof=false,stderrEof=false,
+                originalMasterHeldForIndependentReadBack=true,duplicateStopCalls=duplicate.StopCalls,
+                resumeAfterStopCalls=resumeAfter.Operations,businessPass=false};
+        }finally{
+            if(created!=null&&!knownTerminated&&!created.Process.IsClosed&&WaitForSingleObject(created.Process,0)==258){
+                TerminateProcess(created.Process,89);
+                knownTerminated=WaitForSingleObject(created.Process,5000)==0;
+            }
+            if(created==null||knownTerminated){
+                created?.Thread.Dispose();created?.Process.Dispose();(original??boot?.OriginalMaster)?.Dispose();
+                if(File.Exists(leaf))File.Delete(leaf);
+                Directory.Delete(root,false);
+            }else{
+                pendingFixture=created.Process;
+                GC.KeepAlive(created.Thread);GC.KeepAlive(original);
+            }
+        }
+    }
+    
+    public static async Task<int> Main(string[] args)
+'@
+$fixtureCode=Replace-One $fixtureCode '        byte[] evidence=JsonSerializer.SerializeToUtf8Bytes(new{row,late,unsettled,elevated=false,parentPid' @'
+        var preparedStop=await ExercisePreparedStop(dll,args[1],args[2]).ConfigureAwait(false);
+        byte[] evidence=JsonSerializer.SerializeToUtf8Bytes(new{row,late,unsettled,preparedStop,elevated=false,parentPid
+'@
+$comparison=Build-Comparison 'CC02PreparedStopComparison' $names 2
+$row=Measure-ReapFixture 'V7' $comparison
+if($row.preparedStop.actualExit -ne 254 -or $row.preparedStop.stopCalls -ne 2 -or
+    $row.preparedStop.closeCalls -ne 4 -or $row.preparedStop.sealCalls -ne 8 -or
+    $row.late.afterResumeStopCalls -ne 0 -or !$row.publicTemporaryRemoved -or !$row.parentBothEof){
+    throw 'Prepared stop matrix'
+}
+$name='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V7.dll'
+Write-New (Join-Path $root $name) $candidate
+$result=[ordered]@{schema='cc02-outer-pre-resume-prepared-abort-v1';recordedAt=(Get-Date).ToString('o');cases=$row;
+    candidate=$name;candidateBytes=$candidate.Length;candidateSha256=(Sha $candidate);
+    candidateMvid=$assembly.ManifestModule.ModuleVersionId.ToString('D');linkedSources=$names;
+    provenFixtureTailCalls=14;formalMasterAndPinReleasesUpper=5;branchLocalTailCallsUpper=19;
+    formalStarts=0;protectedWrites=0;credentialReads=0;formalAdmission='INCOMPLETE'}
+Write-New (Join-Path $root 'CC02_FOUR_PHASE_PRE_RESUME_PREPARED_ABORT_ACTUAL_V1.json') (
+    $utf8.GetBytes(($result|ConvertTo-Json -Depth 13 -Compress)+[char]10))
+$result|ConvertTo-Json -Depth 13 -Compress

@@ -1,0 +1,43 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+$prior=Get-Content -Raw -LiteralPath 'CC02_FOUR_PHASE_HOSTED_RUNNER_DEPENDENCY_ROOT_ACTUAL_V1.json'|ConvertFrom-Json -AsHashtable
+$engine=Join-Path $prior.installedPackage.installLocation 'dependencies\native\powershell'
+$source=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_OFFLINE_INDIVIDUAL_RUNTIME_TRUST_EXECUTED.ps1.txt'),$enc)
+$begin=$source.IndexOf('Add-Type -TypeDefinition');$end=$source.IndexOf('$old=Read-Json ')
+if($begin -lt 0 -or $end -le $begin){throw 'Native trust helper scope'}
+. ([ScriptBlock]::Create($source.Substring($begin,$end-$begin)))
+$files=@(foreach($name in @('Microsoft.PowerShell.Management','Microsoft.PowerShell.Utility')){
+    $leaf=Join-Path $engine ('Modules\'+$name+'\'+$name+'.psd1')
+    $f=[IO.FileStream]::new($leaf,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try{
+        if($f.Length -le 0 -or $f.Length -gt 32768){throw 'Manifest source bound'}
+        $id=[CC02OfflineFileTrust]::OriginalIdentity($f.SafeFileHandle,$leaf)
+        $raw=[byte[]]::new([int]$f.Length+1)
+        $n=$f.Read($raw,0,$raw.Length)
+        if($n -ne $f.Length){throw 'Manifest exact EOF'}
+        $algorithm=[Security.Cryptography.SHA256]::Create()
+        try{$sha=[Convert]::ToHexString($algorithm.ComputeHash($raw,0,$n)).ToLowerInvariant()}
+        finally{$algorithm.Dispose()}
+        $f.Position=0
+        $native=[CC02OfflineFileTrust]::VerifyFromCache($f.SafeFileHandle,$leaf)
+        $t=$null;$e=$null
+        $ast=[Management.Automation.Language.Parser]::ParseInput($enc.GetString($raw,0,$n).TrimStart([char]0xfeff),[ref]$t,[ref]$e)
+        if($e.Count){throw 'Static manifest parse'}
+        $map=$ast.Find({param($v) $v -is [Management.Automation.Language.HashtableAst]},$false).SafeGetValue()
+        $deps=[ordered]@{}
+        foreach($key in @('RootModule','ModuleToProcess','NestedModules','RequiredModules','RequiredAssemblies','ScriptsToProcess',
+            'TypesToProcess','FormatsToProcess')){
+            if($map.ContainsKey($key)){$deps[$key]=$map[$key]}
+        }
+        [ordered]@{module=$name;path=$leaf;bytes=$n;fileId=$id;sha256=$sha;hresult=$native[0];providerClose=$native[1];
+            staticNamedDependencies=$deps}
+    }finally{$f.Dispose()}
+})
+$out=[ordered]@{schema='cc02-runtime-offline-module-manifest-trust-v1';recordedAt=(Get-Date).ToString('o');
+    files=$files;staticOnly=$true;urlRetrieval='cache-only';formalStarts=0;credentialReads=0;protectedWrites=0}
+$json=$out|ConvertTo-Json -Depth 12 -Compress
+$path=Join-Path $root 'CC02_FOUR_PHASE_OFFLINE_MODULE_MANIFESTS_ACTUAL_V1.json'
+$f=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$b=$enc.GetBytes($json+[char]10);$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+$json

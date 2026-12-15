@@ -1,0 +1,218 @@
+$ErrorActionPreference='Stop'
+$place=(Get-Location).ProviderPath
+$read={param($name) [IO.File]::ReadAllBytes((Join-Path $place $name))}
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function Sha([byte[]]$bytes) {[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()}
+$envelope=$utf8.GetString((& $read 'CC02_FOUR_PHASE_JOURNAL_SOURCE_ENVELOPE_V1.cs.txt'))
+$receiver=$utf8.GetString((& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V18.ps1'))
+$template=$utf8.GetString((& $read 'CC02_FOUR_PHASE_SHORT_SOURCE_BOOTSTRAP_V5.ps1.txt'))
+$binder=& $read 'CC02_FOUR_PHASE_SHORT_SOURCE_BINDER_V3.dll'
+$native=& $read 'CC02_RUNNER_V24_NATIVE.dll'
+$runner=& $read 'CC02_SYNTHETIC_SLOT_RUNNER_V27.ps1'
+$scope=$utf8.GetBytes('{"mode":"existing-control-fixture","combinedProofComplete":false}')
+$binderSha='0103223ee4465b93803fbd6d233d8c523501b1ddc7e34ae5f22dd9d5b4fcde7b'
+if ((Sha $binder) -cne $binderSha -or (Sha $native) -cne 'd792513aace6f3429e30566e2189ad3ece8f6986cf1843b48dc89b4d189913c5') {
+    throw 'FIXTURE_EXACT_BUILD'
+}
+$scopeSha=Sha $scope
+$runnerSha=Sha $runner
+if($runnerSha -cne '5c0d7dec513dfa1dc1751b2e70c05ba5c9a94767264963fed9f56cf156607af4' -or
+    (Sha ($utf8.GetBytes($template))) -cne '0aac09d86526026036cb16ed62977a9a1a2f72d808fc5f862baa981b43c136f3'){
+    throw 'HOSTED_CURRENT_BOOT_AND_RUNNER_SOURCE'
+}
+$build=Get-Content -LiteralPath (Join-Path $place 'CC02_FOUR_PHASE_HOSTED_SHORT_BOOT_BUILD_V1.json') -Raw|ConvertFrom-Json -AsHashtable
+$assets=[Collections.Generic.List[string]]::new()
+$assetPins=[Collections.Generic.List[IO.FileStream]]::new()
+$nativeSha=Sha $native
+$rcv=[regex]::Match($receiver,'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(-not $rcv){throw 'FIXTURE_RECEIVER_SOURCE'}
+$classAt=$rcv.IndexOf('internal sealed class CC02SealIoCustodyV1',[StringComparison]::Ordinal)
+$envAt=$envelope.IndexOf('internal static class CC02JournalSourceEnvelopeV1',[StringComparison]::Ordinal)
+$imports=(($rcv.Substring(0,$classAt)+$envelope.Substring(0,$envAt)) -split '\r?\n' | Where-Object {$_ -match '^using '} | Sort-Object -Unique) -join "`n"
+$fixture=@'
+public static class CC02ControlBootPublic
+{
+    const System.Reflection.BindingFlags StaticPrivate=System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.NonPublic;
+    static readonly Type Receiver=typeof(CC02RunReceiverV18);
+    static readonly Type MeterType=Receiver.GetNestedType("Meter",System.Reflection.BindingFlags.NonPublic);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe,out uint pid);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int kind,[Out] byte[] bytes,int size);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern uint WaitForSingleObject(SafeProcessHandle p,uint wait);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool GetProcessTimes(SafeProcessHandle p,out long born,out long end,out long kernel,out long user);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool GetExitCodeProcess(SafeProcessHandle p,out uint exit);
+    static void Need(bool ok,string why){if(!ok)throw new InvalidDataException(why);}
+    static void Win(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    public static byte[] Id(SafeFileHandle h){var id=new byte[24];Win(GetFileInformationByHandleEx(h,18,id,24));return id;}
+    public static byte[] Prepare(SafeFileHandle h,byte[] scope,byte[] runner,byte[] native)=>
+        CC02JournalSourceEnvelopeV1.Seed(new CC02JournalSourceEnvelopeV1.Meter(),h,new[]{scope,runner,native},
+            new[]{SHA256.HashData(scope),SHA256.HashData(runner),SHA256.HashData(native)});
+    static void Call(string name,params object[] values){
+        try{Receiver.GetMethod(name,StaticPrivate).Invoke(null,values);}
+        catch(System.Reflection.TargetInvocationException e) when(e.InnerException!=null){throw e.InnerException;}
+    }
+    public static SafePipeHandle CreateOrderedRaw(string name){
+        long time=Stopwatch.GetTimestamp()+10*Stopwatch.Frequency;
+        using var who=WindowsIdentity.GetCurrent();
+        var acl=new PipeSecurity();acl.SetAccessRuleProtection(true,false);
+        acl.AddAccessRule(new PipeAccessRule(who.User,PipeAccessRights.FullControl,AccessControlType.Allow));
+        return CC02RunReceiverV18.CreateRawPipe(new CC02RunReceiverV18.Meter(time,time),name,acl);
+    }
+    public static NamedPipeServerStream BindOrderedRaw(NamedPipeServerStream ctl,SafePipeHandle raw,int worker){
+        long time=Stopwatch.GetTimestamp()+10*Stopwatch.Frequency;
+        var meter=new CC02RunReceiverV18.Meter(time,time);
+        var result=CC02RunReceiverV18.ConnectWorkerChannels(meter,ctl,raw,worker,time);
+        Need(meter.Work==3,"ACTUAL_BOOT_RAW_FIRST_CONNECTION_COST");
+        return result;
+    }
+    public static int[] Send(SafeFileHandle master,SafeProcessHandle worker,int expectedPid,NamedPipeServerStream ctl,
+        NamedPipeServerStream raw,byte[] binder,string mode){
+
+        long stop=Stopwatch.GetTimestamp()+5*Stopwatch.Frequency;
+        var meter=Activator.CreateInstance(MeterType,new object[]{stop,stop});
+        using var window=new CancellationTokenSource(5000);
+        if(mode=="early-boundary" || mode=="overwide"){
+            var malformed=new byte[mode=="early-boundary"?4096:9225];
+            ctl.WriteAsync(malformed,0,malformed.Length,window.Token).GetAwaiter().GetResult();
+            return new[]{0,malformed.Length,0};
+        }
+        Call("ValidateBinder",binder);
+        using var originalWorker=new SafeFileHandle(worker.DangerousGetHandle(),false);
+        Call("SendBootstrap",meter,ctl,master,originalWorker,binder,stop);
+        int initial=(int)MeterType.GetField("Work").GetValue(meter);
+        int written=(int)MeterType.GetField("Written").GetValue(meter);
+        Need(initial==2&&written==9224,"BOOT_OPERATION_METER");
+        if(mode!="accepted")return new[]{initial,written,0};
+        var business=new byte[48];
+        int got=ctl.ReadAsync(business,0,business.Length,window.Token).GetAwaiter().GetResult();
+        Need(got==48&&ctl.IsMessageComplete&&BitConverter.ToInt32(business)==0x43325234&&BitConverter.ToInt32(business,4)==20&&
+            BitConverter.ToInt32(business,8)==1&&BitConverter.ToInt32(business,12)==6,"FIRST_REAL_PROTOCOL_FRAME");
+        byte[] id=Id(master);
+        CC02RunReceiverV18.ValidateInitialJournal(business,1,6,id);
+        long append=(long)Receiver.GetMethod("DuplicateJournal",StaticPrivate).Invoke(null,new object[]{meter,master,originalWorker,stop});
+        Call("Reply",meter,ctl,business,20,1,true,stop,id,append);
+        var sample=new byte[1];
+        Need(raw.ReadAsync(sample,0,1,window.Token).GetAwaiter().GetResult()==1&&sample[0]==91,"SAME_RAW_CHANNEL");
+        return new[]{initial,written,1};
+    }
+}
+'@
+Add-Type -TypeDefinition ($imports+"`n"+$rcv.Substring($classAt)+"`n"+$envelope.Substring($envAt)+"`n"+$fixture)
+$tail=@'
+$a=[Reflection.Assembly]::Load($picked.Native)
+$b=$a.GetType('CC02SyntheticRunner.Budget',$true)
+$t=$a.GetType('CC02SyntheticRunner.Native+Evidence',$true)
+$m=[Activator]::CreateInstance($b,54892,$false)
+$n=[Activator]::CreateInstance($b,54892,$false)
+$c=$picked.VerifyControl
+$p=[Activator]::CreateInstance($t,$m,$bootPipes[0],$bootPipes[1],$expectedSupervisor,$c)
+$old=[Activator]::CreateInstance($t,$n,$bootPipes[0],$bootPipes[1],$expectedSupervisor)
+$config=$t.GetMethod('ConfigureRunControl',[Reflection.BindingFlags]'Instance,NonPublic')
+$null=$config.Invoke($p,@($m));$null=$config.Invoke($old,@($n))
+$measured=$m.Calls;$bare=$n.Calls
+if($measured -ne 1 -or $bare -ne 3 -or $c.Invoke($bootPipes[1],$expectedSupervisor) -or $c.Invoke($bootPipes[0],$expectedSupervisor+1)){throw 'WRONG_REUSED_CONTROL'}
+$fields=@($c.Target.GetType().GetFields([Reflection.BindingFlags]'Instance,Public,NonPublic')|ForEach-Object FieldType)
+if($fields.Count -ne 2 -or $fields -notcontains [int] -or $fields -notcontains [IO.Pipes.NamedPipeClientStream]){throw 'CONTROL_PROOF_RETAINS_SOURCE'}
+$p.BindApprovedJournal('@@TEST_MASTER_ID@@')
+$j=$p.AcceptSharedJournal($m)
+$j.Dispose()
+$bootPipes[1].Write([byte[]]@(91),0,1)
+[Console]::WriteLine(([ordered]@{realCommandChars=[Environment]::CommandLine.Length;sourceCalls=$picked.SourceCalls;reuseCalls=$measured;plainCalls=$bare;retainedFields=$fields.Count;masterAccepted=$true;hostImage=[Environment]::ProcessPath;engineMvid=[Management.Automation.PowerShell].Assembly.ManifestModule.ModuleVersionId.ToString('D');managed=[Environment]::Version.ToString();productionRunnerInvoked=$false}|ConvertTo-Json -Compress))
+'@
+function Invoke-ControlComparison($master,[string]$manifest,[string]$id,[string]$name,[string]$expected) {
+    $evidence=[Guid]::NewGuid().ToString('N')
+    $buffer=if($name -eq 'overwide'){16384}else{48}
+    $ctl=[IO.Pipes.NamedPipeServerStream]::new("cc02-slot-$evidence-ctl",[IO.Pipes.PipeDirection]::InOut,1,
+        [IO.Pipes.PipeTransmissionMode]::Message,[IO.Pipes.PipeOptions]::Asynchronous,48,$buffer)
+    $nativeRaw=[CC02ControlBootPublic]::CreateOrderedRaw("cc02-slot-$evidence-raw")
+    $raw=$null
+    $process=$null
+    try {
+        $selectedPid=if($name -eq 'wrong-supervisor'){$PID+1}else{$PID}
+        $fields=[ordered]@{WORK_DEADLINE=([Diagnostics.Stopwatch]::GetTimestamp()+20*[Diagnostics.Stopwatch]::Frequency).ToString();
+            SUPERVISOR_PID=$selectedPid.ToString();WORKER_IMAGE=$assets[0];
+            EVIDENCE_ID=$evidence;FILE_ID=$id;CATALOG_SHA=$manifest;SCOPE_SHA=$scopeSha;RUNNER_SHA=$runnerSha;NATIVE_SHA=$nativeSha}
+        $body=$template
+        foreach($entry in $fields.GetEnumerator()){$body=$body.Replace('@@'+$entry.Key+'@@',$entry.Value)}
+        if($body.Contains('@@')){throw 'BOOT_FIELD_UNBOUND'}
+        $observe=$tail.Replace("@@TEST_MASTER_ID@@",$id)
+        $body="# CC02_LOCAL_BOOTSTRAP_FIXTURE_V1`ntry {`n"+$body+"`n"+$observe+"`n} catch {`n"+
+            '[Console]::Error.WriteLine($_.Exception.GetBaseException().Message); exit 23'+"`n} finally { if (`$null -ne `$bootPipes) { foreach (`$p in `$bootPipes) { `$p.Dispose() } }}"
+        $arg=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
+        $knownLength=$assets[0].Length+$assets[1].Length+$assets[2].Length+$arg.Length+12
+        if($knownLength -gt 16000){throw 'FIXTURE_COMMAND_LENGTH'}
+        $start=[Diagnostics.ProcessStartInfo]::new($assets[0])
+        foreach($item in @($assets[2],$assets[1],$arg)){$start.ArgumentList.Add($item)}
+        $start.Environment['PSModulePath']=Join-Path $PSHOME 'Modules'
+        $start.UseShellExecute=$false;$start.CreateNoWindow=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+        $process=[Diagnostics.Process]::Start($start)
+        $p=$process.SafeHandle;$birth=$end=$kernel=$user=0L
+        if(-not [CC02ControlBootPublic]::GetProcessTimes($p,[ref]$birth,[ref]$end,[ref]$kernel,[ref]$user) -or $end -ne 0){throw 'FIXTURE_BIRTH'}
+        $out=$process.StandardOutput.ReadToEndAsync();$err=$process.StandardError.ReadToEndAsync()
+        $raw=[CC02ControlBootPublic]::BindOrderedRaw($ctl,$nativeRaw,$process.Id)
+        $nativeRaw=$null
+        $counts=[CC02ControlBootPublic]::Send($master.SafeFileHandle,$p,$process.Id,$ctl,$raw,$binder,$name)
+        if([CC02ControlBootPublic]::WaitForSingleObject($p,12000) -ne 0){throw 'FIXTURE_TERMINAL_UNKNOWN'}
+        $nowBirth=0L;$exit=0u
+        if(-not [CC02ControlBootPublic]::GetProcessTimes($p,[ref]$nowBirth,[ref]$end,[ref]$kernel,[ref]$user) -or
+            -not [CC02ControlBootPublic]::GetExitCodeProcess($p,[ref]$exit) -or $nowBirth -ne $birth -or $end -lt $birth){throw 'FIXTURE_TERMINAL_ID'}
+        if(-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($out,$err),3000)){throw 'FIXTURE_PROCESS_OUTPUT_EOF'}
+        $selected=$null
+        if($name -eq 'accepted'){
+            if($exit -ne 0 -or $err.Result.Length){throw ('FIXTURE_ACCEPT '+$err.Result)}
+            $selected=$out.Result|ConvertFrom-Json -AsHashtable
+            if($selected.realCommandChars -gt $knownLength -or $selected.sourceCalls -ne 8 -or
+                $selected.reuseCalls -ne 1 -or $selected.plainCalls -ne 3 -or $selected.retainedFields -ne 2 -or
+                !$selected.masterAccepted -or $selected.productionRunnerInvoked -or $selected.hostImage -cne $assets[0] -or
+                $selected.engineMvid -cne $build.expectedSma -or $selected.managed -cne '10.0.14'){throw ('FIXTURE_SOURCE_RESULT '+($selected|ConvertTo-Json -Depth 6 -Compress)+' knownLength='+$knownLength)}
+        } elseif($exit -ne 23 -or $out.Result.Length -or $err.Result.Trim() -cne $expected){throw ('FIXTURE_REJECT '+$name+'/'+$err.Result)}
+        $eofRead=[byte[]]::new(1);$eofLimit=[Threading.CancellationTokenSource]::new(2000)
+        try{
+            $ctlEof=$ctl.ReadAsync($eofRead,0,1,$eofLimit.Token).GetAwaiter().GetResult() -eq 0
+            $rawEof=$raw.ReadAsync($eofRead,0,1,$eofLimit.Token).GetAwaiter().GetResult() -eq 0
+        }finally{$eofLimit.Dispose()}
+        if(-not ($ctlEof -and $rawEof)){throw 'FIXTURE_TRANSPORT_EOF'}
+        [ordered]@{name=$name;exit=$exit;issue=$err.Result.Trim();creationFiletime=[string]$birth;exitFiletime=[string]$end;
+            realArgumentChars=$knownLength;productionBootCalls=$counts[0];startupBytes=$counts[1];businessFrames=$counts[2];
+            selected=$selected;processStreamsEof=$true;controlEof=$ctlEof;rawEof=$rawEof}
+    } finally{
+        $ctl.Dispose()
+        if($null -ne $raw){$raw.Dispose()}
+        if($null -ne $nativeRaw){$nativeRaw.Dispose()}
+        if($null -ne $process){
+            if(!$process.HasExited){$process.Kill();if(!$process.WaitForExit(3000)){throw 'PUBLIC_HOSTED_OWNED_TERMINAL_UNKNOWN'}}
+            $process.Dispose()
+        }
+    }
+}
+$file=[IO.Path]::Combine([IO.Path]::GetTempPath(),'cc02-boot-original-control-'+[Guid]::NewGuid().ToString('N'))
+$master=[IO.FileStream]::new($file,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None,1,
+    ([IO.FileOptions]::WriteThrough -bor [IO.FileOptions]::DeleteOnClose))
+try{
+    $id=[Convert]::ToHexString([CC02ControlBootPublic]::Id($master.SafeFileHandle)).ToLowerInvariant()
+    $manifest=[Convert]::ToHexString([CC02ControlBootPublic]::Prepare($master.SafeFileHandle,$scope,$runner,$native)).ToLowerInvariant()
+    foreach($item in $build.artifacts){
+        $path=Join-Path $place $item.leaf
+        $f=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+        $assetPins.Add($f)
+        if($f.Length -ne $item.bytes -or
+            [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($f)).ToLowerInvariant() -cne $item.sha256){
+            throw 'HOSTED_EXACT_LAUNCH_SOURCE'
+        }
+        $assets.Add($path)
+    }
+    $rows=@((Invoke-ControlComparison $master $manifest $id 'accepted' '')
+        (Invoke-ControlComparison $master $manifest $id 'early-boundary' 'SOURCE_BOOT_MESSAGE_BOUNDARY')
+        (Invoke-ControlComparison $master $manifest $id 'overwide' 'SOURCE_BOOT_MESSAGE_BOUNDARY')
+        (Invoke-ControlComparison $master $manifest $id 'wrong-supervisor' 'SOURCE_CONTROL_SUPERVISOR'))
+}finally{$master.Dispose();foreach($f in $assetPins){$f.Dispose()}}
+if([IO.File]::Exists($file)){throw 'FIXTURE_OBJECT_NOT_REMOVED'}
+$json=([ordered]@{schema='cc02-hosted-short-bootstrap-original-pipes-v1';binderSha=$binderSha;runnerSha=$runnerSha;rows=$rows;
+    noExtraStartupPipe=$true;ownedFixtureObjectRemoved=$true;fourPhaseStarts=0;credentialReads=0;protectedWrites=0}|ConvertTo-Json -Depth 6 -Compress)
+$report=[IO.FileStream]::new((Join-Path $place 'CC02_FOUR_PHASE_HOSTED_SHORT_BOOTSTRAP_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$report.Write($utf8.GetBytes($json+"`n"));$report.Flush($true)}finally{$report.Dispose()}
+$json

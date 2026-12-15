@@ -1,0 +1,97 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Read-Json([string]$leaf){Get-Content -Raw -LiteralPath $leaf|ConvertFrom-Json -AsHashtable}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+$helper=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_OFFLINE_INDIVIDUAL_RUNTIME_TRUST_EXECUTED.ps1.txt'),$enc)
+$begin=$helper.IndexOf('Add-Type -TypeDefinition')
+$end=$helper.IndexOf('$old=Read-Json ')
+if($begin -lt 0 -or $end -le $begin){throw 'Bound trust helper extraction'}
+. ([ScriptBlock]::Create($helper.Substring($begin,$end-$begin)))
+$declared=Read-Json 'CC02_FOUR_PHASE_OFFLINE_ALL_TPA_TRUST_ACTUAL_V1.json'
+$prior=Read-Json 'CC02_FOUR_PHASE_HOSTED_RUNNER_DEPENDENCY_ROOT_ACTUAL_V1.json'
+$packageRoot=$prior.installedPackage.installLocation
+$engineRoot=Join-Path $packageRoot 'dependencies\native\powershell'
+$packagePrefix=$packageRoot+'\'
+if($declared.actualFiles.Count -ne 279 -or $declared.independentlyVerifiedRequired -ne 279){throw 'Frozen TPA coverage'}
+$trusted=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach($v in $declared.actualFiles){$null=$trusted.Add($v.path)}
+$freeze=Read-Json 'SOURCE_LOCK.json'
+$public=$freeze['cc02_four_phase_r5_v10_source_pin_overlap_v1'].files
+$files=@('CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_V29_V1.exe','CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_V29_V1.dll')
+$held=[Collections.Generic.List[IO.FileStream]]::new()
+$proc=$null;$terminated=$false
+try{
+    foreach($leaf in $files){
+        $path=Join-Path $root $leaf
+        $pin=@($public|Where-Object path -CEQ $path)
+        if($pin.Count -ne 1){throw 'Public native-loaded source pin missing'}
+        $f=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+        $held.Add($f)
+        $digest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($f)).ToLowerInvariant()
+        if($f.Length -ne $pin[0].bytes -or $digest -cne $pin[0].sha256){throw 'Public runtime closure fixture drift'}
+    }
+    $start=[Diagnostics.ProcessStartInfo]::new((Join-Path $root $files[0]))
+    $start.UseShellExecute=$false;$start.CreateNoWindow=$true;$start.WorkingDirectory=$root
+    $start.RedirectStandardInput=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
+    $start.ArgumentList.Add('public-fixture')
+    $proc=[Diagnostics.Process]::Start($start)
+    $original=$proc.SafeHandle
+    $epoch=$proc.StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture)
+    $readyTask=$proc.StandardOutput.ReadLineAsync()
+    $errorTask=$proc.StandardError.ReadToEndAsync()
+    if(!$readyTask.Wait(9000)){throw 'Public runtime readiness deadline'}
+    $ready=$readyTask.GetAwaiter().GetResult()|ConvertFrom-Json -AsHashtable
+    if($ready.state -cne 'READY' -or $ready.pid -ne $proc.Id -or !$ready.jsonRoundTrip -or
+        $ready.runnerInvocations -ne 0 -or $proc.HasExited){throw 'Public runtime readiness evidence'}
+    $observed=@(foreach($m in $proc.Modules){
+        if($m.FileName.StartsWith($packagePrefix,[StringComparison]::OrdinalIgnoreCase)){
+            [ordered]@{path=$m.FileName;name=$m.ModuleName;inDeclaredTpaProof=$trusted.Contains($m.FileName)}
+        }
+    })
+    if(@($observed|Where-Object name -IEQ 'coreclr.dll').Count -ne 1){throw 'Live actual package coreclr'}
+    $extras=@(foreach($module in ($observed|Where-Object {!$_.inDeclaredTpaProof})){
+        if(![string]::Equals([IO.Path]::GetDirectoryName($module.path),$engineRoot,[StringComparison]::OrdinalIgnoreCase) -or
+            [IO.Path]::GetFileName($module.path) -notmatch '\A[A-Za-z0-9_.-]+\.dll\z'){
+            throw 'Unexpected extra module location; hold original evidence'
+        }
+        $f=[IO.FileStream]::new($module.path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+        try{
+            $size=$f.Length
+            if($size -le 0 -or $size -gt 33554432){throw 'Bound live native module source'}
+            $fileId=[CC02OfflineFileTrust]::OriginalIdentity($f.SafeFileHandle,$module.path)
+            $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($f)).ToLowerInvariant()
+            $f.Position=0
+            $native=[CC02OfflineFileTrust]::VerifyFromCache($f.SafeFileHandle,$module.path)
+            [ordered]@{name=$module.name;path=$module.path;bytes=$size;fileId=$fileId;sha256=$hash;hresult=$native[0];
+                providerClose=$native[1];verified=$native[0] -eq '0x00000000' -and $native[1] -eq '0x00000000'}
+        }finally{$f.Dispose()}
+    })
+    if($proc.HasExited -or $proc.SafeHandle -ne $original){throw 'Live same original process changed during checks'}
+    $outTask=$proc.StandardOutput.ReadToEndAsync()
+    $proc.StandardInput.WriteLine('release')
+    $proc.StandardInput.Close()
+    if(!$proc.WaitForExit(9000)){throw 'Public runtime original exit not confirmed'}
+    $terminated=$true
+    if(![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask,$errorTask),2000) -or
+        $proc.ExitCode -ne 0 -or $outTask.Result.Length -or $errorTask.Result.Length){throw 'Public runtime original exit and EOF'}
+    $out=[ordered]@{schema='cc02-public-live-native-load-trust-v1';recordedAt=(Get-Date).ToString('o');publicOnly=$true;
+        originalProcess=[ordered]@{pid=$proc.Id;created=$epoch;exit=$proc.ExitCode;stdoutEof=$true;stderrEof=$true};
+        loadedPackageImages=$observed;extraPackageImages=$extras;verifiedExtraCount=@($extras|Where-Object verified).Count;
+        ready=$ready;pathObservedDuringOriginalLiveness=$true;fullFormalClosure=$false;
+        declaredFilesIndependentlyVerified=279;publicRunnerInvocations=0;formalStarts=0;credentialReads=0;protectedWrites=0}
+    $json=$out|ConvertTo-Json -Depth 14 -Compress
+    $path=Join-Path $root 'CC02_FOUR_PHASE_OFFLINE_LIVE_NATIVE_TRUST_ACTUAL_V1.json'
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$b=$enc.GetBytes($json+[char]10);$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+    $json
+}finally{
+    if($proc){
+        if(!$terminated -and !$proc.HasExited){
+            try{$proc.StandardInput.WriteLine('release');$proc.StandardInput.Close()}catch{}
+            if(!$proc.WaitForExit(3000)){$proc.Kill();$null=$proc.WaitForExit(3000)}
+        }
+        if($proc.HasExited){$proc.Dispose()}
+    }
+    foreach($f in $held){$f.Dispose()}
+}

@@ -1,0 +1,134 @@
+--- frozen/root_provider.py
++++ candidate/root_provider_direct_candidate.py
+@@ -18,6 +18,8 @@
+ SDK_BYTES = 187148
+ PROTECTED_SD = "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)"
+ MUTATION = 0x000D0156
++# Candidate entry stays closed until an independently qualified loader binds these.
++_DIRECT_COMPONENTS = None
+ 
+ 
+ def runtime():
+@@ -108,7 +110,9 @@
+ 
+ 
+ class Protection:
+-    def __init__(self, reader, budget, counter, native, admission, recipient=None):
++    def __init__(self, reader, budget, counter, native, admission, recipient=None, direct_components=None):
++        need(type(direct_components) is tuple and len(direct_components) == 3, "DIRECT_COMPONENTS_UNBOUND")
++        self._direct_backend, self._direct_directory, self._direct_files = direct_components
+         need(admission.get("authority_mode") == "ELEVATED_ADMIN_TCB"
+              and admission.get("trusted_principals") == ["S-1-5-18", "S-1-5-32-544"]
+              and type(admission.get("parent_objects")) is dict,
+@@ -137,6 +141,7 @@
+             process.close()
+         self.pins, self.records, self.directories = [], [], {}
+         self.pending_creations = []
++        self.pending_files = []
+         self.recipient, self.exports = recipient, []
+         self.parent_objects = admission["parent_objects"]
+         self.ordinary = self.api.linked_ordinary_token()
+@@ -204,53 +209,10 @@
+         return facts
+ 
+     def atomic_directory(self, path, sddl):
+-        need(path.name and path.name not in (".", "..") and "\\" not in path.name
+-             and "/" not in path.name, "DIRECTORY_LEAF")
+-        parent, _ = self.pin_directory(path.parent)
+-        class Unicode(ctypes.Structure):
+-            _fields_ = [("length", ctypes.c_uint16), ("maximum", ctypes.c_uint16), ("buffer", ctypes.c_void_p)]
+-        class Attributes(ctypes.Structure):
+-            _fields_ = [("length", ctypes.c_uint32), ("root", ctypes.c_void_p),
+-                        ("name", ctypes.c_void_p), ("flags", ctypes.c_uint32),
+-                        ("security", ctypes.c_void_p), ("qos", ctypes.c_void_p)]
+-        class Status(ctypes.Structure):
+-            _fields_ = [("status_or_pointer", ctypes.c_void_p), ("information", ctypes.c_size_t)]
+-        need(ctypes.sizeof(Unicode) == 16 and ctypes.sizeof(Attributes) == 48 and
+-             ctypes.sizeof(Status) == 16 and Attributes.security.offset == 32, "NT_DIRECTORY_ABI")
+-        body = ctypes.create_unicode_buffer(path.name)
+-        width = len(path.name.encode("utf-16-le"))
+-        need(width <= 65532, "NT_DIRECTORY_NAME_WIDTH")
+-        name = Unicode(width, width + 2, ctypes.cast(body, ctypes.c_void_p))
+-        descriptor, returned, status = ctypes.c_void_p(), ctypes.c_void_p(), Status()
+-        nt = ctypes.WinDLL(r"C:\Windows\System32\ntdll.dll").NtCreateFile
+-        nt.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p,
+-                       ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+-                       ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
+-        nt.restype = ctypes.c_int32
+-        self.ledger.charge("decode_directory_descriptor_and_release", calls=2)
+-        self.api.win(self.api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+-            sddl, 1, ctypes.byref(descriptor), None), "atomic directory descriptor")
+-        attributes = Attributes(48, parent.value, ctypes.addressof(name), 0x40 | 0x1000, descriptor, None)
+-        pending = {"path": str(path), "returned": returned, "io_status": status, "state": "NOT_ISSUED"}
+-        self.pending_creations.append(pending)
+-        try:
+-            with self.ledger._lock:
+-                self.ledger.admit_native(1)
+-                self.ledger.creation("directories")
+-                self.ledger.charge("NtCreateFile_exclusive_directory_original", read=24)
+-                # After this marker a lost return is conservatively unknown.
+-                pending["state"] = "CALL_DISPATCHING"
+-                result = nt(ctypes.byref(returned), 0x120081, ctypes.byref(attributes), ctypes.byref(status),
+-                            None, 0x10, 3, 2, 0x1 | 0x20 | 0x200000, None, 0)
+-                pending.update(state="RETURNED", status=int(result))
+-                if returned.value:
+-                    handle = self.sdk.OwnedHandle(self.api, returned.value, "atomic_new_directory")
+-                    self.pins.append(handle)
+-            need(result >= 0 and returned.value and status.information == 2, "NT_DIRECTORY_CREATE_" + hex(result & 0xffffffff))
+-            pending["state"] = "OWNED_CONFIRMED"
+-            return handle
+-        finally:
+-            self.api.LocalFree(descriptor)
++        return self._direct_directory.directory_with_recovery(self, path, sddl, self._direct_backend)
++
++    def open_direct_file(self, path, sddl):
++        return self._direct_files.open_exclusive_with_recovery(self, Path(path), sddl, self._direct_backend)
+ 
+     def export_pin(self, handle, path, facts):
+         """Duplicate the original non-delete-shared directory into live ROOT.
+@@ -315,8 +277,7 @@
+ 
+     def publish(self, path, raw):
+         need(type(raw) is bytes and len(raw) <= 2097152, "ROOT_PUBLICATION_CAP")
+-        handle = self.api.open(Path(path), 0xc0020080, create=True, sddl=PROTECTED_SD)
+-        self.pins.append(handle)
++        handle = self.open_direct_file(Path(path), PROTECTED_SD)
+         before = self.protected(handle, path)
+         need(before["bytes"] == 0, "ROOT_NEW_RECORD")
+         for offset in range(0, len(raw), 4096):
+@@ -346,6 +307,7 @@
+                  (r["state"] == "NOT_ISSUED" and not r["returned"].value) or
+                  (r["state"] == "RETURNED" and r["status"] < 0 and not r["returned"].value)
+                  for r in self.pending_creations), "DIRECTORY_RETURN_SLOT_UNKNOWN")
++        self._direct_files.check_file_states(self)
+ 
+ 
+ def provider(reference, reader):
+@@ -710,6 +672,8 @@
+ 
+ 
+ def main(argv=None):
++    if _DIRECT_COMPONENTS is None:
++        raise RuntimeError("DIRECT_COMPONENTS_UNQUALIFIED")
+     runtime()
+     parser = argparse.ArgumentParser(add_help=False)
+     parser.add_argument("--manifest", required=True)
+@@ -769,7 +733,7 @@
+     budget.take("read_bytes", counter["read_bytes"])
+     bootstrap_budget = budget
+     native = types.SimpleNamespace(handles=set(), calls={})
+-    protection = Protection(initial_read, budget, counter, native, manifest["authority"])
++    protection = Protection(initial_read, budget, counter, native, manifest["authority"], direct_components=_DIRECT_COMPONENTS)
+     protection.ledger.pending_remote = 4
+     # The SDK bootstrap read happened after RootBudget creation; import its
+     # previously uncharged delta exactly once.
+@@ -872,8 +836,7 @@
+         limits.job_memory = budget.limits["tree_commit_bytes"]
+         native.good("SetInformationJobObject", state["job"], 9, ctypes.byref(limits), ctypes.sizeof(limits))
+         digest_path = Path(ROOT) / "bootstrap.sha256"
+-        digest_writer = protection.api.open(digest_path, 0xc0020080, create=True, sddl=PROTECTED_SD)
+-        protection.pins.append(digest_writer)
++        digest_writer = protection.open_direct_file(digest_path, PROTECTED_SD)
+         digest_identity = protection.protected(digest_writer, digest_path)
+         duplicate = ctypes.c_void_p()
+         with protection.ledger._lock:

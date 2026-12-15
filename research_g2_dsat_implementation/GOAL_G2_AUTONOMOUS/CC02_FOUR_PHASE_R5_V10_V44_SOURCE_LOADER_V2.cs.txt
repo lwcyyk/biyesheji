@@ -1,0 +1,87 @@
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json;
+
+internal static class CC02RoleDotnetLoader
+{
+    const string Root=@"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS";
+    static (string file,int size,string sha,string roleType) Spec(string role)=>role switch{
+        "outer"=>("CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V10.dll",170496,
+            "41ceb13e1826954c05308e82ef573e953ffb8bbf20bb19fa51937d2408ef8335","CC02OuterFormalEntryV1"),
+        "supervisor"=>("CC02_FOUR_PHASE_SUPERVISOR_EMBEDDED_TPA_CANDIDATE_V2.dll",121856,
+            "c6f94c4f377769a7b7a8c8b5c1f1daa7824dab8c9bfd2439f11df09f9215794c","CC02ProtectedSupervisorProgramV2"),
+        _=>throw new InvalidOperationException("PUBLIC_ROLE")
+    };
+
+    const BindingFlags Static=BindingFlags.NonPublic|BindingFlags.Static;
+    const BindingFlags Instance=BindingFlags.NonPublic|BindingFlags.Instance;
+
+    static int Prepare(string role,Assembly assembly,List<IDisposable> leases)
+    {
+        if(role=="outer"){
+            var entry=assembly.GetType("CC02OuterFormalEntryV1",true);
+            var gate=assembly.GetType("CC02OuterPhysicalPredispatchV1",true);
+            var stateType=entry.GetNestedType("Attempt",BindingFlags.NonPublic);
+            var state=Activator.CreateInstance(stateType,true);
+            var meter=Activator.CreateInstance(gate.GetNestedType("Meter",BindingFlags.NonPublic),true);
+            try{
+                entry.GetMethod("LoadInputs",Static).Invoke(null,new[]{state,meter});
+                var members=stateType.GetField("Members",Instance);
+                if(((byte[][])members.GetValue(state)).Length!=4)
+                    throw new InvalidOperationException("R5_PUBLIC_OUTER_MEMBERS");
+                members.SetValue(state,null);
+                return (int)meter.GetType().GetField("Calls").GetValue(meter);
+            }finally{
+                leases.AddRange((IEnumerable<IDisposable>)stateType.GetField("Pins",Instance).GetValue(state));
+            }
+        }
+        var supervisor=assembly.GetType("CC02FourPhaseEntryV32",true);
+        var prepType=supervisor.GetNestedType("Preparation",BindingFlags.NonPublic|BindingFlags.Public);
+        var prep=Activator.CreateInstance(prepType,true);
+        var image=Path.Combine(Root,"CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V3.exe");
+        object[] input={prep,image,655583,655583,"ad26be68c8544d05cb749641e346a640c031a07d999719ae3c9bce040a6c6b6f",150681,
+            Stopwatch.GetTimestamp()+8*Stopwatch.Frequency,null};
+        try{
+            supervisor.GetMethod("Pin",Static).Invoke(null,input);
+            return (int)prepType.GetField("Calls").GetValue(prep);
+        }finally{
+            if(input[7] is FileStream original)leases.Add(original);
+        }
+    }
+
+    public static int Main(string[] args)
+    {
+        if(args.Length!=1||Environment.Version.ToString()!="9.0.10")return 2;
+        var spec=Spec(args[0]);
+        byte[] raw;
+        using(var file=new FileStream(Path.Combine(Root,spec.file),FileMode.Open,FileAccess.Read,FileShare.Read,1)){
+            if(file.Length!=spec.size)throw new InvalidOperationException("PUBLIC_ASSET_WIDTH");
+            raw=new byte[spec.size];file.ReadExactly(raw);
+            if(file.ReadByte()!=-1)throw new InvalidOperationException("PUBLIC_ASSET_TAIL");
+        }
+        string sha=Convert.ToHexString(SHA256.HashData(raw)).ToLowerInvariant();
+        if(sha!=spec.sha)throw new InvalidOperationException("PUBLIC_ASSET_SHA");
+        var assembly=Assembly.Load(raw);
+        var type=assembly.GetType(spec.roleType,true);
+        var methods=type.GetMethods(BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic);
+        if(methods.Length==0)throw new InvalidOperationException("PUBLIC_ASSET_ROLE");
+        var leases=new List<IDisposable>();
+        try{
+            int calls=Prepare(args[0],assembly,leases);
+            Console.WriteLine(JsonSerializer.Serialize(new{
+                state="READY",role=args[0],pid=Environment.ProcessId,sha256=sha,
+                mvid=assembly.ManifestModule.ModuleVersionId.ToString("D"),sourceCalls=calls,pins=leases.Count
+            }));
+            string signal=Console.In.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+            GC.KeepAlive(assembly);GC.KeepAlive(methods);
+            return signal=="release"?0:2;
+        }finally{
+            foreach(var lease in leases)lease.Dispose();
+        }
+    }
+}

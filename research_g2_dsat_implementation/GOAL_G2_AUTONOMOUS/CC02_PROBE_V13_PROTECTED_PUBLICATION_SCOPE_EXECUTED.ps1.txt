@@ -1,0 +1,55 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Write-New([string]$leaf,[byte[]]$bytes){
+    $f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($bytes);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+function Read-Text([string]$leaf){[IO.File]::ReadAllText((Join-Path $root $leaf),$enc)}
+$old=Read-Text 'CC02_PROBE_V12_PROTECTED_PUBLICATION_EXECUTION_SCOPE_V1.json' | ConvertFrom-Json -AsHashtable
+$source=Read-Text 'CC02_PROBE_V13_SOURCE_OBJECT_ACTUAL_V1.json' | ConvertFrom-Json -AsHashtable
+$pre=Read-Text 'CC02_PROBE_V13_PROTECTED_PUBLICATION_PREFLIGHT_ACTUAL_V1.json' | ConvertFrom-Json -AsHashtable
+if($pre.combinedBound -ne 131000 -or $pre.result.state -cne 'PREFLIGHT_PASS' -or
+    $pre.result.headsVerified -ne 4 -or $pre.result.sourceSha -cne $source.sha256){throw 'Frozen preflight'}
+$old.schema='cc02-probe-v13-publication-execution-scope-v1'
+$old.publicationScope='one create-new V13 protected copy and one create-new protected preparation receipt'
+$old.publisher=$old.publisher.Replace('CC02_PROBE_V12','CC02_PROBE_V13')
+$old.loaderTemplate=$old.loaderTemplate.Replace('CC02_PROBE_V12','CC02_PROBE_V13').
+    Replace([string]$old.publisherSha,[string]$pre.publisherSha).
+    Replace([string]($old.publisherBytes+1),[string]($pre.publisherBytes+1)).
+    Replace([string]$old.publisherBytes,[string]$pre.publisherBytes)
+$old.publisherBytes=$pre.publisherBytes
+$old.publisherSha=$pre.publisherSha
+$old.probeBytes=$source.bytes
+$old.probeSha=$source.sha256
+$old.probeSourceFileId=$source.fileId
+$old.target=$old.target.Replace('PROBE_V12.ps1','PROBE_V13.ps1')
+$old.receipt=$old.receipt.Replace('CC02_PROBE_V12','CC02_PROBE_V13')
+$old.innerReadBound=$pre.publishBound
+$old.combinedPrepareReadBound=$pre.combinedBound
+$old.receiptMaxBytes=3520
+$old.windowSourceRead=$pre.publisherBytes+1
+if($old.probeBytes+$old.receiptMaxBytes -ne $old.protectedWriteBound -or
+    $old.innerReadBound+$old.receiptPrepRead -ne $old.combinedPrepareReadBound -or
+    (Get-FileHash -LiteralPath $old.publisher).Hash.ToLowerInvariant() -cne $old.publisherSha){throw 'Physical scope'}
+$spec=$enc.GetBytes(($old|ConvertTo-Json -Depth 13 -Compress)+[char]10)
+if($spec.Length -gt 4096){throw 'Scope bytes'}
+$digest=Sha $spec
+Write-New 'CC02_PROBE_V13_PROTECTED_PUBLICATION_EXECUTION_SCOPE_V1.json' $spec
+$dispatch=(Read-Text 'CC02_PROBE_V12_PROTECTED_PUBLICATION_DISPATCH_EXECUTED.ps1.txt').Replace('CC02_PROBE_V12','CC02_PROBE_V13').
+    Replace('1b039fa948357d9d32640baa4616d86a19f6cac49e6cd9596425819f868bca99',$digest).
+    Replace('$scopeBytes.Length -ne 3089',('$scopeBytes.Length -ne '+$spec.Length))
+$readback=(Read-Text 'CC02_PROBE_V12_PROTECTED_PUBLICATION_READBACK_EXECUTED.ps1.txt').Replace('CC02_PROBE_V12','CC02_PROBE_V13').
+    Replace('cc02-probe-v12','cc02-probe-v13').
+    Replace('1b039fa948357d9d32640baa4616d86a19f6cac49e6cd9596425819f868bca99',$digest).
+    Replace('6e7fe836cad6e8ff96abceaf6d0654ef0481d0bfb2312f94e79de3379c83e9a2',$pre.publisherSha).
+    Replace('129678','130414').Replace('63310','63886').Replace('$n -gt 4096','$n -gt 3520')
+foreach($p in @($dispatch,$readback)){
+    $t=$null;$e=$null
+    $null=[Management.Automation.Language.Parser]::ParseInput($p,[ref]$t,[ref]$e)
+    if($e.Count){throw 'Frozen publication or readback parser'}
+}
+Write-New 'CC02_PROBE_V13_PROTECTED_PUBLICATION_DISPATCH_EXECUTED.ps1.txt' ($enc.GetBytes($dispatch))
+Write-New 'CC02_PROBE_V13_PROTECTED_PUBLICATION_READBACK_EXECUTED.ps1.txt' ($enc.GetBytes($readback))
+[pscustomobject]@{scopeBytes=$spec.Length;scopeSha256=$digest;target=$old.target;receipt=$old.receipt;totalPreparedRead=$old.combinedPrepareReadBound;protectedWriteBound=$old.protectedWriteBound}|ConvertTo-Json -Compress

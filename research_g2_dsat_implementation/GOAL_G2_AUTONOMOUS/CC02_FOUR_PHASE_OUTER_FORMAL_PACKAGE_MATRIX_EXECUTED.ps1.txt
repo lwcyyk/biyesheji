@@ -1,0 +1,52 @@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$build=Get-Content -LiteralPath 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_BUILD_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$source=Join-Path $root $build.build
+if((Get-FileHash -LiteralPath $source).Hash.ToLowerInvariant() -cne $build.sha256){throw 'Formal outer frozen build changed'}
+$asm=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($source))
+$entry=$asm.GetType('CC02OuterFormalEntryV1',$true)
+$parse=$entry.GetMethod('ParsePackage',[Reflection.BindingFlags]'NonPublic,Static')
+$fixture=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_OUTER_LATE_ADMISSION_PUBLIC_FIXTURE_V1.cs.txt'),$utf8)
+$raw=[regex]::Match($fixture,'(?s)JsonNode.Parse\("""\s*(.*?)\s*"""\)').Groups[1].Value
+if(!$raw){throw 'Public seed shape absent'}
+$seed=ConvertFrom-Json -InputObject $raw -AsHashtable
+function Sha([byte[]]$bytes){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()}
+for($category=1;$category -le 8;$category++){
+    $seed.evidence['R'+$category]=[ordered]@{state='VERIFIED';sha256=(Sha ($utf8.GetBytes('PUBLIC_GATE_ONLY_'+$category)))}
+}
+function Encode-Package([System.Collections.IDictionary]$Seed,[int]$Capture=142000,[int]$Seal=147000){
+    $encoded=$Seed|ConvertTo-Json -Depth 9 -Compress
+    $hex=Sha ($utf8.GetBytes($encoded))
+    $text='{"schema":"cc02-four-phase-outer-dispatch-v1","seed":'+$encoded+',"seedSha256":"'+$hex+'","ingressMs":30000,"readMs":'+
+        $Capture+',"sealMs":'+$Seal+'}'
+    return ,$utf8.GetBytes($text)
+}
+function Parse-Exact([byte[]]$Payload,[byte[]]$Expected=$null){
+    if($null -eq $Expected){$Expected=[Security.Cryptography.SHA256]::HashData($Payload)}
+    try{
+        $result=$parse.Invoke($null,[object[]]@($Payload,$Expected))
+        if($null -eq $result){throw 'No plan on accepted shape'}
+        return 'SHAPE_ACCEPTED'
+    }catch{
+        if($null -eq $_.Exception.InnerException){throw}
+        return $_.Exception.InnerException.Message
+    }
+}
+$ok=Encode-Package $seed
+$v=[ordered]@{publicShape=Parse-Exact $ok;invalidWindow=Parse-Exact (Encode-Package $seed 149000 148000);
+    wrongDigest=Parse-Exact $ok ([byte[]]::new(32))}
+$seed.evidence.R5.state='UNKNOWN'
+$v.actualR5Treatment=Parse-Exact (Encode-Package $seed)
+$expected=[ordered]@{publicShape='SHAPE_ACCEPTED';invalidWindow='OUTER_DISPATCH_TIME_SLICES';
+    wrongDigest='OUTER_DISPATCH_PACKAGE_SHA';actualR5Treatment='OUTER_EARLY_CATEGORY_R5'}
+foreach($name in $expected.Keys){if($v[$name] -cne $expected[$name]){throw ('Final outer matrix '+$name+' '+$v[$name])}}
+$r=[ordered]@{schema='cc02-outer-formal-package-public-matrix-v1';recordedAt=(Get-Date).ToString('o');result=$v;
+    formalPackagePresent=Test-Path -LiteralPath (Join-Path $root 'CC02_FOUR_PHASE_FORMAL_PREDISPATCH_EVIDENCE_V1.json');
+    buildSha=$build.sha256;formalStarts=0;mainInvocations=0;publicValuesAreNotAuthorization=$true}
+if($r.formalPackagePresent){throw 'Actual execution package unexpectedly appeared'}
+$p=Join-Path $root 'CC02_FOUR_PHASE_OUTER_FORMAL_PACKAGE_MATRIX_ACTUAL_V1.json'
+$f=[IO.FileStream]::new($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$b=$utf8.GetBytes(($r|ConvertTo-Json -Depth 8 -Compress)+[char]10);$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+$r|ConvertTo-Json -Depth 8 -Compress

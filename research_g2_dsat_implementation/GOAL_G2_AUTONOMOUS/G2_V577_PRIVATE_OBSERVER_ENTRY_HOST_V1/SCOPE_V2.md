@@ -1,0 +1,11 @@
+当前后继为management_host.frozen.v2.py、observer_driver.frozen.v2.py和inputs.frozen.v2.json。所有V1文件及定义/冷启动回证保留；实际私有观察者、发行者和Entry启动仍0。
+
+继承门：管理宿主对已打开的只读启动帧显式调用api.inherited，再用GetHandleInformation回读精确INHERIT且无PROTECT_FROM_CLOSE，才将其放入封闭四柄列表。
+
+控制协议：已保护观察者原start_birth写入ACK后，子驱动先完成管理方原柄交接，再从原发行者进程复制其原stdin的只读窥视引用。仅PeekNamedPipe观察ACK已被消费、两侧原进程仍存活后才发NO_COMMIT。最终PASS进一步要求native.issue为空，以及原生trace最后两次有数据的ReadFile请求/传输分别等于ACK与拒绝帧长度，成功返回且无Win32错误；错误合帧无法取得该PASS。Frame轮询仍是已冻结原生代码的3.2秒窗口，新增管理ACK与消费窥视各限64×10ms。
+
+管理方的从未恢复观察者失败处置，先关闭已知本地写端，再启动尚未启动的捕获线程并实际观察双EOF，无法观测时保管。创建前管理员/来源/私有对象失败，若无创建请求且所有已知资源清零，则记录有界FAIL；未知创建返回或关闭继续保留。
+
+两个Python主体共享管理宿主SDK起点：工作60秒、结束90秒；原生发行者使用其自身合同起点60/90秒。全体绝对时窗的正式合并证明继续开放。原生3.2秒帧时窗不会因合同60秒而延长，协议开销必须满足其更紧约束。
+
+源trace解析新增最多4096×56=229376字节保留，以及当前64KiB读块，属候选来源/协议验证内存，完整R3/R5继续待证。所有正式批准值仍null，正式Native0/余1，Commit/Entry恢复/ROOT/S/P创建0；此候选一次明确拒绝按既有广泛授权执行。

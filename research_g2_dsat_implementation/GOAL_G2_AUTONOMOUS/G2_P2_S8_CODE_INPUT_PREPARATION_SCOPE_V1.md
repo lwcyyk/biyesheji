@@ -1,0 +1,7 @@
+# 固定控制计价P2与绑定S8的代码输入准备
+
+现有用户总授权覆盖本项。只准备两个具名新RX叶子：g2_native_job_zip_control_v2.py（87935字节，c6f36bc54216b52f58afe70ce1577f55aa03686abd61ab95c938e27b7c6c6c5d）和g2_native_supervisor_v8.exe（254464字节，59ba098b4abd02f64a31c3b0604b17d8a192305336767b2067e3f3e7be14c17f）。
+
+父目录固定D:\G2-CC02-FormalHostCode-V1。复用已验证发布接口，每叶最多一次CREATE_NEW，回读同一File ID/长度/全部SHA、BA所有者、保护DACL和普通RX无改写。旧P、R62及S5/S6/S7不变，现有目录ACL不变。任一同名存在、身份或结果不明即停止，保留已创建对象，避免自动复试。
+
+一次提升准备器最多发布两叶及一份回证。代码导入、P与S8执行、运行控制副本发布、Grant/Attempt、Job和凭据读取均为0。输入草稿保持PENDING/false；准备成功仅建立代码输入，正式资格继续待证。该实现使用既有固定报文和标准Win32接线，新增研究机制0。

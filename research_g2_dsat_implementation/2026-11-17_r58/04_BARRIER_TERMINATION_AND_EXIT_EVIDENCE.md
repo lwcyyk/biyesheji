@@ -1,0 +1,45 @@
+# G2-R58：Barrier、终止与退出证据
+
+源码实现同一固定轨迹的READY→ARM→LATCHED→Terminate R→独立退出核验。当前全部运行事实NOT_RUN。
+
+## Barrier的可观察定义
+
+P先独立核对H_s∈R、L_s∈R/O、W_s∈R/O/I及各进程identity，才发出准确的恢复许可。W_s通过其绑定管道报告READY，L_s和H_s逐层保留完整原始wire转发。P验证run_id、source/policy摘要、nonce、角色、identity、序号及预期转发链。
+
+随后P发送带W_s identity的ARM_BARRIER。H_s查验READY已出现和identity相同，在发出HOST_BARRIER_LATCHED前进入限定的NO_PROGRESS_REGION。ACK之后代码只等待后续输入；固定场景没有release命令，任何额外输入进入失败路径。逻辑阶段停止与操作系统挂起分别登记：P看到的是绑定身份/顺序的协议ACK，未测量H_s程序计数器或任意OS hang。
+
+P收到ACK后，再查P∉R、三个实际identity、各自R成员和三个process handle非signaled。所有步骤没有通过sleep时长推断状态。
+
+## P独立停止和退出
+
+P始终持有R控制handle并处于R之外。主流程和截止监督线程共享一次性request_stop状态，unknown请求不自动重试。20秒截止触发或监督线程错误都会请求同一个R；正常场景的祖先终止由主流程在Barrier之后发起。
+
+TERMINATION_REQUESTED与TERMINATION_API_RETURNED分别记录。随后P通过自己保留或独立OpenProcess取得的三个handle查询Wait与GetExitCode，预期强制退出码1；259、失败、超时或身份不全均阻断本地观察成功。
+
+已确认进程退出后先收尾reader/watchdog，再关闭process引用并查询R的accounting和完整PID列表，要求active0/PID空。O/I查询副本已在终止前关闭，最终成员为空通过已核验R包含链和R空条件推出；Job对象销毁和全部外部内核引用消失维持UNKNOWN。
+
+## 失败与所有权
+
+部分CreateProcess/OpenProcess尚未返回至调用者时，Native已登记的真实process handle仍由cleanup发现。身份未完成时保留UNKNOWN。reader或watchdog仍活跃，以及pending Native ACK时，对应handle隔离，不以重复Close取得表面成功。
+
+P主控制流即使阻塞于协议I/O，独立截止线程仍有R停止入口；P整体/GIL/调度/内核/存储故障与停止迟滞继续依赖明确外部模型。WriteFile、ReadFile、fsync和最终close的严格完成界未取得。
+
+## 产物、保真与容量
+
+固定8份产物为SOURCE_AND_PLATFORM_LOCK、NATIVE_CALL_WITNESS、PROCESS_AND_JOB_IDENTITIES、OWNERSHIP_LEDGER、EXIT_AND_CLEANUP、PROBE_RECEIPT及stdout.raw/stderr.raw。P在创建Job之前通过xb预打开全部文件，后期写入无需重新metadata/open，避免收集截止后再打开失败Receipt。
+
+JSON/Witness携带run/source/policy/Build/Python/架构与Controller字段；初始identity尚未取得时明确UNKNOWN_PRE_IDENTITY。每个原生记录保留参数语义、调用序号、准入及返回monotonic、返回值/LastError和I/O请求/返回状态。原始policy/approval全文十六进制保留；Relay保留原wire；输入碎片先捕获再解析；超限片段在IO/emergency中显式保存。
+
+原异常对象先于格式化登记，args/OS字段/full traceback有编码能力时完整保留；编码或格式化失败标complete=false。主异常、清理异常和可用原始管道/IO前缀以BaseExceptionGroup保留。CPython最终错误输出、loader/CRT/threading隐式I/O仍需要完整外部费用证书。
+
+原始字节、ASCII转义JSON字节、pipe接受量、文件charged/requested/returned、协议确认/未知持久部分、RAM/hex副本分别计量。没有截断/摘要代替原文，也没有自动重试或覆盖旧失败。
+
+## 精确剩余容量责任
+
+NORMAL_EVIDENCE_REQUIRED_BYTES、FAILURE_EVIDENCE_REQUIRED_BYTES、P_TAIL_EVIDENCE_BYTES、ATOMIC_PUBLICATION_PEAK_BYTES及GLOBAL_CAPACITY_MARGIN_BYTES均UNKNOWN。2MiB上限保持，应用temp/rename副本为0；完整需求与峰值另需证明。
+
+需优先界定四组producer输入域：SOURCE_AND_PLATFORM_LOCK的完整policy/approval hex；嵌套RELAY与native_prefix；P raw/IO journal/Witness/OWNERSHIP_LEDGER重复编码；主异常/清理异常/CPython stderr与独立P尾部。仅将原始文本长度套到cap，无法完成这些费用证明。
+
+Receipt的complete_success固定false，自身write/close和P原生退出由外部观察者确认。源码返回0只代表这一固定轨迹的本地OS观察符合预期。ROOT运行资格、G4、完整RSS/物理I/O、全局窗口及严格120秒均未升级。
+
+祖先按层终止时，H_s/L_s可能先观察到Child EOF再进入其自身强制终止；这段源码收尾/原始stderr属于完整容量域。P的local_OS_observations_ok只表示所列OS事实，完整Receipt仍为false。

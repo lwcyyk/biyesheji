@@ -1,0 +1,177 @@
+$ErrorActionPreference = 'Stop'
+$root = (Get-Location).ProviderPath
+$read = { param($leaf) [IO.File]::ReadAllBytes((Join-Path $root $leaf)) }
+$encoding = [Text.UTF8Encoding]::new($false,$true)
+$source = $encoding.GetString((& $read 'CC02_FOUR_PHASE_JOURNAL_SOURCE_ENVELOPE_V1.cs.txt'))
+$runner = & $read 'CC02_SYNTHETIC_SLOT_RUNNER_V19.ps1'
+$native = & $read 'CC02_RUNNER_V19_NATIVE.dll'
+$scope = $encoding.GetBytes('{"mode":"public-source-fixture","budget":{"combinedProofComplete":false}}')
+$runnerSha = '56c667a60d09010d40c306f48a36c441fbf16c826fc433d8a0b21189b6cda9bf'
+$nativeSha = '3580a68acc5bc32fafc73fca58a7ce6c70ca1116135d7fbf3917f011803444aa'
+function Sha([byte[]]$value) {
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($value)).ToLowerInvariant()
+}
+if ((Sha $runner) -cne $runnerSha -or (Sha $native) -cne $nativeSha) { throw 'FIXTURE_SOURCE_FROZEN_SHA' }
+$shared = @'
+public static class CC02EnvelopePublicHost
+{
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool DuplicateHandle(IntPtr self,SafeFileHandle source,SafeProcessHandle target,out IntPtr alias,uint rights,bool inherit,uint options);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,[Out] byte[] bytes,int size);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern uint WaitForSingleObject(SafeProcessHandle process,uint milliseconds);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool GetExitCodeProcess(SafeProcessHandle process,out uint code);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool GetProcessTimes(SafeProcessHandle process,out long born,out long ended,out long kernel,out long user);
+    static void Win(bool value){if(!value)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    public static byte[] FileId(SafeFileHandle file){var id=new byte[24];Win(GetFileInformationByHandleEx(file,18,id,24));return id;}
+    public static IntPtr ReadAlias(SafeFileHandle file,SafeProcessHandle recipient){
+        Win(DuplicateHandle(new IntPtr(-1),file,recipient,out var alias,0x00100081,false,0));return alias;
+    }
+    public static byte[] Offer(SafeFileHandle file,SafeProcessHandle recipient,byte[] catalog){
+        var frame=new byte[64];FileId(file).CopyTo(frame,8);catalog.CopyTo(frame,32);
+        BinaryPrimitives.WriteInt64LittleEndian(frame,ReadAlias(file,recipient).ToInt64());return frame;
+    }
+    public static string Receive(){
+        var frame=new byte[64];Console.OpenStandardInput().ReadExactly(frame);
+        long alias=BinaryPrimitives.ReadInt64LittleEndian(frame);
+        if(alias<=0)throw new InvalidDataException("FIXTURE_ALIAS_SCOPE");
+        using var file=new SafeFileHandle(new IntPtr(alias),true);
+        var m=new CC02JournalSourceEnvelopeV1.Meter();
+        var catalog=new CC02JournalSourceEnvelopeV1.Catalog(m,file,frame.AsSpan(8,24).ToArray(),frame.AsSpan(32,32).ToArray());
+        var scope=catalog.Read(m,CC02JournalSourceEnvelopeV1.Member.RunScope);
+        var runner=catalog.Read(m,CC02JournalSourceEnvelopeV1.Member.Runner);
+        var native=catalog.Read(m,CC02JournalSourceEnvelopeV1.Member.Native);
+        string Digest(byte[] bytes)=>Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        return System.Text.Json.JsonSerializer.Serialize(new {scope=Digest(scope),runner=Digest(runner),native=Digest(native),
+            lengths=new[]{scope.Length,runner.Length,native.Length},calls=m.Operations,requests=m.ReadRequests,pid=Environment.ProcessId});
+    }
+}
+'@
+$assertions = @'
+public static class CC02EnvelopePublicAssertions
+{
+    const int SourceStart = CC02JournalSourceEnvelopeV1.SourceStart, BodyStart = CC02JournalSourceEnvelopeV1.BodyStart;
+    static void Need(bool condition){if(!condition)throw new InvalidDataException("FIXTURE_ASSERTION");}
+    static byte[] Range(SafeFileHandle file,int length,int position){
+        var data=new byte[length];Need(RandomAccess.Read(file,data,position)==length);return data;
+    }
+    public static byte[] Seed(SafeFileHandle file,byte[] scope,byte[] runner,byte[] native,string runnerSha,string nativeSha){
+        var m=new CC02JournalSourceEnvelopeV1.Meter();
+        var manifest=CC02JournalSourceEnvelopeV1.Seed(m,file,new[]{scope,runner,native},
+            new[]{SHA256.HashData(scope),Convert.FromHexString(runnerSha),Convert.FromHexString(nativeSha)});
+        Need(m.Operations==3&&m.ReadCalls==1&&m.WriteCalls==1&&m.WriteRequests==81920&&RandomAccess.GetLength(file)==BodyStart);
+        return manifest;
+    }
+
+    public static string Compare(SafeFileHandle root,SafeFileHandle clone,SafeProcessHandle self,byte[] manifest,byte[] scope,byte[] runner,byte[] native){
+        var id=CC02EnvelopePublicHost.FileId(root);
+        byte[] full=Range(root,BodyStart,0);
+        Need(full.AsSpan(0,SourceStart).IndexOfAnyExcept((byte)0)==-1);
+        RandomAccess.Write(clone,full,0);RandomAccess.FlushToDisk(clone);
+        Need(Range(clone,BodyStart,0).AsSpan().SequenceEqual(full)&&!id.AsSpan().SequenceEqual(CC02EnvelopePublicHost.FileId(clone)));
+        using var ownRead=new SafeFileHandle(CC02EnvelopePublicHost.ReadAlias(root,self),true);
+        using var copyRead=new SafeFileHandle(CC02EnvelopePublicHost.ReadAlias(clone,self),true);
+        var rows=new System.Collections.Generic.List<object>();
+        void Reject(string name,string reason,Action<CC02JournalSourceEnvelopeV1.Meter> action,int operations,int reads){
+            var m=new CC02JournalSourceEnvelopeV1.Meter();string observed=null;
+            try{action(m);}catch(InvalidDataException error){observed=error.Message;}
+            Need(observed==reason&&m.Operations==operations&&m.ReadRequests==reads&&m.WriteCalls==0);
+            rows.Add(new{name,observed,calls=m.Operations,bytes=m.ReadRequests,writes=m.WriteCalls});
+        }
+        Reject("broad-original","SOURCE_HANDLE_RIGHTS",m=>new CC02JournalSourceEnvelopeV1.Catalog(m,root,id,manifest),1,56);
+        Reject("same-content-clone","SOURCE_FILE_ID",m=>new CC02JournalSourceEnvelopeV1.Catalog(m,copyRead,id,manifest),2,80);
+        Reject("reseed","SOURCE_SEED_REQUIRES_NEW_OBJECT",m=>CC02JournalSourceEnvelopeV1.Seed(m,root,new[]{scope,runner,native},
+            new[]{SHA256.HashData(scope),SHA256.HashData(runner),SHA256.HashData(native)}),1,8);
+        var header=Range(root,136,SourceStart);
+        var changed=(byte[])header.Clone();
+        BinaryPrimitives.WriteInt32LittleEndian(changed.AsSpan(16),SourceStart+137);
+        RandomAccess.Write(root,changed,SourceStart);
+        Reject("changed-catalog","SOURCE_CATALOG_DIGEST",m=>new CC02JournalSourceEnvelopeV1.Catalog(m,ownRead,id,manifest),4,224);
+        Reject("signed-malformed-layout","SOURCE_CATALOG_RANGE",m=>new CC02JournalSourceEnvelopeV1.Catalog(m,ownRead,id,SHA256.HashData(changed)),4,224);
+        RandomAccess.Write(root,header,SourceStart);
+        var original=new CC02JournalSourceEnvelopeV1.Catalog(new CC02JournalSourceEnvelopeV1.Meter(),ownRead,id,manifest);
+        int runnerStart=SourceStart+136+scope.Length;
+        RandomAccess.Write(root,new byte[]{(byte)(runner[0]^255)},runnerStart);
+        Reject("changed-member","SOURCE_MEMBER_DIGEST",m=>original.Read(m,CC02JournalSourceEnvelopeV1.Member.Runner),1,runner.Length);
+        RandomAccess.Write(root,runner.AsSpan(0,1),runnerStart);
+        RandomAccess.SetLength(root,runnerStart+runner.Length-1);
+        Reject("short-member","SOURCE_SHORT_READ",m=>original.Read(m,CC02JournalSourceEnvelopeV1.Member.Runner),1,runner.Length);
+        return System.Text.Json.JsonSerializer.Serialize(rows);
+    }
+}
+'@
+Add-Type -TypeDefinition ($source + "`n" + $shared + "`n" + $assertions)
+$child = '$ErrorActionPreference=''Stop'''+"`n"+'Add-Type -TypeDefinition @'+[char]39+"`n"+
+    $source+"`n"+$shared+"`n"+[char]39+'@'+"`n"+'[Console]::WriteLine([CC02EnvelopePublicHost]::Receive())'
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
+$command = '-NoLogo -NoProfile -NonInteractive -EncodedCommand ' + $encoded
+if ($command.Length -ge 30000) { throw 'FIXTURE_COMMAND_BOUND' }
+$temp = [IO.Path]::GetTempPath()
+$id = [Guid]::NewGuid().ToString('N')
+$leaf = [IO.Path]::Combine($temp,'cc02-source-reservation-'+$id)
+$clone = [IO.Path]::Combine($temp,'cc02-source-reservation-copy-'+$id)
+$flags = [IO.FileOptions]::WriteThrough -bor [IO.FileOptions]::DeleteOnClose
+$master = $copy = $process = $null
+try {
+    $master = [IO.FileStream]::new($leaf,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None,1,$flags)
+    $manifest = [CC02EnvelopePublicAssertions]::Seed($master.SafeFileHandle,$scope,$runner,$native,$runnerSha,$nativeSha)
+    $start = [Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath,$command)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($start)
+    $endpoint = $process.SafeHandle
+    $born = $ended = $kernel = $user = 0L
+    if (-not [CC02EnvelopePublicHost]::GetProcessTimes($endpoint,[ref]$born,[ref]$ended,[ref]$kernel,[ref]$user) -or
+        $born -le 0 -or $ended -ne 0) { throw 'PUBLIC_CHILD_BIRTH' }
+    $out = $process.StandardOutput.ReadToEndAsync()
+    $err = $process.StandardError.ReadToEndAsync()
+    $inputStream = $process.StandardInput.BaseStream
+    $frame = [CC02EnvelopePublicHost]::Offer($master.SafeFileHandle,$endpoint,$manifest)
+    $inputStream.Write($frame,0,$frame.Length)
+    $inputStream.Flush()
+    $process.StandardInput.Close()
+    if ([CC02EnvelopePublicHost]::WaitForSingleObject($endpoint,12000) -ne 0) { throw 'PUBLIC_CHILD_TERMINAL_UNKNOWN' }
+    $afterBirth = 0L; $exit = [uint32]0
+    if (-not [CC02EnvelopePublicHost]::GetProcessTimes($endpoint,[ref]$afterBirth,[ref]$ended,[ref]$kernel,[ref]$user) -or
+        -not [CC02EnvelopePublicHost]::GetExitCodeProcess($endpoint,[ref]$exit) -or $afterBirth -ne $born -or $ended -lt $born) {
+        throw 'PUBLIC_CHILD_TERMINAL_BINDING'
+    }
+    if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($out,$err),3000)) { throw 'PUBLIC_CHILD_DUAL_EOF' }
+    if ($exit -ne 0 -or $err.Result.Length -ne 0) { throw ('PUBLIC_CHILD_FAILED '+$exit+' '+$err.Result) }
+    $row = $out.Result | ConvertFrom-Json -AsHashtable
+    if ($row.pid -ne $process.Id -or $row.scope -cne (Sha $scope) -or $row.runner -cne $runnerSha -or
+        $row.native -cne $nativeSha -or $row.calls -ne 7 -or $row.requests -ne (224+$scope.Length+$runner.Length+$native.Length)) {
+        throw 'PUBLIC_CHILD_SOURCE_EVIDENCE'
+    }
+    $copy = [IO.FileStream]::new($clone,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None,1,$flags)
+    $self = [Diagnostics.Process]::GetCurrentProcess()
+    try {
+        $negative = [CC02EnvelopePublicAssertions]::Compare($master.SafeFileHandle,$copy.SafeFileHandle,$self.SafeHandle,$manifest,$scope,$runner,$native) |
+            ConvertFrom-Json -AsHashtable
+    } finally { $self.Dispose() }
+    $record = [ordered]@{schema='cc02-source-on-master-public-v1';sourcePosition=16384;appendPosition=98304;
+        publicScopeBytes=$scope.Length;actualRunnerBytes=$runner.Length;actualNativeBytes=$native.Length;
+        catalogSha=( [Convert]::ToHexString($manifest).ToLowerInvariant() );
+        originalFileId=( [Convert]::ToHexString([CC02EnvelopePublicHost]::FileId($master.SafeFileHandle)).ToLowerInvariant() );
+        preparationOperations=3;fileWriteRequestBytes=81920;logicalReservationBytes=98304;
+        isolatedFixtureCommandChars=$command.Length;positive=$row;negative=$negative;originalCreationFiletime=[string]$born;
+        originalExitFiletime=[string]$ended;exit=$exit;twoEof=$true;sourceChildren=1;
+        completeSuiteStarts=0;credentialReads=0;protectedWrites=0}
+} finally {
+    if ($null -ne $process) { $process.Dispose() }
+    if ($null -ne $copy) { $copy.Dispose() }
+    if ($null -ne $master) { $master.Dispose() }
+}
+if ([IO.File]::Exists($leaf) -or [IO.File]::Exists($clone)) { throw 'FIXTURE_OBJECT_CLEANUP' }
+$record['fixtureLeavesRemoved'] = $true
+$json = ($record | ConvertTo-Json -Depth 6 -Compress)
+$result = [IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_SOURCE_ON_MASTER_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try { $result.Write($encoding.GetBytes($json + "`n"));$result.Flush($true) } finally {$result.Dispose()}
+$json

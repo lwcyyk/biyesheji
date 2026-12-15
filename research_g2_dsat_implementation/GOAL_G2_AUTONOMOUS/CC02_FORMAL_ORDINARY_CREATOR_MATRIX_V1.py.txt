@@ -1,0 +1,147 @@
+"""Four distinct suspended-only controls for the documented token entry.
+
+No child is resumed. No original or credential is read. Known failed creation
+with zero returned references permits the next distinct control; partial or
+unreleased references stop the matrix and retain UNKNOWN.
+"""
+import ctypes as c
+from ctypes import wintypes as w
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import traceback
+
+ROOT = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+OUT = ROOT / "CC02_FORMAL_ORDINARY_CREATOR_MATRIX_ACTUAL_V1.json"
+if OUT.exists():
+    raise RuntimeError("MATRIX_ALREADY_RECORDED")
+source = ROOT / "CC02_FORMAL_HOST_SOURCE_DRAFT_V9.py.bin"
+raw = source.read_bytes()
+if hashlib.sha256(raw).hexdigest() != "e13fe5c1212dc1556316080729d53a8fdec05edb59e9dda3510174297ab21f37":
+    raise RuntimeError("MATRIX_SOURCE_BINDING")
+spec = importlib.util.spec_from_loader("_cc02_creator_matrix", loader=None, origin=str(source))
+m = importlib.util.module_from_spec(spec)
+m.__file__ = str(source)
+sys.modules[spec.name] = m
+exec(compile(raw, str(source), "exec"), m.__dict__)
+api = m.Win32(m.new_budget())
+adv = c.WinDLL(r"C:\Windows\System32\advapi32.dll", use_last_error=True)
+create = adv.CreateProcessWithTokenW
+create.restype = w.BOOL
+create.argtypes = (w.HANDLE, w.DWORD, w.LPCWSTR, w.LPWSTR, w.DWORD,
+                   c.c_void_p, w.LPCWSTR, c.c_void_p, c.c_void_p)
+set_token = adv.SetTokenInformation
+set_token.restype = w.BOOL
+set_token.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.DWORD)
+result = {"schema": "cc02-ordinary-creator-suspended-control-matrix-v1", "rows": [],
+          "formal_starts": 0, "formal_input_reads": 0, "credential_reads": 0,
+          "child_resumes": 0, "maximum_distinct_create_calls": 4,
+          "token_handle_desired_access": 0xF01FF, "automatic_retries": 0}
+base_token = None
+descriptor = c.c_void_p()
+try:
+    result["administrator"] = m.verified_admin(api, job_free=False)
+    base_token = api.ordinary_desktop_primary()
+    result["ordinary_origin"] = api.ordinary_primary_origin
+    process_sd = (f"O:{m.OWNER_SID}G:{m.OWNER_SID}D:P(A;;0x001fffff;;;SY)"
+                  "(A;;0x001fffff;;;BA)(A;;RC;;;OW)")
+    api.budget.charge("parse_matrix_default_descriptor_and_release", calls=2)
+    api.win(api.ConvertStringSecurityDescriptorToSecurityDescriptorW(process_sd, 1, c.byref(descriptor), None), "matrix default descriptor")
+    present, defaulted, acl = w.BOOL(), w.BOOL(), c.c_void_p()
+    api.budget.charge("read_matrix_default_acl")
+    api.win(api.GetSecurityDescriptorDacl(descriptor, c.byref(present), c.byref(acl), c.byref(defaulted)), "matrix default ACL")
+    m.need(present.value and acl.value, "MATRIX_DEFAULT_DACL")
+    defaults = c.c_void_p(acl.value)
+    environment = api.standard_environment()
+    for protected_default, stdio in ((False, False), (True, False), (False, True), (True, True)):
+        row = {"hardened_default": protected_default, "stdio": stdio,
+               "state": "UNKNOWN", "create_calls": 0, "resumes": 0}
+        result["rows"].append(row)
+        handles = []
+        process = thread = None
+        captures = []
+        try:
+            duplicate = w.HANDLE()
+            api.budget.charge("duplicate_matrix_primary_all_access")
+            api.win(api.DuplicateTokenEx(base_token.value, 0xF01FF, None, 2, 1, c.byref(duplicate)), "matrix primary token")
+            token = m.OwnedHandle(api, duplicate.value, "matrix_primary")
+            handles.append(token)
+            if protected_default:
+                api.budget.charge("set_matrix_primary_default_dacl")
+                api.win(set_token(token.value, 6, c.byref(defaults), c.sizeof(defaults)), "matrix token default DACL")
+            startup = m.StartupInfo()
+            startup.size = c.sizeof(startup)
+            child_ends = []
+            if stdio:
+                r0, w0 = api.pipe(child_reads=True)
+                r1, w1 = api.pipe(child_reads=False)
+                r2, w2 = api.pipe(child_reads=False)
+                handles.extend((r0, w0, r1, w1, r2, w2))
+                startup.flags = 0x100
+                startup.stdin, startup.stdout, startup.stderr = r0.value, w1.value, w2.value
+                child_ends = [r0, w0, w1, w2]
+            command = subprocess.list2cmdline((str(m.INTERPRETER), "-I", "-S", "-B", "-u", "-X", "utf8", "-c", "pass"))
+            pi = m.ProcessInfo()
+            api.budget.charge("CreateProcessWithTokenW_suspended_matrix")
+            api.budget.process_starts += 1
+            m.need(api.budget.process_starts <= 4, "MATRIX_CREATION_COUNT")
+            row["create_calls"] = 1
+            ok = bool(create(token.value, 0, str(m.INTERPRETER), c.create_unicode_buffer(command),
+                m.CREATE_SUSPENDED | m.CREATE_UNICODE_ENVIRONMENT | m.CREATE_NO_WINDOW,
+                environment, str(m.INTERPRETER.parent), c.byref(startup), c.byref(pi)))
+            error = c.get_last_error()
+            row["outputs"] = {"pid": int(pi.pid), "process_present": bool(pi.process), "thread_present": bool(pi.thread)}
+            row["winerror"] = 0 if ok else error
+            if not ok:
+                m.need(not pi.process and not pi.thread and not pi.pid, "MATRIX_PARTIAL_CREATION_UNKNOWN")
+                row["state"] = "CREATE_RETURNED_FALSE_ZERO_REFERENCES"
+                continue
+            process = m.OwnedHandle(api, pi.process, "matrix_original_process")
+            thread = m.OwnedHandle(api, pi.thread, "matrix_original_thread")
+            handles.extend((process, thread))
+            facts = api.fingerprint(process, expected_pid=int(pi.pid))
+            row["original"] = facts
+            row["actual_token"] = api.token(process)
+            sd = api.descriptor(process)
+            row["descriptor"] = {k: v for k, v in sd.items() if k != "raw"}
+            for handle in child_ends:
+                handle.close()
+            if stdio:
+                captures = [m.PipeCapture(api, r1, 4096), m.PipeCapture(api, r2, 4096)]
+                for capture in captures:
+                    capture.start()
+            api.budget.charge("terminate_unresumed_public_matrix_process", tail=True)
+            api.win(api.TerminateProcess(process.value, 254), "stop unresumed matrix original")
+            m.need(api.wait(process, 5000, tail=True), "MATRIX_ORIGINAL_TERMINAL_UNKNOWN")
+            row["terminal"] = api.terminal_fingerprint(process, facts)
+            row["exit"] = api.exit_code(process)
+            if stdio:
+                row["streams"] = [{"raw_hex": capture.confirmed(5).hex(), "eof": capture.eof} for capture in captures]
+            row["state"] = "CREATED_ORDINARY_UNRESUMED_AND_STOPPED"
+        finally:
+            if process is not None and not process.closed and not api.wait(process, 0, tail=True):
+                api.budget.retained.append(process)
+                raise m.HostUnknown("MATRIX_LIVE_ORIGINAL_RETAINED")
+            for handle in reversed(handles):
+                handle.close(tail=True)
+            row["handles_closed"] = all(handle.closed for handle in handles)
+    result["matrix_complete"] = True
+except BaseException:
+    api.budget.cleanup = True
+    result["matrix_complete"] = False
+    result["traceback"] = traceback.format_exc()
+finally:
+    if base_token is not None:
+        base_token.close(tail=True)
+    if descriptor.value:
+        api.LocalFree(descriptor)
+result["counter"] = api.budget.snapshot()
+result["retained_ownership"] = bool(api.budget.retained)
+with OUT.open("xb") as file:
+    file.write((json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+    file.flush()
+    os.fsync(file.fileno())

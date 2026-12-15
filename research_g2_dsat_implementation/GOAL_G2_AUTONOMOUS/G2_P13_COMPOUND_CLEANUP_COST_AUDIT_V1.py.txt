@@ -1,0 +1,202 @@
+"""Existing cleanup methods on coherent nine-owner states; no Windows calls."""
+from pathlib import Path
+from _sha2 import sha256
+import ast,json,os,sys,threading,types
+assert sys.version_info[:3]==(3,12,14)
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+source=Path(r'D:\毕业设计\auth-lifecycle\tests\test_job_membership_native_qualification_zip_source_view_v13.py')
+raw=source.read_bytes()
+assert sha256(raw).hexdigest()=='bf3c8a8e4526ac73984fec5f70c7889f800e8bbddd24adacfc19b7fa4b449958'
+t=ast.parse(raw)
+def node(tree,name):return next(n for n in tree.body if getattr(n,'name',None)==name)
+def ref(p):
+    b=p.read_bytes();return dict(path=str(p),bytes=len(b),sha256=sha256(b).hexdigest())
+definitions=R/'G2_P13_CLEANUP_FAILURE_FORMAT_AUDIT_V2.py.txt'
+prefix=[]
+for n in ast.parse(definitions.read_bytes()).body:
+    if isinstance(n,ast.Assign) and any(isinstance(v,ast.Name) and v.id=='candidate' for v in n.targets):break
+    prefix.append(n)
+base={}
+exec(compile(ast.Module(body=prefix,type_ignores=[]),str(definitions)+'#definitions','exec'),base)
+ns=base['ns'];canonical=base['canonical'];SELF=base['SELF'];Meter=base['Meter']
+native=node(t,'Native');controller=node(t,'controller')
+extra=[node(native,n) for n in ('request_stop','snapshot','verify_job','process_memory_metadata')]
+extra += [node(t,'observe_exit'),node(node(t,'Bus'),'join_after_stop')]
+exec(compile(ast.Module(body=extra,type_ignores=[]),SELF,'exec'),ns)
+verify_expr=next(n for n in ast.walk(controller) if isinstance(n,ast.Expr)
+    and isinstance(n.value,ast.Call) and isinstance(n.value.func,ast.Attribute)
+    and n.value.func.attr=='verify_job' and n.value.args
+    and isinstance(n.value.args[0],ast.Name) and n.value.args[0].id=='inner')
+arm=ast.FunctionDef(name='controller',args=ast.arguments(posonlyargs=[],args=[],kwonlyargs=[],kw_defaults=[],defaults=[]),
+    body=[verify_expr],decorator_list=[])
+ast.fix_missing_locations(arm)
+exec(compile(ast.Module(body=[arm],type_ignores=[]),SELF,'exec'),ns)
+class Scalar:
+    def __init__(self,v=0):self.value=v
+class Buffer:
+    def __init__(self,size):self.b=bytearray(size)
+    def view(self):return memoryview(self.b)
+    @property
+    def raw(self):return bytes(self.b)
+ns['ctypes']=types.SimpleNamespace(arguments=lambda args:tuple(args),
+    c_uint32=Scalar,create_string_buffer=Buffer,byref=lambda x:x,sizeof=lambda x:144)
+U64=(1<<64)-1;U32=(1<<32)-1
+def h(i):return U64-15-4*i
+context=base['context']
+groups=('STOP','CHILD','CLOSE','SNAPSHOT','JOIN','WATCHDOG')
+class Thread:
+    def __init__(self,name):self.name=name
+    def join(self,seconds):return None
+    def is_alive(self):return False
+rows=[];max_payload=None;max_row=None
+for mode in ('CLOCK_ALLOCATION_FAILURE','NATIVE_RETURN_FAILURE'):
+ for bits in range(64):
+    selected={name for i,name in enumerate(groups) if bits&(1<<i)}
+    owned={h(0):dict(label='R',kind='Job'),
+      h(1):dict(label='H_s',kind='process'),h(2):dict(label='L_s',kind='observer_process'),
+      h(3):dict(label='W_s',kind='observer_process'),
+      h(4):dict(label='H_s.stdin.w',kind='pipe'),h(5):dict(label='H_s.stdout.r',kind='pipe'),
+      h(6):dict(label='H_s.stderr.r',kind='pipe'),
+      h(7):dict(label='O_query',kind='Job_query'),h(8):dict(label='I_query',kind='Job_query')}
+    children=[dict(role=role,process=h(i+1),
+      identity=dict(context['controller'],pid=U32-i-1)) for i,role in enumerate(('H_s','L_s','W_s'))]
+    children[0].update(thread=h(20),input=h(4),output=h(5),error=h(6),resumed=True)
+    for c in children[1:]:c['P_resume_permit_issued']=True
+    assert len(owned)==9
+    assert all(owned[c['process']]['kind'] in ('process','observer_process') for c in children)
+    assert all(owned[h(i)]['kind']=='pipe' for i in (5,6))
+    x=types.SimpleNamespace(meter=Meter(),lock=threading.RLock(),evidence=None,policy={
+      'resources':[{}, {}, {}, {}, {'approved_limit':{'per_role':{
+        role:dict(working_set_bytes=268435456,commit_bytes=268435456)
+        for role in ('H_s','L_s','W_s')}}}]},
+      owned=owned,pending={},log=[],native_return_slots={},active_native_calls=set(),
+      return_slot_recovery_attempted=set(),ownership_unknown=False,close_attempted=set(),
+      quarantined=set(),reader_threads=[],watchdogs=[],
+      _api_codes={'CloseHandle':19,'TerminateJobObject':18,'WaitForSingleObject':16,
+        'GetExitCodeProcess':17,'K32GetProcessMemoryInfo':32,'QueryInformationJobObject':2})
+    x.meter.used.update(native=100,clock=10000);x.phase='MAIN'
+    x.ACCOUNT=lambda:types.SimpleNamespace(active=0,total=3,limited=3)
+    x.PIDS=lambda:types.SimpleNamespace(assigned=0,listed=0,pids=(0,0,0))
+    x.EXT=lambda:types.SimpleNamespace(basic=types.SimpleNamespace(active=1,flags=0x2000))
+    x.stop_requests={}
+    class Slot:
+        def __init__(self,op=0,result=0,error=0):
+            self.stage=0;self.op=op;self.value=result;self.error=error;self.acks=0
+        @property
+        def result(self):return self.value
+        @property
+        def last_error(self):return self.error
+        def ack(self):self.acks+=1
+        def snapshot(self):
+            return dict(stage=self.stage,opcode=self.op,return_kind=1 if self.op==16 else 0,
+              raw_return=self.value,last_error=self.error,effect=0,handle_count=0,
+              handle0=0,handle1=0,pid=0,tid=0,raw_transferred=0)
+    def faulting_api(op):
+        return (x.phase=='MAIN' and op==2) or (
+          x.phase in selected and
+          ((x.phase=='STOP' and op==18) or (x.phase=='CHILD' and op==32) or
+           (x.phase=='CLOSE' and op==19) or (x.phase=='SNAPSHOT' and op==2)))
+    def invoke(f,op,args):
+        assert not x.lock._is_owned()
+        f.op=op;f.stage=2;f.value=0 if op==16 else 1;f.error=0;x.last_op=op
+        if mode=='NATIVE_RETURN_FAILURE' and faulting_api(op):
+            f.value=0;f.error=5
+        if op==17:args[1].value=1
+        if op==32 and f.value:
+            for offset in (8,16,64,72):
+                args[1].view()[offset:offset+8]=(4096).to_bytes(8,'little')
+    x._abi=types.SimpleNamespace(Frame=Slot,invoke=invoke)
+    def monotonic():
+        if mode=='CLOCK_ALLOCATION_FAILURE' and x.active_native_calls and faulting_api(x.last_op):
+            raise MemoryError()
+        if not x.active_native_calls and x.phase in selected and x.phase in ('JOIN','WATCHDOG'):
+            raise MemoryError()
+        return 1.25
+    ns['time']=types.SimpleNamespace(monotonic=monotonic)
+    for name in ('call','good','recover_returned_slots','_append_log_once','verify_job','process_memory_metadata'):
+        setattr(x,name,types.MethodType(ns[name],x))
+    def wrap(name,phase):
+        def action(*args,**kwargs):
+            x.phase=phase
+            return ns[name](x,*args,**kwargs)
+        return action
+    x.close=wrap('close','CLOSE')
+    x.request_stop=wrap('request_stop','STOP')
+    x.snapshot=wrap('snapshot','SNAPSHOT')
+    reader_threads=[(Thread('R58-H_s'),h(5)),(Thread('R58-H_s.err'),h(6))]
+    x.reader_threads=list(reader_threads)
+    bus=types.SimpleNamespace(native=x,readers=reader_threads,emergency=[])
+    def join():
+        x.phase='JOIN';return ns['join_after_stop'](bus)
+    bus.join_after_stop=join
+    def observe(native,child):
+        x.phase='CHILD';return ns['observe_exit'](native,child)
+    original_observe=ns['observe_exit']
+    ns['observe_exit_original']=original_observe
+    # cleanup resolves this global; its original function is kept separately.
+    def observed(native,child):
+        x.phase='CHILD';return ns['observe_exit_original'](native,child)
+    ns['observe_exit']=observed
+    watch=Thread('R58-controller-deadline')
+    x.watchdogs=[(watch,h(0))]
+    finished=types.SimpleNamespace(set=lambda:setattr(x,'phase','WATCHDOG'))
+    # Two returned inactive reader slots are a conservative source-region state.
+    # Their same-Windows joint scheduling is expressly outside this fixture.
+    for seq,index in ((98,5),(99,6)):
+        f=Slot(22,1,0);f.stage=2
+        x.native_return_slots[seq]=f
+        x.pending[seq]=dict(api='ReadFile',sequence=seq,role='P',returned='UNKNOWN',
+          read_handle=h(index),cleanup=False,admitted_monotonic=1.0,returned_monotonic='UNKNOWN')
+    ns.update(native=x,inner=h(8))
+    failure=None
+    try:ns['controller']()
+    except (MemoryError,OSError) as e:failure=ns['diagnostic'](e)
+    assert failure and failure['complete']
+    x.phase='INITIAL_RECOVERY'
+    result=ns['cleanup'](x,bus,h(0),children,(finished,watch))
+    result['P_OUTSIDE_R_CONFIRMED_BEFORE_CHILD']=True
+    assert not x.active_native_calls and not x.pending
+    assert len(result['abi_return_slot_recovery'])<=17
+    assert all(d['complete'] for d in result['errors'])
+    payload=dict(context,exit=result,children=children,failure=failure,local_observations_ok=False)
+    eb=len(canonical(payload))
+    stop=dict(context,record=dict(origin='P_STOP_AND_EXIT',barrier_observed=False,exit=result,error=failure),
+      P_counter_snapshot_before_emission=x.meter.used)
+    sb=len(canonical(stop))
+    row=dict(mode=mode,flags=sorted(selected),EXIT_bytes=eb,STOP_witness_bytes=sb,
+      cleanup_errors=len(result['errors']),retained_frames=len(x.native_return_slots),
+      recovery_rows=len(result['abi_return_slot_recovery']),
+      native_method_calls_after_seed=x.meter.used['native']-100,
+      fits16KiB=eb<=16384,fits32KiB=eb<=32768,fits64KiB=eb<=65536)
+    rows.append(row)
+    if max_row is None or eb>max_row['EXIT_bytes']:
+        max_payload=payload;max_row=row
+    ns['observe_exit']=ns['observe_exit_original']
+assert len(rows)==128
+def save(name,value):
+    b=json.dumps(value,ensure_ascii=False,indent=2).encode()+b'\n'
+    with (R/name).open('xb') as f:
+        assert f.write(b)==len(b);f.flush();os.fsync(f.fileno())
+save('G2_P13_COMPOUND_CLEANUP_MAX_MEMORY_EXIT_V1.json',max_payload)
+out=dict(schema='g2-P13-compound-cleanup-source-region-cost-projection/1',
+ state='PASS128_MEMORY_COMBINATIONS; GENERAL_FAILURE_CAPACITY_REMAINS_OPEN',
+ source=ref(source),audit=ref(Path(__file__)),cases=rows,maximum=max_row,
+ maximum_memory_payload=ref(R/'G2_P13_COMPOUND_CLEANUP_MAX_MEMORY_EXIT_V1.json'),
+ exact_methods=['cleanup','Native.call','Native.good','Native.close','Native.request_stop',
+  'Native.snapshot','Native.verify_job','Native.process_memory_metadata','observe_exit',
+  'Bus.join_after_stop','Meter.now','diagnostic','canonical'],
+ source_ownership=dict(total=9,processes=3,pipes=3,Jobs=3,reader_process_handle_aliases=0),
+ substitutions=['In-memory ABI, buffers/structs, admission, clocks, threads and identities',
+  'Only the existing controller inner-Job query expression is invoked, not its entry',
+  'Two inactive returned reader Frames are seeded as a conservative source-region state',
+  'Original source frames retained; audit-only injection frames removed',
+  'Native clock-return MemoryError and selected BOOL failure5 are enumerated; other error families remain separate'],
+ per_artifact_proof_scope='128 named typed memory combinations; no universal error/allocator/transport certificate',
+ same_Windows_joint_reachability='UNKNOWN',actual_formal_excess='UNKNOWN',
+ project_source_edits=0,original_full_entry_runs=0,project_Windows_Native_calls=0,
+ Jobs_created=0,formal_Native_starts=0,formal_quota_consumed=0,remaining_formal_quota=1,
+ new_research_candidate_mechanisms=0,separation_claims=0,
+ full_G4=False,full_B_H=False,full_R1_R8=False,G2_GOAL_COMPLETED=False)
+save('G2_P13_COMPOUND_CLEANUP_COST_ACTUAL_V1.json',out)
+print(json.dumps(dict(state=out['state'],cases=len(rows),maximum=max_row,
+ max_recovery_rows=max(r['recovery_rows'] for r in rows),formal_Native_starts=0)))

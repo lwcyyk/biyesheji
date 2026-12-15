@@ -1,0 +1,47 @@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$d=Get-Content -LiteralPath 'CC02_FOUR_PHASE_HOSTED_RUNNER_DEPENDENCY_ROOT_ACTUAL_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$s=Get-Content -LiteralPath 'CC02_FOUR_PHASE_HOSTED_RUNNER_OFFLINE_SIGNATURE_ACTUAL_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+if(!$s.signatureMathematics -or !$s.previousBlockMapDigestBound -or $s.previousBlockMapSha256 -cne $d.blockMapSha256){
+    throw 'Signed Appx block-map source'
+}
+function Read-Exact([string]$name,[int]$bounds){
+    $f=[IO.FileStream]::new($name,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try{
+        if($f.Length -le 0 -or $f.Length -gt $bounds){throw 'Preparation input width'}
+        $b=[byte[]]::new([int]$f.Length);$f.ReadExactly($b)
+        return ,$b
+    }finally{$f.Dispose()}
+}
+function Sha([byte[]]$v){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($v)).ToLowerInvariant()}
+$pkg=$d.installedPackage.installLocation
+$actualEngineRoot=Join-Path $pkg 'dependencies\native\powershell'
+if($actualEngineRoot -cne $PSHOME){throw 'Actual live engine root changed'}
+$map=Read-Exact (Join-Path $pkg 'AppxBlockMap.xml') 5800000
+$tpa=Read-Exact (Join-Path $root 'CC02_FOUR_PHASE_R5_PUBLIC_CORECLR_TPA_V1.txt') 48000
+if((Sha $map) -cne $d.blockMapSha256 -or (Sha $tpa) -cne $d.tpaSha256){throw 'Recorded source bytes changed'}
+$names=@($utf8.GetString($tpa).Split([IO.Path]::PathSeparator))+@((Join-Path $actualEngineRoot 'coreclr.dll'))
+$relative=[string[]]@(foreach($n in $names){
+    if(!$n.StartsWith($actualEngineRoot+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Actual declared path outside package runtime'}
+    [IO.Path]::GetRelativePath($pkg,$n)
+})
+Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_HOSTED_RUNNER_OFFLINE_BLOCKS_V1.cs.txt'),$utf8)) -ErrorAction Stop
+$watch=[Diagnostics.Stopwatch]::StartNew()
+$o=[CC02OfflineAppxBlocks]::Verify($pkg,$map,$relative)
+$watch.Stop()
+$result=[ordered]@{schema='cc02-installed-appx-runtime-block-integrity-v1';recordedAt=(Get-Date).ToString('o');protectedPackageRoot=$pkg;
+    signedBlockMapSha256=$d.blockMapSha256;tpaSha256=$d.tpaSha256;filesVerified=$o.Files.Count;expectedFiles=279;
+    contentReadRequests=$o.ContentReadRequests;sourceManifestReadRequests=$map.Length+$tpa.Length;priorDiagnosticInputBytes=5767067;
+    metadataCalls=$o.MetadataCalls;fileOpens=$o.NativeFileOpens;verifiedBlocks=$o.VerifiedBlocks;elapsedMs=$watch.ElapsedMilliseconds;
+    firstFailure=$o.Failure;actualBlocksMatch=$o.Files.Count -eq 279 -and !$o.Failure;files=$o.Files;
+    signerTrustCurrentPolicy='INCOMPLETE_OFFLINE_TIMESTAMP_REVOCATION';formalDependencyAdmission='INCOMPLETE';
+    formalStarts=0;credentialsRead=0;protectedWrites=0}
+$p=Join-Path $root 'CC02_FOUR_PHASE_HOSTED_RUNNER_OFFLINE_BLOCKS_ACTUAL_V1.json'
+$f=[IO.FileStream]::new($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$b=$utf8.GetBytes(($result|ConvertTo-Json -Depth 13 -Compress)+[char]10);$f.Write($b);$f.Flush($true)}
+finally{$f.Dispose()}
+[ordered]@{match=$result.actualBlocksMatch;files=$result.filesVerified;blocks=$result.verifiedBlocks;
+    bodyReadRequests=$result.contentReadRequests;sourceManifestReadRequests=$result.sourceManifestReadRequests;
+    elapsedMs=$result.elapsedMs;firstFailure=$o.Failure}|ConvertTo-Json -Compress

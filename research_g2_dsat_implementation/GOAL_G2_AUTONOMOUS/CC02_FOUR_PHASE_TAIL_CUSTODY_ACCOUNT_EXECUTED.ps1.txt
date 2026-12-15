@@ -1,0 +1,92 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function CodeOf([string]$name,[string]$expected){
+    $path=Join-Path $root $name
+    $bytes=[IO.File]::ReadAllBytes($path)
+    if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $expected){throw 'RECEIVER_SOURCE_SHA'}
+    $body=[regex]::Match($utf8.GetString($bytes),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+    if(!$body){throw 'RECEIVER_SOURCE_MISSING'}
+    return $body.Replace("`r`n","`n")
+}
+$old=CodeOf 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V5.ps1' 'e793d7a2ae2988c8c916bc43cd0ddc36391d3036eeaa7b8d729a4dce3095e720'
+$path=Join-Path $root 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V15.ps1'
+$lock=((Get-Content -LiteralPath (Join-Path $root 'SOURCE_LOCK.json') -Raw)|ConvertFrom-Json -AsHashtable).cc02_four_phase_pending_seal_custody_v1.files
+$pin=($lock|Where-Object {[IO.Path]::GetFileName($_.path) -ceq ([IO.Path]::GetFileName($path))}).sha256
+$now=CodeOf 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V15.ps1' $pin
+$first='        foreach(var resource in new IDisposable[]{raw,control,journal}) {'
+$last='                try {Release(m,resource);} catch {o.result=2;o.issue="RECEIVER_CLOSE_UNKNOWN";}'
+$originalRegion=$first+"`n"+$last+"`n            }"
+if(!$old.Contains($originalRegion)){throw 'ARCHIVE_OLD_CLOSE_REGION'}
+$currentRegion=@'
+            try {Release(m,o.pendingRaw);o.pendingRaw=null;}
+            catch {o.result=2;o.issue="RECEIVER_CLOSE_UNKNOWN";}
+            try {Release(m,o.pendingControl);o.pendingControl=null;}
+            catch {o.result=2;o.issue="RECEIVER_CLOSE_UNKNOWN";}
+'@
+if(!$now.Contains($currentRegion) -or !$now.Contains('journal=receiptHandle;') -or $now.Contains('BindJournal(m,')){
+    throw 'CURRENT_BORROWED_CLOSE_REGION'
+}
+$oldMethod=@'
+    public static int AuditClose(NamedPipeServerStream raw,NamedPipeServerStream control,SafeFileHandle journal) {
+        var m=new Meter{Closing=true};var o=new Outcome();
+'@ + "`n" + $originalRegion + @'
+
+        if(o.issue!=null)throw new InvalidOperationException(o.issue);
+        return m.Tail;
+    }
+'@
+$newMethod=@'
+    public static int AuditClose(NamedPipeServerStream raw,NamedPipeServerStream control) {
+        long future=Stopwatch.GetTimestamp()+10*Stopwatch.Frequency;
+        var m=new Meter(future,future){Closing=true};var o=new Outcome{pendingRaw=raw,pendingControl=control};
+'@ + "`n" + $currentRegion + @'
+
+        if(o.issue!=null||o.pendingRaw!=null||o.pendingControl!=null)throw new InvalidOperationException("CLOSE_REMAINS_PENDING");
+        return m.Tail;
+    }
+'@
+$old=$old.Insert($old.LastIndexOf('}'),"`n"+$oldMethod+"`n")
+$now=$now.Insert($now.LastIndexOf('}'),"`n"+$newMethod+"`n")
+Add-Type -TypeDefinition $old
+Add-Type -TypeDefinition $now
+function New-Pipe {
+    [IO.Pipes.NamedPipeServerStream]::new('cc02-close-proof-'+[Guid]::NewGuid().ToString('N'),[IO.Pipes.PipeDirection]::In)
+}
+$file=[IO.Path]::Combine([IO.Path]::GetTempPath(),'cc02-tail-account-'+[Guid]::NewGuid().ToString('N'))
+$master=[IO.FileStream]::new($file,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,
+    ([IO.FileShare]::Read -bor [IO.FileShare]::Delete),1,[IO.FileOptions]::DeleteOnClose)
+try{
+    $payload=[byte[]]@(3,4,8);$master.Write($payload);$master.Flush($true)
+    $original=$master.SafeFileHandle
+    $copy=[IO.FileStream]::new($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,
+        ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete),1)
+    $journal=$copy.SafeFileHandle
+    $channels=@((New-Pipe),(New-Pipe),(New-Pipe),(New-Pipe))
+    try{
+        $handles=@($channels[0].SafePipeHandle,$channels[1].SafePipeHandle,$channels[2].SafePipeHandle,$channels[3].SafePipeHandle)
+        $earlier=[CC02RunReceiverV5]::AuditClose($channels[0],$channels[1],$journal)
+        if($earlier -ne 3 -or !$journal.IsClosed -or !$handles[0].IsClosed -or !$handles[1].IsClosed -or $original.IsClosed){
+            throw 'HISTORICAL_REAL_CLOSE_COUNT'
+        }
+        $latest=[CC02RunReceiverV15]::AuditClose($channels[2],$channels[3])
+        $bytes=[byte[]]::new($payload.Length)
+        if($latest -ne 2 -or !$handles[2].IsClosed -or !$handles[3].IsClosed -or $original.IsClosed -or
+            [IO.RandomAccess]::Read($original,$bytes,0) -ne $payload.Length -or
+            [Convert]::ToHexString($bytes) -cne [Convert]::ToHexString($payload)){throw 'CURRENT_MASTER_STILL_BORROWED'}
+    }finally{foreach($sock in $channels){$sock.Dispose()};$copy.Dispose()}
+}finally{$master.Dispose()}
+if([IO.File]::Exists($file)){throw 'PUBLIC_FIXTURE_FILE_RECLAIM'}
+$pending=Get-Content -LiteralPath (Join-Path $root 'CC02_FOUR_PHASE_PENDING_SEAL_CUSTODY_ACTUAL_V1.json') -Raw|ConvertFrom-Json -AsHashtable
+if($pending.file.normalTailReservations -ne 3){throw 'ASYNC_SEAL_RESERVATION_EVIDENCE'}
+$baseline=70+26+19+3
+$current=$baseline+($latest-$earlier)+($pending.file.normalTailReservations-2)+8+2
+if($baseline -ne 118 -or $current -ne 128){throw 'TAIL_ACCOUNT_ARITHMETIC'}
+$result=([ordered]@{schema='cc02-tail-custody-account-v1';historicalActualOwnedCloseCalls=$earlier;currentActualOwnedCloseCalls=$latest;
+    distinctOldJournalClosed=$true;retainedCurrentMasterReadback=$true;newSealReservedCalls=$pending.file.normalTailReservations;
+    historicalCoreTail=$baseline;conditionalRecomputedTail=$current;conditionalTailLimit=128;formalJointProofComplete=$false;
+    fourPhaseStarts=0;credentialReads=0;protectedWrites=0}|ConvertTo-Json -Compress)
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_TAIL_CUSTODY_ACCOUNT_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$out.Write($utf8.GetBytes($result+[char]10));$out.Flush($true)}finally{$out.Dispose()}
+$result

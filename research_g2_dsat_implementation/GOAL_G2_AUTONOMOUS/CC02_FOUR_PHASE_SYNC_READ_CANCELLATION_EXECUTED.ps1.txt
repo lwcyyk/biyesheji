@@ -1,0 +1,137 @@
+$ErrorActionPreference='Stop'
+$path=[IO.Path]::GetFullPath('CC02_FOUR_PHASE_SYNC_READ_CANCELLATION_ACTUAL_V1.json')
+if([IO.File]::Exists($path)){throw 'SYNC_READ_FIXTURE_ALREADY_RECORDED'}
+Add-Type @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02PublicSyncRead
+{
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool CreatePipe(out SafeFileHandle read, out SafeFileHandle write, IntPtr attributes, uint size);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool WriteFile(SafeFileHandle file, byte[] buffer, uint count, out uint written, IntPtr overlap);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool ReadFile(SafeFileHandle file, IntPtr buffer, uint count, out uint read, IntPtr overlap);
+    [DllImport("kernel32.dll")]
+    static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern SafeWaitHandle OpenThread(uint desired, bool inherit, uint id);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern uint GetThreadId(SafeWaitHandle thread);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern uint WaitForSingleObject(SafeWaitHandle thread, uint millis);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool CancelSynchronousIo(SafeWaitHandle thread);
+
+    public sealed class Observation
+    {
+        public bool firstReadOk, managedWaitExpired, nativeThreadStillLive, threadIdentityMatches, cancelReturned,
+            secondReadReturned, secondReadOk, threadTerminal, prefixPreserved,
+            suffixUncommittedAndUnchanged, eofAfterWriterClose, fixtureReleased, pass;
+        public uint firstBytes, secondBytes, eofReadBytes, readerThreadId;
+        public int firstCode, secondCode, eofCode, cancelCode, concretePendingRequest=16384, cancelCalls;
+        public string issue, threadIssue;
+    }
+
+    static void Need(bool fact, string issue)
+    {
+        if(!fact)throw new InvalidOperationException(issue);
+    }
+
+    public static Observation Run()
+    {
+        var result=new Observation();
+        SafeFileHandle read=null, write=null;
+        SafeWaitHandle reader=null;
+        byte[] incoming=new byte[23];
+        for(int i=0;i<incoming.Length;i++)incoming[i]=(byte)(35+i*31);
+        byte[] knownAndLoaned=new byte[23+16384];
+        Array.Fill(knownAndLoaned,(byte)0x8d);
+        GCHandle pinned=default;
+        var entered=new ManualResetEventSlim();
+        var done=new ManualResetEventSlim();
+        Thread worker=null;
+        try
+        {
+            if(!CreatePipe(out read,out write,IntPtr.Zero,0))throw new Win32Exception(Marshal.GetLastWin32Error());
+            Need(WriteFile(write,incoming,(uint)incoming.Length,out uint sent,IntPtr.Zero)&&sent==incoming.Length,"PUBLIC_PREFIX_WRITE");
+            pinned=GCHandle.Alloc(knownAndLoaned,GCHandleType.Pinned);
+            IntPtr address=pinned.AddrOfPinnedObject();
+            worker=new Thread(() =>
+            {
+                try
+                {
+                    uint id=GetCurrentThreadId();
+                    result.readerThreadId=id;
+                    reader=OpenThread(0x00100801,false,id);
+                    if(reader.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    result.firstReadOk=ReadFile(read,address,23,out uint known,IntPtr.Zero);
+                    result.firstCode=result.firstReadOk?0:Marshal.GetLastWin32Error();
+                    result.firstBytes=known;
+                    if(!result.firstReadOk||known!=23)throw new InvalidOperationException("PUBLIC_PREFIX_READ");
+                    entered.Set();
+                    result.secondReadOk=ReadFile(read,IntPtr.Add(address,23),16384,out uint pending,IntPtr.Zero);
+                    result.secondCode=result.secondReadOk?0:Marshal.GetLastWin32Error();
+                    result.secondBytes=pending;
+                    result.secondReadReturned=true;
+                }
+                catch(Exception error){result.threadIssue=error.Message;}
+                finally{done.Set();}
+            }) { IsBackground=true };
+            worker.Start();
+            Need(entered.Wait(3000),"PUBLIC_READER_NOT_ARMED");
+            result.threadIdentityMatches=GetThreadId(reader)==result.readerThreadId;
+            Need(result.threadIdentityMatches,"PUBLIC_THREAD_REFERENCE");
+            result.managedWaitExpired=!done.Wait(100);
+            result.nativeThreadStillLive=WaitForSingleObject(reader,0)==258;
+            Need(result.managedWaitExpired&&result.nativeThreadStillLive,"PUBLIC_PENDING_PRECONDITION");
+            result.cancelCalls++;
+            result.cancelReturned=CancelSynchronousIo(reader);
+            result.cancelCode=result.cancelReturned?0:Marshal.GetLastWin32Error();
+            if(!result.cancelReturned)throw new Win32Exception(result.cancelCode);
+            Need(done.Wait(3500),"ORIGINAL_READ_STILL_UNKNOWN");
+            result.threadTerminal=WaitForSingleObject(reader,3500)==0;
+            Need(result.threadTerminal,"PUBLIC_THREAD_EXIT_UNKNOWN");
+            result.prefixPreserved=knownAndLoaned.AsSpan(0,23).SequenceEqual(incoming);
+            result.suffixUncommittedAndUnchanged=true;
+            for(int i=23;i<knownAndLoaned.Length;i++)if(knownAndLoaned[i]!=0x8d)result.suffixUncommittedAndUnchanged=false;
+            write.Dispose();
+            bool eof=ReadFile(read,IntPtr.Add(address,23),1,out uint tail,IntPtr.Zero);
+            result.eofCode=eof?0:Marshal.GetLastWin32Error();
+            result.eofReadBytes=tail;
+            result.eofAfterWriterClose=!eof&&result.eofCode==109&&tail==0;
+        }
+        catch(Exception error){result.issue=error.Message;}
+        finally
+        {
+            if(write!=null&&!write.IsClosed)write.Dispose();
+            bool complete=worker==null||worker.Join(5000);
+            if(complete)
+            {
+                reader?.Dispose();read?.Dispose();
+                if(pinned.IsAllocated)pinned.Free();
+                entered.Dispose();done.Dispose();
+                result.fixtureReleased=true;
+            }
+        }
+        result.pass=result.issue==null&&result.threadIssue==null&&result.firstBytes==23&&result.managedWaitExpired&&
+            result.nativeThreadStillLive&&result.cancelCalls==1&&result.cancelReturned&&result.secondReadReturned&&
+            !result.secondReadOk&&result.secondCode==995&&result.secondBytes==0&&result.threadTerminal&&
+            result.prefixPreserved&&result.suffixUncommittedAndUnchanged&&result.eofAfterWriterClose&&result.fixtureReleased;
+        return result;
+    }
+}
+'@
+$result=[CC02PublicSyncRead]::Run()
+$record=[ordered]@{schema='cc02-public-sync-read-cancellation-v1';result=$result;actualFourPhaseStarts=0;
+    credentialReads=0;protectedWrites=0;otherProcessRequests=0;externalCancellation=0}
+$j=$record|ConvertTo-Json -Depth 7 -Compress
+$buf=[Text.UTF8Encoding]::new($false).GetBytes($j+([string][char]10))
+$f=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew)
+try{$f.Write($buf,0,$buf.Length);$f.Flush($true)}finally{$f.Dispose()}
+$j

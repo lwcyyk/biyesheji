@@ -1,0 +1,113 @@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$read={param($leaf) [IO.File]::ReadAllText((Join-Path $root $leaf),$utf8)}
+function Write-New([string]$path,[byte[]]$raw){
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($raw);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Sha([byte[]]$raw){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant()}
+$previous=& $read 'CC02_FOUR_PHASE_SUPERVISOR_FINAL_REPORT_EXECUTED.ps1.txt'
+$i=$previous.IndexOf('$ancestor=')
+$j=$previous.IndexOf('$receiver=[regex]::Match')
+if($i -lt 0 -or $j -le $i){throw 'Compiler definition boundary'}
+. ([ScriptBlock]::Create($previous.Substring($i,$j-$i).Replace('CC02FinalReportFixture','CC02TypedOuterLanesFixture')))
+$source=(& $read 'CC02_FOUR_PHASE_SUPERVISOR_FINAL_REPORT_ACTUAL_V1.json') | ConvertFrom-Json -AsHashtable
+$rx=[regex]::Match((& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$rx){throw 'Receiver member absent'}
+$laneSource='CC02_FOUR_PHASE_OUTER_INHERITED_LANES_V3.cs.txt'
+$fixtureSource='CC02_FOUR_PHASE_OUTER_FINISH_WINDOW_PUBLIC_FIXTURE_V1.cs.txt'
+$core=@($rx)+@(foreach($leaf in ($source.components|Where-Object {$_ -ne 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1'})){& $read ($leaf.Replace('CC02_FOUR_PHASE_OUTER_RAW_CAPTURE_V1.cs.txt','CC02_FOUR_PHASE_OUTER_RAW_CAPTURE_V2.cs.txt'))})+@((& $read $laneSource))
+$base=& $read 'CC02_FOUR_PHASE_DUPLEX_STDOUT_EXECUTED.ps1.txt'
+$common=[regex]::Match($base,'(?s)\$fixture=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+$i=$common.IndexOf('    public static int Child')
+$j=$common.IndexOf('    static NamedPipeServerStream Lane')
+$k=$common.IndexOf('    static object Exercise')
+if($i -lt 0 -or $j -le $i -or $k -le $j){throw 'Fixture common boundary'}
+$head=$common.Substring(0,$i).Replace('CC02DuplexStdoutEvidence','CC02TypedOuterLanesFixture').
+    Replace('using System.Threading;','using System.Threading;'+[char]10+'using System.Threading.Tasks;')
+$fixtureBody=& $read $fixtureSource
+$fixtureBody=$fixtureBody.Replace('        var row=await Exercise(dll,args[1],args[2],false).ConfigureAwait(false);',(
+    "        try {`n        var row=await Exercise(dll,args[1],args[2],false).ConfigureAwait(false);"
+))
+$end=$fixtureBody.LastIndexOf('        return 0;')
+if($end -lt 0){throw 'Fixture terminal boundary'}
+$fixtureException=@'
+        return 0;
+        } catch(Exception error) {
+            string issue=error.GetType().Name+":"+error.Message;
+            if(issue.Length>1024)issue=issue.Substring(0,1024);
+            using var record=new FileStream(args[3],FileMode.CreateNew,FileAccess.Write,FileShare.Read,1,FileOptions.WriteThrough);
+            record.Write(JsonSerializer.SerializeToUtf8Bytes(new {issue,formalStarts=0,protectedWrites=0}));
+            record.Flush(true);
+            return 7;
+        }
+'@
+$fixtureBody=$fixtureBody.Substring(0,$end)+$fixtureException+"`n"+$fixtureBody.Substring($end+'        return 0;'.Length)
+$fixture=$head+$common.Substring($j,$k-$j)+$fixtureBody
+$bytes=Build-Fixture 'CC02TypedOuterLanesFixtureV2' ($core+@($fixture))
+$bits=Build 'CC02FourPhaseFinishWindowCandidateV1' $core
+$assembly=[Reflection.Assembly]::Load($bits)
+if($null -eq $assembly.EntryPoint){throw 'Typed candidate has no inner entry'}
+$publicRoot=Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) ('cc02-public-finish-tester-'+[Guid]::NewGuid().ToString('N'))
+if(Test-Path -LiteralPath $publicRoot){throw 'Existing fixture directory'}
+$null=New-Item -ItemType Directory -Path $publicRoot
+$app=Join-Path $publicRoot 'fixture.dll'
+$cfg=Join-Path $publicRoot 'fixture.runtimeconfig.json'
+$evidence=Join-Path $publicRoot 'fixture-evidence.json'
+$proc=$null
+$attempted=$false
+$terminal=$false
+try{
+    Write-New $app $bytes
+    Write-New $cfg ($utf8.GetBytes('{"runtimeOptions":{"tfm":"net9.0","framework":{"name":"Microsoft.NETCore.App","version":"9.0.10"}}}'))
+    $hold=@(
+        [IO.FileStream]::new($app,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1),
+        [IO.FileStream]::new($cfg,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    )
+    try{
+        $argv=@($app,'parent',(Join-Path $root 'CC02_FOUR_PHASE_SHORT_SOURCE_BOOTSTRAP_V5.ps1.txt'),
+            (Join-Path $root 'CC02_FOUR_PHASE_SHORT_SOURCE_BINDER_V3.dll'),$evidence)
+        if(@($argv|Where-Object {$_.Contains('"') -or $_.Contains([char]0)}).Count){throw 'Unsafe diagnostic arguments'}
+        $command=($argv|ForEach-Object {'"'+$_+'"'}) -join ' '
+        $attempted=$true
+        $proc=Start-Process -FilePath 'C:\Program Files\dotnet\dotnet.exe' -Verb RunAs -ArgumentList $command -WorkingDirectory $publicRoot -WindowStyle Hidden -PassThru
+        $original=$proc.SafeHandle
+        $creation=$proc.StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture)
+        if($original.IsInvalid -or $original.IsClosed){throw 'Elevated fixture original unavailable'}
+        if(!$proc.WaitForExit(30000)){throw 'Elevated public observation timeout; original custody required'}
+        $terminal=$true
+        $f=[IO.FileStream]::new($evidence,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+        try{
+            if($f.Length -le 0 -or $f.Length -gt 32768){throw 'Elevated fixture evidence width'}
+            $r=[byte[]]::new([int]$f.Length)
+            $f.ReadExactly($r)
+            $result=ConvertFrom-Json -InputObject $utf8.GetString($r) -AsHashtable
+        }finally{$f.Dispose()}
+        $result.elevatedFixtureProcess=[ordered]@{pid=$proc.Id;birth=$creation;exit=$proc.ExitCode;originalTerminal=$true;dispatches=1}
+        $result.recordedAt=(Get-Date).ToString('o')
+        $result.fixtureSha=Sha $bytes
+        $result.formalLaunches=0
+        if($proc.ExitCode -ne 0 -or !$result.elevated -or !$result.row.stdoutEof -or !$result.row.stderrEof -or
+            !$result.late.pendingOwnership -or !$result.late.unchanged -or $result.late.closeCalls -ne 0 -or $result.row.closeCalls -ne 2){
+            Write-New (Join-Path $root 'CC02_FOUR_PHASE_OUTER_FINISH_WINDOW_FAILED_V1.json') (
+                $utf8.GetBytes(($result|ConvertTo-Json -Depth 10 -Compress)+[char]10))
+            throw ('Typed lane public result failed '+($result|ConvertTo-Json -Depth 8 -Compress))
+        }
+    }finally{foreach($stream in $hold){$stream.Dispose()}}
+}finally{
+    if($terminal -or !$attempted -or $null -eq $proc){
+        if($null -ne $proc){$proc.Dispose()}
+        foreach($leaf in @($app,$cfg,$evidence)){[IO.File]::Delete($leaf)}
+        [IO.Directory]::Delete($publicRoot,$false)
+    }
+}
+$result.publicTemporaryRemoved=![IO.Directory]::Exists($publicRoot)
+$result.candidateBytes=$bits.Length
+$result.candidateSha=Sha $bits
+$result.candidateMvid=$assembly.ManifestModule.ModuleVersionId.ToString('D')
+$result.candidate='CC02_FOUR_PHASE_OUTER_FINISH_WINDOW_CANDIDATE_V1.dll'
+Write-New (Join-Path $root $result.candidate) $bits
+Write-New (Join-Path $root 'CC02_FOUR_PHASE_OUTER_FINISH_WINDOW_ACTUAL_V1.json') ($utf8.GetBytes(($result|ConvertTo-Json -Depth 12 -Compress)+[char]10))
+$result|ConvertTo-Json -Depth 12 -Compress

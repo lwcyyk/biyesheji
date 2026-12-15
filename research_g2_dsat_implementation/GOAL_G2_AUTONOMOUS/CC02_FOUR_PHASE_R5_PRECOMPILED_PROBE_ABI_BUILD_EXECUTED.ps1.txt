@@ -1,0 +1,71 @@
+
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$prior='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V11.ps1'
+if((Get-FileHash -LiteralPath $prior -Algorithm SHA256).Hash.ToLowerInvariant() -cne
+    'c398e8f55b114a0c44d407b91808b4232959ec62629b93be389a4878ca96c1ba'){
+    throw 'ABI source lock differs'
+}
+$t=$null;$parse=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $prior),[ref]$t,[ref]$parse)
+if($parse.Count){throw 'Production frozen Probe parse'}
+$fn=$ast.Find({param($p) $p -is [Management.Automation.Language.FunctionDefinitionAst] -and
+     $p.Name -ceq 'New-NativeMethods'},$true)
+. ([ScriptBlock]::Create($fn.Extent.Text))
+$dynamic=New-NativeMethods
+$methodFlags=[Reflection.BindingFlags]'Public, Static, DeclaredOnly'
+$importType=[Runtime.InteropServices.DllImportAttribute]
+function Signature([type]$type){
+    foreach($method in $type.GetMethods($methodFlags)|Sort-Object Name){
+        $info=$method.GetCustomAttributes($importType,$false)[0]
+        [ordered]@{name=$method.Name;returns=$method.ReturnType.FullName;dll=$info.Value;entry=$info.EntryPoint;
+            charset=[string]$info.CharSet;callingConvention=[string]$info.CallingConvention;lastError=$info.SetLastError;
+            exact=$info.ExactSpelling;preserve=$info.PreserveSig;
+            parameters=@(foreach($param in $method.GetParameters()){
+                [ordered]@{type=$param.ParameterType.FullName;out=$param.IsOut;in=$param.IsIn}
+            })}
+    }
+}
+$rows=@(Signature $dynamic)
+$builder=[Text.StringBuilder]::new()
+[void]$builder.AppendLine('using System.Runtime.InteropServices;')
+[void]$builder.AppendLine('public static class CC02SyntheticNative {')
+foreach($r in $rows){
+    if(!$r.exact -or !$r.lastError -or !$r.preserve -or $r.charset -cne 'Unicode' -or $r.callingConvention -cne 'Winapi'){
+        throw ('Unexpected raw ABI '+$r.name)
+    }
+    [void]$builder.AppendLine(('    [DllImport("{0}",EntryPoint="{1}",SetLastError=true,ExactSpelling=true,CharSet=CharSet.Unicode,CallingConvention=CallingConvention.Winapi)]' -f $r.dll,$r.entry))
+    $args=[Collections.Generic.List[string]]::new()
+    $index=0
+    foreach($p in $r.parameters){
+        $form=$p.type
+        if($form.EndsWith('&')){
+            $form=$(if($p.out){'out '}else{'ref '})+$form.Substring(0,$form.Length-1)
+        }else{
+            if($p.out){$form='[Out] '+$form}
+        }
+        $args.Add(($form+' p'+$index++))
+    }
+    [void]$builder.AppendLine(('    public static extern {0} {1}({2});' -f $r.returns,$r.name,($args -join ', ')))
+}
+[void]$builder.AppendLine('}')
+$src='CC02_FOUR_PHASE_R5_PUBLIC_PRECOMPILED_PROBE_ABI_V1.cs'
+$dll='CC02_FOUR_PHASE_R5_PUBLIC_PRECOMPILED_PROBE_ABI_V1.dll'
+$f=[IO.FileStream]::new((Join-Path $root $src),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$raw=$utf8.GetBytes($builder.ToString());$f.Write($raw,0,$raw.Length);$f.Flush($true)}finally{$f.Dispose()}
+if(Test-Path -LiteralPath $dll){throw 'ABI output exists'}
+$csc='C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+& $csc '/nologo' '/target:library' '/optimize+' '/warnaserror+' ('/out:'+(Join-Path $root $dll)) (Join-Path $root $src)
+if($LASTEXITCODE -ne 0){throw 'ABI compilation'}
+$file=Join-Path $root $dll
+$static=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($file)).GetType('CC02SyntheticNative',$true)
+$actual=@(Signature $static)
+if(($actual|ConvertTo-Json -Depth 9 -Compress) -cne ($rows|ConvertTo-Json -Depth 9 -Compress)){
+    throw 'Static P/Invoke signatures differ in runtime metadata'
+}
+[ordered]@{schema='cc02-probe-abi-comparison-v1';exportCount=$rows.Count;dll=$dll;source=$src;
+    bytes=(Get-Item -LiteralPath $dll).Length;sha256=(Get-FileHash -LiteralPath $dll).Hash.ToLowerInvariant();
+    sameAllSignatures=$true;runtime=$PSVersionTable.PSVersion.ToString();formalStarts=0;protectedWrites=0;credentialReads=0}|
+    ConvertTo-Json -Depth 10 -Compress

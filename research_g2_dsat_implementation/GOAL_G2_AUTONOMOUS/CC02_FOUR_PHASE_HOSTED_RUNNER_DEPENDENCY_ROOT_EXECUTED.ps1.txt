@@ -1,0 +1,77 @@
+$query=@'
+
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$pk=@(Get-AppxPackage -Name 'OpenAI.CodexPrimaryRuntime.v26-1116-1210-0')
+if($pk.Count -ne 1){throw 'Exact installed identity count'}
+$p=$pk[0]
+[ordered]@{fullName=$p.PackageFullName;name=$p.Name;status=$p.Status.ToString();
+    version=$p.Version.ToString();publisher=$p.Publisher;signatureKind=$p.SignatureKind.ToString();
+    installLocation=$p.InstallLocation;isDevelopment=$p.IsDevelopmentMode;isPartiallyStaged=$p.IsPartiallyStaged}|
+    ConvertTo-Json -Depth 6 -Compress
+'@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($query))
+$raw=(& 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile -NoLogo -NonInteractive -EncodedCommand $encoded) -join [char]10
+if($LASTEXITCODE -ne 0){throw 'Exact local Appx query'}
+$pkg=$raw|ConvertFrom-Json -AsHashtable
+$homePath=Join-Path $pkg.installLocation 'dependencies\native\powershell'
+if($homePath -cne $PSHOME){throw 'Registry runtime layout and live engine mismatch'}
+function Read-Exact([string]$path,[long]$max){
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try{
+        if($f.Length -le 0 -or $f.Length -gt $max){throw ('File width '+$path)}
+        $bytes=[byte[]]::new([int]$f.Length);$f.ReadExactly($bytes)
+        return ,$bytes
+    }finally{$f.Dispose()}
+}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+$tpa=Read-Exact (Join-Path $root 'CC02_FOUR_PHASE_R5_PUBLIC_CORECLR_TPA_V1.txt') 48000
+$names=$utf8.GetString($tpa).Split([IO.Path]::PathSeparator)
+if($names.Count -ne 279 -or (Sha $tpa) -cne 'f205d8d8704d17bba78a91003b8dcdf6e35fa5162d7c32eed3a1807086e46ee8' -or
+    $utf8.GetString($tpa) -cne [string][AppContext]::GetData('TRUSTED_PLATFORM_ASSEMBLIES')){
+    throw 'Actual TPA snapshot differs'
+}
+$manifest=Read-Exact (Join-Path $pkg.installLocation 'AppxManifest.xml') 4096
+$blockMap=Read-Exact (Join-Path $pkg.installLocation 'AppxBlockMap.xml') 5800000
+$duplicateDependencyLabels=0
+$observed=[Collections.Generic.Dictionary[string,long]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach($full in $names+@((Join-Path $homePath 'coreclr.dll'))){
+    if(!$full.StartsWith($homePath+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Unrelated dependency path'}
+    $key=[IO.Path]::GetRelativePath($pkg.installLocation,$full)
+    if($observed.ContainsKey($key)){$duplicateDependencyLabels++;continue}
+    $observed.Add($key,(Get-Item -LiteralPath $full).Length)
+}
+$options=[Xml.XmlReaderSettings]::new()
+$options.DtdProcessing=[Xml.DtdProcessing]::Prohibit
+$options.XmlResolver=$null
+$matches=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$stream=[IO.MemoryStream]::new($blockMap,$false)
+try{
+    $reader=[Xml.XmlReader]::Create($stream,$options)
+    try{
+        while($reader.Read()){
+            if($reader.NodeType -ne [Xml.XmlNodeType]::Element -or $reader.LocalName -cne 'File'){continue}
+            $label=$reader.GetAttribute('Name')
+            if(!$label -or !$observed.ContainsKey($label)){continue}
+            if(!$matches.Add($label) -or [long]$reader.GetAttribute('Size') -ne $observed[$label]){
+                throw ('Appx block-map name or length differs '+$label)
+            }
+        }
+    }finally{$reader.Dispose()}
+}finally{$stream.Dispose()}
+$missing=@(foreach($key in $observed.Keys){if(!$matches.Contains($key)){$key}})
+$source=[ordered]@{schema='cc02-hosted-runner-local-package-source-v1';recordedAt=(Get-Date).ToString('o');
+    installedPackage=$pkg;sameLiveEngineRoot=$true;liveManaged=[Environment]::Version.ToString();
+    liveSmaMvid=[Management.Automation.PowerShell].Assembly.ManifestModule.ModuleVersionId.ToString('D');
+    packageRootOwner=(Get-Acl -LiteralPath $pkg.installLocation).Owner;manifestSha256=(Sha $manifest);blockMapSha256=(Sha $blockMap);
+    tpaSha256=(Sha $tpa);actualTpaEntries=$names.Count;blockMapMatched=$matches.Count;expectedBlockMapEntries=$observed.Count;repeatedDependencyLabels=$duplicateDependencyLabels;
+    diffNames=$missing;previousReadBeforeDuplicateDetection=5768084;byteReads=$tpa.Length+$manifest.Length+$blockMap.Length;binaryMetadataQueries=$observed.Count;signatureWasVerified=$false;
+    formalDependencyAdmission='INCOMPLETE';signingOrRuntimeTrustInferred=$false;formalStarts=0;protectedWrites=0}
+$p=Join-Path $root 'CC02_FOUR_PHASE_HOSTED_RUNNER_DEPENDENCY_ROOT_ACTUAL_V1.json'
+$f=[IO.FileStream]::new($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$b=$utf8.GetBytes(($source|ConvertTo-Json -Depth 14 -Compress)+[char]10);$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+$source|ConvertTo-Json -Depth 14 -Compress

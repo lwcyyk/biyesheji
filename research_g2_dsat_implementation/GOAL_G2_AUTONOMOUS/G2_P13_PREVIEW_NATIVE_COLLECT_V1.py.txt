@@ -1,0 +1,144 @@
+from pathlib import Path
+from ctypes import wintypes
+import ctypes
+import hashlib
+import json
+import msvcrt
+import os
+import subprocess
+
+
+ROOT = Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+BUILD = ROOT / 'G2_P13_PREVIEW_NATIVE_BUILD_V1'
+OUTPUT = ROOT / 'G2_P13_PREVIEW_NATIVE_ACTUAL_V1.json'
+JOURNAL = ROOT / 'G2_P13_PREVIEW_NATIVE_CAPTURE_V1.jsonl'
+
+
+def ref(path):
+    raw = path.read_bytes()
+    return {'path': str(path), 'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+
+
+def write_new(path, raw):
+    with path.open('xb') as output:
+        if output.write(raw) != len(raw):
+            raise OSError('SHORT_RECEIPT_WRITE')
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def journal_append(file, value):
+    raw = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
+    if file.write(raw) != len(raw):
+        raise OSError('SHORT_JOURNAL_WRITE')
+    file.flush()
+    os.fsync(file.fileno())
+
+
+def main():
+    build = json.loads((BUILD / 'build.json').read_bytes())
+    for name in ('source', 'constants', 'target', 'helper', 'runtime', 'binary'):
+        if ref(Path(build[name]['path'])) != build[name]:
+            raise ValueError('SOURCE_CHANGED_' + name)
+    targets = [ROOT / ('G2_P13_PREVIEW_NATIVE_V1.child.' + stream + '.raw')
+               for stream in ('stdout', 'stderr')]
+    outer = [BUILD / ('outer.' + stream + '.raw') for stream in ('stdout', 'stderr')]
+    if OUTPUT.exists() or JOURNAL.exists() or any(path.exists() for path in targets + outer):
+        raise ValueError('ATTEMPT_ALREADY_PRESENT')
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    times = kernel.GetProcessTimes
+    times.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(ctypes.c_ulonglong)] * 4
+    times.restype = wintypes.BOOL
+    wait = kernel.WaitForSingleObject
+    wait.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    wait.restype = wintypes.DWORD
+    invalid = ctypes.c_void_p(-1).value
+    leases = []
+    try:
+        for name in ('target', 'helper', 'runtime', 'binary'):
+            item = build[name]
+            handle = create(item['path'], 0x80000000, 1, None, 3, 0x200000, None)
+            if not handle or handle == invalid:
+                raise ctypes.WinError(ctypes.get_last_error())
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+            file = os.fdopen(fd, 'rb', buffering=0)
+            leases.append((item, file, os.fstat(file.fileno())))
+            if hashlib.file_digest(file, 'sha256').hexdigest() != item['sha256']:
+                raise ValueError('PINNED_HASH_' + name)
+
+        with JOURNAL.open('xb') as journal, outer[0].open('xb', buffering=0) as stdout, \
+                outer[1].open('xb', buffering=0) as stderr:
+            journal_append(journal, {'state': 'OBSERVER_CREATE_ABOUT_TO_BEGIN', 'binary': build['binary']})
+            process = subprocess.Popen([build['binary']['path']], cwd=ROOT, stdin=subprocess.DEVNULL,
+                                       stdout=stdout, stderr=stderr, creationflags=subprocess.CREATE_NO_WINDOW)
+            handle = wintypes.HANDLE(int(process._handle))
+
+            def snap():
+                created, exited, kernel_time, user_time = (ctypes.c_ulonglong() for _ in range(4))
+                if not times(handle, ctypes.byref(created), ctypes.byref(exited),
+                             ctypes.byref(kernel_time), ctypes.byref(user_time)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                return created.value, exited.value
+
+            born, _ = snap()
+            journal_append(journal, {'state': 'OBSERVER_ORIGINAL_CREATED', 'pid': process.pid, 'created': str(born)})
+            while True:
+                state = wait(handle, 1000)
+                if state == 0:
+                    break
+                if state != 258:
+                    raise OSError('ORIGINAL_WAIT_UNKNOWN')
+            born_again, ended = snap()
+            if born_again != born or ended < born or not ended:
+                raise ValueError('ORIGINAL_TERMINAL_MISMATCH')
+            exit_code = process.wait()
+            process._handle.Close()
+            journal_append(journal, {'state': 'OBSERVER_ORIGINAL_TERMINAL', 'pid': process.pid,
+                                     'created': str(born), 'exited': str(ended), 'exit': exit_code})
+
+        unchanged = []
+        for item, file, before in leases:
+            after = os.fstat(file.fileno())
+            if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != \
+                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+                raise ValueError('PINNED_SOURCE_CHANGED')
+            unchanged.append(item['path'])
+        observer = json.loads(outer[0].read_bytes())
+        child_stdout, child_stderr = targets[0].read_bytes(), targets[1].read_bytes()
+        marker = b"G2_COLD_BOOTSTRAP_READY\r\n"
+        if not child_stdout.startswith(marker):
+            marker = b"G2_COLD_BOOTSTRAP_READY\n"
+        parsed = json.loads(child_stdout[len(marker):]) if child_stdout.startswith(marker) else None
+        accepted = (exit_code == 0 and not outer[1].read_bytes() and not child_stderr and parsed is not None and
+                    parsed["state"] == "PASS_SYNTHETIC_STATE_ORIGINAL_C_RENDER" and parsed["C_output_same_bytes"] and
+                    parsed["source_view_state"] == "NOT_PREPARED" and
+                    observer["state"] == "PASS_OBSERVED_OWNED_COLD_TRACE" and
+                    observer["exit"] == observer["debug_exit"] == 0 and observer["original_terminal"] and
+                    observer["original_handle_closed"] and observer["B_returned"] and observer["G_returned"] and
+                    parsed["Native_constructor_calls"] == parsed["new_jobs"] == parsed["formal_Native_starts"] == 0)
+        result = {"schema": "g2-p13-prepared-raw-not-ready-native-c-read/1",
+                  "state": "PASS_NATIVE_SOURCE_READ_OBSERVATION" if accepted else "INCOMPLETE",
+                  "observer_process": {"pid": process.pid, "created": str(born), "exited": str(ended),
+                                       "exit": exit_code, "same_original_handle": True},
+                  "protected_sources_held_through_terminal": unchanged, "observed": observer, "helper": parsed,
+                  "outer_stdout": ref(outer[0]), "outer_stderr": ref(outer[1]),
+                  "child_stdout": ref(targets[0]), "child_stderr": ref(targets[1]),
+                  "debug_registers_changed": True, "project_sources_changed": False,
+                  "formal_Native_starts": 0, "new_Jobs_created": 0, "automatic_retries": 0}
+        write_new(OUTPUT, json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8") + b"\n")
+        print(json.dumps({"state": result["state"], "observer_exit": exit_code,
+                          "read_rows": len(observer.get("reads", [])), "formal_Native_starts": 0}))
+        if not accepted:
+            raise RuntimeError("OBSERVATION_INCOMPLETE")
+    finally:
+        for _, file, _ in reversed(leases):
+            file.close()
+
+
+if __name__ == '__main__':
+    main()

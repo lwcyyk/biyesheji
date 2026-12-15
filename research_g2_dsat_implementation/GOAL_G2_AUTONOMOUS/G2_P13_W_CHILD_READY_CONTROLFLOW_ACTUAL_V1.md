@@ -1,0 +1,7 @@
+# P13 W child role and source-view readiness
+
+The fixed P13 source and the protected source have identical bytes and the frozen SHA-256. A static control-flow check establishes that original `main` calls `entered_main`, which calls `admit` before the only `child_role` call. The only `admit` return follows `_source_view_prepare`; successful return from that function reaches `READY`. The SELF pin at line 314 precedes preparation, and the source has one raw-cache insertion site. The existing named W traceback includes `child_role` and `receive`.
+
+For that original entry route, intact globals and no reentrant initialization, entering the named W child failure implies the view was READY when the child role began. This removes READY as an independent assumption for that named route. It does not prove a new physical-read saving: the prior conditional joint estimate already excluded 581,632 cached body-request bytes. The 33,451,393-byte joint estimate and 103,039-byte room remain conditional on the same other role, frame, adapter, source identity, count and budget assumptions.
+
+V128 measured five 4,096-byte encoding probes and zero 8,192-byte body requests in a synthetic raw-injection rendering; that is not the original W failure. File opens and encoding probes remain chargeable. Failures before the SELF pin, source-open or adapter-construction failures, other frames, repeated formatting, source custody and the full R1-R8/B-H budget remain unproved. Formal Native starts remain 0, with one remaining.

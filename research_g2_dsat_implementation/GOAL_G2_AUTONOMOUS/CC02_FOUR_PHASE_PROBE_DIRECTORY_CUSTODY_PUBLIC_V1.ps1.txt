@@ -1,0 +1,63 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$u=[Text.UTF8Encoding]::new($false,$true)
+$spec=Get-Content -LiteralPath 'CC02_FOUR_PHASE_PRIMARY_PROVENANCE_SOURCE_BUILD_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$raw=[IO.File]::ReadAllBytes((Join-Path $root $spec.native.leaf))
+if([Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($raw)) -cne $spec.native.sha256){throw 'Native sharing proof source'}
+$assembly=[Reflection.Assembly]::Load($raw)
+$native=$assembly.GetType('CC02SyntheticRunner.Native',$true)
+$budget=$assembly.GetType('CC02SyntheticRunner.Budget',$true)
+$flags=[Reflection.BindingFlags]'Public,NonPublic,Static'
+$meter=[Activator]::CreateInstance($budget,[object[]]@(51005,$false))
+$meter.Deadline=[Diagnostics.Stopwatch]::GetTimestamp()+20*[Diagnostics.Stopwatch]::Frequency
+$meter.TailDeadline=[Diagnostics.Stopwatch]::GetTimestamp()+30*[Diagnostics.Stopwatch]::Frequency
+function Native([string]$method,[object[]]$arguments){$native.GetMethod($method,$flags).Invoke($null,$arguments)}
+$fixture=Join-Path $root ('CC02_DIRECTORY_CUSTODY_PUBLIC_'+[Guid]::NewGuid().ToString('N'))
+$original=Join-Path $fixture 'observed'
+$moved=Join-Path $fixture 'renamed'
+$rootPrefix=[IO.Path]::GetFullPath($root).TrimEnd([char]92)+[char]92
+foreach($path in @($fixture,$original,$moved)){
+    if(-not [IO.Path]::GetFullPath($path).StartsWith($rootPrefix,[StringComparison]::OrdinalIgnoreCase) -or [IO.Directory]::Exists($path)){throw 'Fixture ownership boundary'}
+}
+$custodian=$observer=$after=$null
+$complete=$false
+try{
+    $null=[IO.Directory]::CreateDirectory($fixture)
+    $null=[IO.Directory]::CreateDirectory($original)
+    $custodian=Native 'Open' ([object[]]@($meter,$original,[uint32]0x80,[uint32]3,$true,[uint32]3,$null))
+    $observer=Native 'Open' ([object[]]@($meter,$original,[uint32]0x80,[uint32]3,$true,[uint32]3,$null))
+    $id1=Native 'FileId' ([object[]]@($meter,$custodian))
+    $id2=Native 'FileId' ([object[]]@($meter,$observer))
+    if($id1 -cne $id2){throw 'Observation and custodian differ'}
+    $null=Native 'Close' ([object[]]@($meter,$observer,$true));$observer=$null
+    $renameError=$null
+    try{[IO.Directory]::Move($original,$moved)}catch{$renameError=$_.Exception.GetBaseException().HResult -band 65535}
+    if($renameError -notin 32,33 -or $custodian.IsClosed -or -not [IO.Directory]::Exists($original) -or [IO.Directory]::Exists($moved)){throw 'Retained custodian allowed namespace replacement'}
+    $null=Native 'Close' ([object[]]@($meter,$custodian,$true));$custodian=$null
+    # Both resolved absolute names were validated inside the owned fixture root.
+    [IO.Directory]::Move($original,$moved)
+    $after=Native 'Open' ([object[]]@($meter,$moved,[uint32]0x80,[uint32]3,$true,[uint32]3,$null))
+    $afterId=Native 'FileId' ([object[]]@($meter,$after))
+    if($afterId -cne $id1){throw 'Rename changed the physical directory'}
+    $null=Native 'Close' ([object[]]@($meter,$after,$true));$after=$null
+    $complete=$true
+}finally{
+    foreach($handle in @($after,$observer,$custodian)){if($null -ne $handle -and -not $handle.IsClosed){$handle.Dispose()}}
+    if($complete){
+        if(-not [IO.Path]::GetFullPath($moved).StartsWith($rootPrefix,[StringComparison]::OrdinalIgnoreCase)){throw 'Fixture cleanup boundary'}
+        [IO.Directory]::Delete($moved,$false)
+        [IO.Directory]::Delete($fixture,$false)
+    }
+}
+$record=[ordered]@{
+    schema='cc02-directory-custodian-sharing-public-v1';recordedAt=[DateTimeOffset]::Now.ToString('o')
+    fixtureRoot=$fixture;directoryIdBefore=$id1;observerSameId=$id2;afterMoveSameId=$afterId
+    observerClosedBeforeRename=$true;custodianRetainedDuringDeniedRename=$true;renameDeniedWin32=$renameError
+    renamePassedAfterLastCustodianClose=$true;oneObservationOpenAndClose=$true;additionalReopenByProposedProbe=0
+    nativeWorkCalls=$meter.Calls;nativeTailCalls=$meter.TailCalls;knownEmptyFixtureRemoved=$complete
+    kernelSharingScope='Two original handles in one public process, same Win32 sharing contract across processes'
+    candidateMainInvoked=$false;formalFourPhaseStarts=0;remainingFormalFourPhaseRuns=1;processStarts=0;credentialReads=0;protectedWrites=0
+}
+$f=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_PROBE_DIRECTORY_CUSTODY_PUBLIC_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$f.Write($u.GetBytes(($record|ConvertTo-Json -Depth 8 -Compress)+[char]10));$f.Flush($true)}finally{$f.Dispose()}
+$record|ConvertTo-Json -Depth 8 -Compress

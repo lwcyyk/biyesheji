@@ -1,0 +1,57 @@
+"""Controlled inherited append handle; no path-based opens or identity changes."""
+import ctypes,json,sys
+from ctypes import wintypes as W
+k=ctypes.WinDLL('kernel32',use_last_error=True)
+n=ctypes.WinDLL('ntdll',use_last_error=True)
+h=W.HANDLE(int(sys.argv[1]))
+k.WriteFile.argtypes=[W.HANDLE,W.LPCVOID,W.DWORD,ctypes.POINTER(W.DWORD),W.LPVOID];k.WriteFile.restype=W.BOOL
+k.SetFilePointerEx.argtypes=[W.HANDLE,ctypes.c_int64,ctypes.POINTER(ctypes.c_int64),W.DWORD];k.SetFilePointerEx.restype=W.BOOL
+k.SetEndOfFile.argtypes=[W.HANDLE];k.SetEndOfFile.restype=W.BOOL
+k.SetFileInformationByHandle.argtypes=[W.HANDLE,ctypes.c_int,W.LPVOID,W.DWORD];k.SetFileInformationByHandle.restype=W.BOOL
+k.GetFileSizeEx.argtypes=[W.HANDLE,ctypes.POINTER(ctypes.c_int64)];k.GetFileSizeEx.restype=W.BOOL
+k.CreateFileMappingW.argtypes=[W.HANDLE,W.LPVOID,W.DWORD,W.DWORD,W.DWORD,W.LPCWSTR];k.CreateFileMappingW.restype=W.HANDLE
+k.CloseHandle.argtypes=[W.HANDLE];k.CloseHandle.restype=W.BOOL
+n.NtQueryObject.argtypes=[W.HANDLE,ctypes.c_int,W.LPVOID,W.DWORD,ctypes.POINTER(W.DWORD)];n.NtQueryObject.restype=ctypes.c_int32
+class IOSB(ctypes.Structure):
+    _fields_=[('Status',ctypes.c_ssize_t),('Information',ctypes.c_size_t)]
+n.NtWriteFile.argtypes=[W.HANDLE,W.HANDLE,W.LPVOID,W.LPVOID,ctypes.POINTER(IOSB),
+    W.LPCVOID,W.ULONG,ctypes.POINTER(ctypes.c_int64),W.LPVOID];n.NtWriteFile.restype=ctypes.c_int32
+def length():
+    v=ctypes.c_int64();assert k.GetFileSizeEx(h,ctypes.byref(v));return v.value
+def write(label,data):
+    value=W.DWORD();ctypes.set_last_error(0)
+    ok=bool(k.WriteFile(h,data,len(data),ctypes.byref(value),None));error=ctypes.get_last_error()
+    rows.append(dict(operation=label,requested=len(data),returned=ok,raw_transferred=value.value,
+       error=error,file_length=length()))
+rows=[]
+basic=ctypes.create_string_buffer(56);used=W.DWORD()
+status=int(n.NtQueryObject(h,0,basic,56,ctypes.byref(used)))
+assert status==0
+access=int.from_bytes(basic.raw[4:8],'little')
+assert access&4 and not access&2
+position=ctypes.c_int64()
+assert k.SetFilePointerEx(h,128,ctypes.byref(position),0)
+write('SEEK128_WRITEFILE',b'Q')
+iosb=IOSB();offset=ctypes.c_int64(128)
+status=int(n.NtWriteFile(h,None,None,None,ctypes.byref(iosb),b'R',1,ctypes.byref(offset),None))
+rows.append(dict(operation='NTWRITEFILE_OFFSET128',status=status&0xffffffff,
+    raw_information=iosb.Information,file_length=length()))
+ctypes.set_last_error(0);ok=bool(k.SetEndOfFile(h));error=ctypes.get_last_error()
+rows.append(dict(operation='SET_END_OF_FILE',returned=ok,error=error,file_length=length()))
+end=ctypes.c_int64(128);ctypes.set_last_error(0)
+ok=bool(k.SetFileInformationByHandle(h,6,ctypes.byref(end),8));error=ctypes.get_last_error()
+rows.append(dict(operation='SET_END_INFO128',returned=ok,error=error,file_length=length()))
+ctypes.set_last_error(0);mapping=k.CreateFileMappingW(h,None,4,0,128,None);error=ctypes.get_last_error()
+rows.append(dict(operation='WRITABLE_MAPPING',returned=bool(mapping),error=error,file_length=length()))
+if mapping:assert k.CloseHandle(mapping)
+write('CROSS_CAP128',b'X'*128)
+left=max(0,64-length())
+if left:write('FILL_TO64',b'F'*left)
+write('ONE_OVER_CAP',b'Z')
+final_length=length()
+assert k.CloseHandle(h)
+out=dict(schema='g2-append-cap-controlled-writer-observation/1',granted_access=access,
+    rows=rows,final_length=final_length,inherited_handle_close_returned=True,
+    path_opens=0,Job_creates=0,formal_Native_starts=0)
+b=json.dumps(out,separators=(',',':')).encode()+b'\n';assert len(b)<=8192
+sys.stdout.buffer.write(b);sys.stdout.buffer.flush()

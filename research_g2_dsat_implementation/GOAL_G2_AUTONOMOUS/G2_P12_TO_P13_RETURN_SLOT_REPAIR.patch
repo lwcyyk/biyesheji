@@ -1,0 +1,189 @@
+--- D:\毕业设计\auth-lifecycle\tests\test_job_membership_native_qualification_zip_source_view_v12.py
++++ D:\毕业设计\auth-lifecycle\tests\test_job_membership_native_qualification_zip_source_view_v13.py
+@@ -5,7 +5,7 @@
+ Controller observations and child protocol statements retain separate provenance.
+ """
+ 
+-SELF = r'D:\G2-CC02-FormalHostCode-V1\g2_native_job_zip_control_v12.py'
++SELF = r'D:\G2-CC02-FormalHostCode-V1\g2_native_job_zip_control_v13.py'
+ PROJECT = r"D:\毕业设计\auth-lifecycle"
+ BASE = r"D:\毕业设计\research_g2_dsat_implementation"
+ OUTPUT = BASE + r'\g2_supervised_native_qualification_runs\job_semantics_001'
+@@ -765,6 +765,7 @@
+         self.quarantined, self.deadline_stop = set(), False
+         self.native_return_slots = {}
+         self.return_slot_recovery_attempted = set()
++        self.active_native_calls = set()
+         self.actual_primary_token = None
+         self._api_codes = {name:i for i,name in enumerate(self._abi.API_NAMES)}
+         H,D,S,Q,B = _Scalar,_U32,_Scalar,_Scalar,_I32
+@@ -864,72 +865,91 @@
+         slot = self._abi.Frame()
+         arguments = ctypes.arguments(args)
+         self.native_return_slots[seq] = slot
+-        self._abi.invoke(slot, self._api_codes[name], arguments)
+-        result, error = slot.result, slot.last_error
+-        # Register newly returned handles before any fallible evidence emission.
+-        if result and capture is not None:
+-            capture(result)
+-        owning = name in ("CreatePipe", "CreateProcessW", "CreateJobObjectW", "DuplicateHandle",
+-                          "OpenProcess", "CreateFileW", "OpenProcessToken")
+-        ambiguous_ownership = owning and (not result or
+-            (name == "CreateFileW" and result == (1 << 64) - 1))
+-        if ambiguous_ownership:
+-            self.ownership_unknown = True
+-        if observe is not None:
+-            observe(result, error)
+-        record.update(returned=None if result is None else int(result), last_error=error)
+-        record["returned_monotonic"] = self.meter.now()
+-        # Existing returned/error/ownership facts stay in their original fields.
+-        # Additional C slots persist when the native ownership result is unclear.
+-        if ambiguous_ownership:
+-            record["abi_return_slot"] = slot.snapshot()
+         with self.lock:
++            self.active_native_calls.add(seq)
++        try:
++            self._abi.invoke(slot, self._api_codes[name], arguments)
++            result, error = slot.result, slot.last_error
++            # Register newly returned handles before any fallible evidence emission.
++            if result and capture is not None:
++                capture(result)
++            owning = name in ("CreatePipe", "CreateProcessW", "CreateJobObjectW", "DuplicateHandle",
++                              "OpenProcess", "CreateFileW", "OpenProcessToken")
++            ambiguous_ownership = owning and (not result or
++                (name == "CreateFileW" and result == (1 << 64) - 1))
++            if ambiguous_ownership:
++                self.ownership_unknown = True
++            if observe is not None:
++                observe(result, error)
++            record.update(returned=None if result is None else int(result), last_error=error)
++            record["returned_monotonic"] = self.meter.now()
++            # Existing returned/error/ownership facts stay in their original fields.
++            # Additional C slots persist when the native ownership result is unclear.
++            if ambiguous_ownership:
++                record["abi_return_slot"] = slot.snapshot()
++            with self.lock:
++                self._append_log_once(seq, record)
++                self.pending.pop(seq, None)
++            if self.evidence is not None:
++                self.evidence.event({"origin": "P_NATIVE", "record": record}, final=cleanup)
++            if not ambiguous_ownership:
++                slot.ack()
++                self.native_return_slots.pop(seq)
++            return result, error
++        finally:
++            with self.lock:
++                self.active_native_calls.discard(seq)
++
++    def _append_log_once(self, sequence, record):
++        with self.lock:
++            for existing in self.log:
++                if existing["sequence"] == sequence:
++                    return
+             self.log.append(record)
+-            self.pending.pop(seq)
+-        if self.evidence is not None:
+-            self.evidence.event({"origin": "P_NATIVE", "record": record}, final=cleanup)
+-        if not ambiguous_ownership:
+-            slot.ack()
+-            self.native_return_slots.pop(seq)
+-        return result, error
+-
+-    def recover_returned_slots(self):
++
++    def recover_returned_slots(self, *, final=False):
+         recovered = []
+         kinds = {0: ("Job",), 3: ("pipe", "pipe"),
+                  8: ("process", "thread"), 20: ("observer_process",),
+                  21: ("Job_query",), 24: ("file",), 28: ("token",)}
+-        # Completed C slots survive Python conversion/capture/evidence errors.
+-        # Pending native operations and undefined failure outputs stay UNKNOWN.
+         for sequence, slot in tuple(self.native_return_slots.items()):
+-            if sequence in self.return_slot_recovery_attempted:
+-                continue
+-            saved = slot.snapshot()
+-            if saved["stage"] != 2:
+-                self.ownership_unknown = True
+-                recovered.append({"sequence": sequence, "state": "NATIVE_PENDING"})
+-                continue
+-            # Mark before any adoption; an interrupted repair is never replayed.
+-            self.return_slot_recovery_attempted.add(sequence)
+-            self.ownership_unknown = True  # Preserve the original failed outcome.
+-            adopted = []
+-            if saved["effect"] == 2:
+-                expected = kinds.get(saved["opcode"], ())
+-                need(len(expected) == saved["handle_count"], "ABI_SAVED_OWNERSHIP_SHAPE")
+-                for index, kind in enumerate(expected):
+-                    handle = saved["handle" + str(index)]
+-                    if handle not in self.owned:
+-                        self.adopt(handle, "ABI_RETURN_" + str(sequence) + "." + str(index), kind)
+-                        adopted.append(handle)
+-            record = self.pending.get(sequence)
+-            if record is not None:
+-                record.update(returned=slot.result, last_error=slot.last_error,
+-                              abi_return_slot=saved,
+-                              returned_monotonic="UNKNOWN_RECOVERED_AFTER_EXCEPTION",
+-                              recovered_after_exception=True)
+-                self.log.append(record)
+-                self.pending.pop(sequence)
+-            recovered.append({"sequence": sequence, "saved": saved, "newly_adopted": adopted,
+-                              "argument_pins": "RETAINED_FOR_ORIGINAL_FAILURE_EVIDENCE"})
++            with self.lock:
++                if self.native_return_slots.get(sequence) is not slot:
++                    continue
++                if sequence in self.active_native_calls:
++                    if final:
++                        self.ownership_unknown = True
++                        recovered.append({"sequence": sequence, "state": "PYTHON_CALL_ACTIVE",
++                                          "saved": slot.snapshot(), "ownership_recovery": "DEFERRED"})
++                    continue
++                if sequence in self.return_slot_recovery_attempted:
++                    continue
++                saved = slot.snapshot()
++                if saved["stage"] != 2:
++                    self.ownership_unknown = True
++                    recovered.append({"sequence": sequence, "state": "NATIVE_PENDING", "saved": saved})
++                    continue
++                self.return_slot_recovery_attempted.add(sequence)
++                self.ownership_unknown = True  # Keep the original failed outcome.
++                adopted = []
++                if saved["effect"] == 2:
++                    expected = kinds.get(saved["opcode"], ())
++                    need(len(expected) == saved["handle_count"], "ABI_SAVED_OWNERSHIP_SHAPE")
++                    for index, kind in enumerate(expected):
++                        handle = saved["handle" + str(index)]
++                        if handle not in self.owned:
++                            self.adopt(handle, "ABI_RETURN_" + str(sequence) + "." + str(index), kind)
++                            adopted.append(handle)
++                record = self.pending.get(sequence)
++                if record is not None:
++                    record.update(returned=slot.result, last_error=slot.last_error,
++                                  abi_return_slot=saved,
++                                  returned_monotonic="UNKNOWN_RECOVERED_AFTER_EXCEPTION",
++                                  recovered_after_exception=True)
++                    self._append_log_once(sequence, record)
++                    self.pending.pop(sequence, None)
++                recovered.append({"sequence": sequence, "saved": saved, "newly_adopted": adopted,
++                                  "argument_pins": "RETAINED_FOR_ORIGINAL_FAILURE_EVIDENCE"})
+         return recovered
+ 
+     def good(self, name, *args, **kwargs):
+@@ -1417,8 +1437,17 @@
+             native.close(handle)
+         except BaseException as error:
+             record["errors"].append(diagnostic(error))
++    try:
++        for recovered in native.recover_returned_slots(final=True):
++            entries = record.setdefault("abi_return_slot_recovery", [])
++            if recovered not in entries:
++                entries.append(recovered)
++    except BaseException as error:
++        native.ownership_unknown = True
++        record["errors"].append(diagnostic(error))
+     record["CLEANUP_CONFIRMED"] = (not record["errors"] and not native.owned and
+-        not native.pending and not native.ownership_unknown and not bus.emergency)
++        not native.pending and not native.ownership_unknown and not bus.emergency and
++        not native.native_return_slots and not native.active_native_calls)
+     return record
+ 
+ 

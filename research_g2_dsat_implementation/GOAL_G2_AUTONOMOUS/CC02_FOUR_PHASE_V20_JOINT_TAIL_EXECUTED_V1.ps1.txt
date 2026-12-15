@@ -1,0 +1,66 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function Sha([byte[]]$value){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($value))}
+function Write-New([string]$leaf,[byte[]]$bytes){
+    $stream=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$stream.Write($bytes);$stream.Flush($true)}finally{$stream.Dispose()}
+}
+$chain=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_ALIGNED_HOST_CHAIN_BUILD_V1.json'),$utf8)|ConvertFrom-Json -AsHashtable
+$candidate=Join-Path $root $chain.outer.build
+$raw=[IO.File]::ReadAllBytes($candidate)
+if($raw.Length -ne $chain.outer.bytes -or (Sha $raw) -cne $chain.outer.sha256){throw 'V20_SOURCE_LOCK'}
+$fixtureLeaf='CC02_FOUR_PHASE_V20_JOINT_TAIL_FIXTURE_V1.cs.txt'
+$fixtureRaw=[IO.File]::ReadAllBytes((Join-Path $root $fixtureLeaf))
+if((Sha $fixtureRaw) -cne 'f7de2dabed68acef8e129037bb755ff40e2f5a8afc6f2373e29be3381e935398'){throw 'FIXTURE_SOURCE_LOCK'}
+$base=[IO.File]::ReadAllText((Join-Path $root 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'),$utf8)
+$start=$base.IndexOf('$runtime=')
+$end=$base.IndexOf('$test=Build ')
+if($start -lt 0 -or $end -le $start){throw 'COMPILER_SOURCE'}
+$compiler=$base.Substring($start,$end-$start).Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([ScriptBlock]::Create($compiler))
+$binary=Build 'CC02V20JointTailWitness' @($utf8.GetString($fixtureRaw))
+$binaryLeaf='CC02_FOUR_PHASE_V20_JOINT_TAIL_FIXTURE_V1.dll'
+Write-New $binaryLeaf $binary
+$plan=[Diagnostics.ProcessStartInfo]::new('C:\Program Files\dotnet\dotnet.exe')
+$plan.UseShellExecute=$false
+$plan.CreateNoWindow=$true
+$plan.RedirectStandardOutput=$true
+$plan.RedirectStandardError=$true
+$plan.WorkingDirectory=$root
+foreach($arg in @('exec','--runtimeconfig',(Join-Path $root 'CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V2.runtimeconfig.json'),
+    (Join-Path $root $binaryLeaf),$candidate,$root,'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe')){
+    $plan.ArgumentList.Add($arg)
+}
+$process=[Diagnostics.Process]::new()
+$process.StartInfo=$plan
+$before=[DateTimeOffset]::Now.ToString('o')
+$stdout=[IO.MemoryStream]::new()
+$stderr=[IO.MemoryStream]::new()
+try{
+    if(-not $process.Start()){throw 'DIAGNOSTIC_PROCESS_CREATE'}
+    $originalHandle=$process.SafeHandle
+    $birth=[string]$process.StartTime.ToFileTimeUtc()
+    $outTask=$process.StandardOutput.BaseStream.CopyToAsync($stdout)
+    $errTask=$process.StandardError.BaseStream.CopyToAsync($stderr)
+    $terminal=$process.WaitForExit(20000)
+    $eofs=$false
+    if($terminal){$eofs=[Threading.Tasks.Task]::WhenAll($outTask,$errTask).Wait(5000)}
+    $outBytes=$stdout.ToArray()
+    $errBytes=$stderr.ToArray()
+    Write-New 'CC02_FOUR_PHASE_V20_JOINT_TAIL_STDOUT_V1.bin' $outBytes
+    Write-New 'CC02_FOUR_PHASE_V20_JOINT_TAIL_STDERR_V1.bin' $errBytes
+    $record=[ordered]@{schema='cc02-v20-joint-tail-wrapper-v1';startedAt=$before;endedAt=[DateTimeOffset]::Now.ToString('o')
+        pid=$process.Id;creationFiletime=$birth;originalProcessHandleRetained=(-not $originalHandle.IsClosed)
+        terminal=$terminal;exitCode=$(if($terminal){$process.ExitCode}else{$null});stdoutEof=$outTask.IsCompletedSuccessfully
+        stderrEof=$errTask.IsCompletedSuccessfully;bothEof=$eofs;stdoutBytes=$outBytes.Length;stderrBytes=$errBytes.Length
+        candidateSha256=$chain.outer.sha256;fixtureSourceSha256=Sha $fixtureRaw;fixtureBinarySha256=Sha $binary
+        fixtureBinaryBytes=$binary.Length;fixtureOnly=$true;productionMainCalled=$false;credentialReads=0;protectedWrites=0
+        formalFourPhaseStarts=0;remainingFormalFourPhaseRuns=1;result=$null;failure=$null}
+    if($terminal -and $eofs -and $process.ExitCode -eq 0){$record.result=$utf8.GetString($outBytes)|ConvertFrom-Json -AsHashtable}
+    else{$record.failure=$utf8.GetString($errBytes)}
+    Write-New 'CC02_FOUR_PHASE_V20_JOINT_TAIL_ACTUAL_V1.json' ($utf8.GetBytes(($record|ConvertTo-Json -Depth 15 -Compress)+[char]10))
+    $record|ConvertTo-Json -Depth 15 -Compress
+}finally{
+    if($process.HasExited){$process.Dispose();$stdout.Dispose();$stderr.Dispose()}
+}

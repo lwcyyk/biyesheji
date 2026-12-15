@@ -1,0 +1,11 @@
+# 已有通用基线的SELF缓存依赖修正
+
+本项修正现有通用基线实现，研究候选机制数量为0。沿用按对象验证后复用不可变字节、真实文件描述符和原C编码探测。相对当前最强通用参考的预测差距为0，正分离声明不成立；本项不构成研究候选准入或创新实现。
+
+具体输入族为原pinned成功核验固定SELF、而原ZIP文本视图仍处于NOT_PREPARED/PREPARING/INCOMPLETE的状态。度量为原C诊断正文ReadFile请求及完整输出。已观测当前P10在原pinned后仍请求319488正文字节，既有读取器的条件对照请求0且文本逐字相同。真实编码读取继续计费。状态对照曾临时改READY并恢复，没有表示真实ZIP准备完成。
+
+工程修改只把既有_source_view_file_open的SELF正文复用条件由整套ZIP视图READY改为已完成pinned发布的精确bytes对象存在。SELF原字节仍由原pinned在完整长度/SHA核对之后发布；read_input、pinned、admit、main、Native、controller及所有协议字段均保持原AST。Python linecache仍严格依赖完整ZIP视图READY。仅新建P11后继，旧版本保持原字节。
+
+真实同物不可变SELF与命名空间仍是实际启动器的外部前提。本修正不以ZIP部分准备成功为Native资格，不使证书/授权生效。固定C的两位置参数、零关键字、str SELF和rb模式、原真实fd编码/复位、原文件关闭及其他调用透传保持。
+
+验收覆盖未核验/错误类型/哈希不匹配缓存的透传；原pinned真实成功后的C输出逐字一致；三个ZIP状态、真实准备失败与注入MemoryError；原linecache未准备状态仍不可用；原Path.open原字节读取；4并发读者及真实fd关闭；旧源码及2MiB/32MiB/default-null保持。仍不折抵原Native、R56或28/54。

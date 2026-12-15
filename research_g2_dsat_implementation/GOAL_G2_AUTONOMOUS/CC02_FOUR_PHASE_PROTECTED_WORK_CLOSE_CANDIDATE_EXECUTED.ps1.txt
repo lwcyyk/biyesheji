@@ -1,0 +1,86 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function Write-New([string]$leaf,[byte[]]$bytes){
+    $f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($bytes);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Sha([byte[]]$bytes){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()}
+$read={param($leaf) [IO.File]::ReadAllText((Join-Path $root $leaf),$utf8)}
+$pub=(& $read 'CC02_PROBE_V11_PROTECTED_PUBLICATION_ORDINARY_ACTUAL_V1.json')|ConvertFrom-Json -AsHashtable
+$static=(& $read 'CC02_FOUR_PHASE_PROBE_WORK_CLOSE_STATIC_ACCEPTANCE_V1.json')|ConvertFrom-Json -AsHashtable
+if(!$pub.pass -or !$pub.ordinaryReadback.sameHandleReadback -or $pub.ordinaryReadback.targetSha -cne $static.probe.sha256){throw 'New protection evidence incomplete'}
+$reference='CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V40.cs'
+$source='CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V41.cs'
+$base=& $read $reference
+if((Sha ($utf8.GetBytes($base))) -cne 'e6eaabbc31f21f3e5499cc764dcfecf0c442480529994d7aa7bcbb8c5c29109e'){throw 'V40 source mismatch'}
+$current=& $read $static.runner.path
+if((Sha ($utf8.GetBytes($current))) -cne $static.runner.sha256){throw 'V27 source mismatch'}
+$scope=[ordered]@{
+    runnerBytes=$static.runner.bytes;runnerSha=$static.runner.sha256;probeBytes=$static.probe.bytes;probeSha=$static.probe.sha256;
+    desktopPid=15848;desktopCreated='134400276145689374';evidenceId='7cf047890964437e998077f1ad6237a9';
+    probeFileId=$pub.ordinaryReadback.targetObjectId;probePublicationDaclSha256=$pub.ordinaryReadback.targetSdSha
+}
+$mismatches=[ordered]@{
+    runnerBytes=23626;runnerSha='3f62d0cd24a0796135562da75f73ccbcee4f8c1eb34b85f5477722c5d0e08729'
+    probeBytes=53945;probeSha='376ad3dbed952bcd34565895d0d5cf360457118e51f5a5a9150ac03212d4e71e'
+    probeFileId='b15eeaec8deaec5ef72a02000000fc010000000000000000';probePublicationDaclSha256=('0'*64)
+}
+$entry=$base
+foreach($key in @('runnerSha','probeBytes','probeSha','probeFileId')){
+    $former=[string]$mismatches[$key]
+    if(([regex]::Matches($entry,[regex]::Escape($former))).Count -ne 1){throw ('Entry token scope '+$key)}
+    $entry=$entry.Replace($former,[string]$scope[$key])
+}
+$old=& $read 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$i=$old.IndexOf('$runtime=')
+$j=$old.IndexOf('$test=Build ')
+if($i -lt 0 -or $j -le $i){throw 'Compiler boundary'}
+$compiler=$old.Substring($i,$j-$i).Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(').
+ Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([scriptblock]::Create($compiler))
+$receiver=[regex]::Match((& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$receiver){throw 'Receiver extraction'}
+$files=@('CC02_FOUR_PHASE_PROTECTED_SUPERVISOR_PROGRAM_V4.cs','CC02_FOUR_PHASE_ARMED_SOURCE_ENVELOPE_V7.cs.txt',
+    'CC02_FOUR_PHASE_JOINT_ADMISSION_V1.cs.txt','CC02_FOUR_PHASE_OUTER_MASTER_TRANSFER_V6.cs.txt',
+    'CC02_FOUR_PHASE_OUTER_SUPERVISOR_CREATION_V2.cs.txt','CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V12.cs.txt',
+    'CC02_FOUR_PHASE_OUTER_COMPACT_RAW_V2.cs.txt','CC02_FOUR_PHASE_OUTER_EXTENDED_RAW_V2.cs.txt',
+    'CC02_FOUR_PHASE_OUTER_ADMISSION_WIRE_V5.cs.txt','CC02_FOUR_PHASE_OUTER_ARM_CUSTODY_V6.cs.txt',
+    'CC02_FOUR_PHASE_OUTER_BOOT_WINDOW_V4.cs.txt','CC02_FOUR_PHASE_OUTER_RAW_CAPTURE_V2.cs.txt','CC02_FOUR_PHASE_OUTER_INHERITED_LANES_V4.cs.txt',
+    'CC02_FOUR_PHASE_RUN_WINDOW_V1.cs.txt','CC02_FOUR_PHASE_PROTECTED_MASTER_PROVIDER_V1.cs.txt')
+$parts=@($receiver,$entry)+@(foreach($leaf in $files){& $read $leaf})
+$bits=Build 'CC02FourPhaseProtectedWorkCloseCandidateV1' $parts
+$assembly=[Reflection.Assembly]::Load($bits)
+if($null -eq $assembly.EntryPoint){throw 'Candidate CLR Main missing'}
+$type=$assembly.GetType('CC02FourPhaseEntryV32',$true)
+$check=$type.GetMethod('CheckScopeSources',[Reflection.BindingFlags]'NonPublic,Static')
+if($null -eq $check){throw 'Source scope checker unavailable'}
+function Test-Scope($row) {
+    $json=[System.Text.Json.JsonDocument]::Parse([string]($row|ConvertTo-Json -Compress))
+    try{
+        try{$null=$check.Invoke($null,[object[]]@($json.RootElement));return 'ACCEPTED'}
+        catch{
+            if($_.Exception.InnerException.Message -ne 'SCOPE_SOURCE_FIELDS'){throw}
+            return 'REJECTED'
+        }
+    }finally{$json.Dispose()}
+}
+$out=[ordered]@{current=Test-Scope $scope}
+foreach($field in $mismatches.Keys){
+    $bad=[ordered]@{}
+    foreach($property in $scope.Keys){$bad[$property]=$scope[$property]}
+    $bad[$field]=$mismatches[$field]
+    $out[$field]=Test-Scope $bad
+}
+if($out.current -ne 'ACCEPTED' -or @($out.Values | Where-Object {$_ -eq 'REJECTED'}).Count -ne 6){throw 'Source gate contrast failed'}
+$target='CC02_FOUR_PHASE_PROTECTED_WORK_CLOSE_CANDIDATE_V1.dll'
+Write-New $source ($utf8.GetBytes($entry))
+Write-New $target $bits
+$result=[ordered]@{schema='cc02-four-phase-protected-work-close-candidate-v1';recordedAt=(Get-Date).ToString('o');
+    source=$source;sourceBytes=$utf8.GetByteCount($entry);sourceSha=Sha ($utf8.GetBytes($entry));
+    candidate=$target;candidateBytes=$bits.Length;candidateSha=Sha $bits;candidateMvid=$assembly.ManifestModule.ModuleVersionId.ToString('D');
+    linkedSources=@($source,'CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1')+$files;clrMain=$true;scopeSourceCases=$out;
+    physicalProbeId=$scope.probeFileId;physicalProbeDaclSha=$scope.probePublicationDaclSha256;protectedProbeReadbackPass=$true;
+    mainInvocations=0;formalStarts=0;remainingFormalRuns=1;jointAdmission='INCOMPLETE'}
+Write-New 'CC02_FOUR_PHASE_PROTECTED_WORK_CLOSE_CANDIDATE_ACTUAL_V1.json' ($utf8.GetBytes(($result|ConvertTo-Json -Depth 8 -Compress)+[char]10))
+$result | Select-Object source,sourceBytes,sourceSha,candidate,candidateBytes,candidateSha,candidateMvid,scopeSourceCases|ConvertTo-Json -Depth 4 -Compress

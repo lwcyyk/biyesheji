@@ -1,0 +1,426 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+$expectedRoot='D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS'
+if($root -cne $expectedRoot){throw 'Fixed USN evidence root'}
+$who=[Security.Principal.WindowsIdentity]::GetCurrent()
+try{
+    $admin=[Security.Principal.WindowsPrincipal]::new($who).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if(!$admin -or $who.User.Value -cne 'S-1-5-21-3999791725-3004789629-844009965-1001'){
+        throw 'Exact read-only diagnostic subject'
+    }
+    $sid=$who.User.Value
+}finally{$who.Dispose()}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02ReadUsnInterval
+{
+    const uint QueryUsn=0x000900f4, ReadUsn=0x000900bb;
+    const int ReadBytes=65536,MaximumReads=4;
+
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string name,uint access,uint share,IntPtr attributes,uint mode,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,[Out]byte[] data,int length);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool DeviceIoControl(SafeFileHandle file,uint code,byte[] input,int inputLength,
+        [Out]byte[] output,int outputLength,out int returned,IntPtr overlapped);
+
+    static void Win(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidOperationException(issue);}
+    public static SafeFileHandle OpenC()
+    {
+        var h=CreateFileW(@"\\.\C:",0x80000000,3,IntPtr.Zero,3,0,IntPtr.Zero);
+        if(h.IsInvalid){int err=Marshal.GetLastWin32Error();h.Dispose();throw new Win32Exception(err);}
+        return h;
+    }
+    public static byte[] FileIdentity(SafeFileHandle file)
+    {
+        var data=new byte[24];Win(GetFileInformationByHandleEx(file,18,data,data.Length));return data;
+    }
+    public sealed record Journal(ulong Id,long First,long Next,long LowestValid);
+    public sealed record Change(string Role,int Version,long Usn,string Reason);
+    public sealed record Window(int Calls,int Requested,long Cursor,int RecordsParsed,Change[] Matching);
+    public static Journal Query(SafeFileHandle volume)
+    {
+        var data=new byte[256];
+        Win(DeviceIoControl(volume,QueryUsn,null,0,data,data.Length,out int observed,IntPtr.Zero));
+        Need(observed>=56&&observed<=data.Length,"USN_QUERY_WIDTH");
+        ulong id=BitConverter.ToUInt64(data,0);
+        long first=BitConverter.ToInt64(data,8),next=BitConverter.ToInt64(data,16),lowest=BitConverter.ToInt64(data,24);
+        Need(id!=0&&first>=0&&lowest>=0&&next>=first&&next>=lowest,"USN_QUERY_STATE");
+        return new Journal(id,first,next,lowest);
+    }
+    static string Reference(ReadOnlySpan<byte> row,int at,int version)
+    {
+        return version==3?Convert.ToHexString(row.Slice(at,16)):
+            Convert.ToHexString(row.Slice(at,8))+"0000000000000000";
+    }
+    public static Window ReadSet(SafeFileHandle volume,Journal begin,Journal end,string[] known,string[] childParents)
+    {
+        Need(known.Length>0&&known.Length<=400&&childParents.Length<=16,"USN_FIXED_INVENTORY");
+        var files=new HashSet<string>(known,StringComparer.OrdinalIgnoreCase);
+        var parents=new HashSet<string>(childParents,StringComparer.OrdinalIgnoreCase);
+        Need(begin.Id==end.Id&&begin.Next>=end.First&&begin.Next>=end.LowestValid&&begin.Next<=end.Next,
+            "USN_EPOCH_OR_WINDOW_LOST");
+        long cursor=begin.Next;
+        var input=new byte[48];
+        BinaryPrimitives.WriteUInt32LittleEndian(input.AsSpan(8),uint.MaxValue);
+        BinaryPrimitives.WriteUInt64LittleEndian(input.AsSpan(32),begin.Id);
+        BinaryPrimitives.WriteUInt16LittleEndian(input.AsSpan(40),2);
+        BinaryPrimitives.WriteUInt16LittleEndian(input.AsSpan(42),3);
+        var output=new byte[ReadBytes];
+        var matching=new List<Change>();
+        int calls=0,records=0;
+        while(cursor<end.Next){
+            Need(calls<MaximumReads,"USN_WINDOW_OVER_BUDGET");
+            BinaryPrimitives.WriteInt64LittleEndian(input,cursor);
+            calls++;
+            Win(DeviceIoControl(volume,ReadUsn,input,input.Length,output,output.Length,out int used,IntPtr.Zero));
+            Need(used>=8&&used<=output.Length,"USN_BLOCK_WIDTH");
+            long next=BinaryPrimitives.ReadInt64LittleEndian(output);
+            Need(next>cursor,"USN_CURSOR_NOT_ADVANCING");
+            for(int at=8;at<used;){
+                Need(used-at>=8,"USN_ENTRY_HEADER");
+                int width=BinaryPrimitives.ReadInt32LittleEndian(output.AsSpan(at));
+                int version=BinaryPrimitives.ReadUInt16LittleEndian(output.AsSpan(at+4));
+                Need((version==2||version==3)&&width>=(version==2?60:76)&&width<=used-at,
+                    "USN_RECORD_WIDTH_OR_VERSION");
+                var row=output.AsSpan(at,width);
+                long number=BinaryPrimitives.ReadInt64LittleEndian(row.Slice(version==2?24:40));
+                Need(number>=cursor&&number<next,"USN_RECORD_CURSOR");
+                if(number<end.Next){
+                    records++;
+                    string file=Reference(row,8,version);
+                    string parent=Reference(row,version==2?16:24,version);
+                    string role=files.Contains(file)?"known:"+file:parents.Contains(parent)?"child-of:"+parent:null;
+                    if(role!=null){
+                        uint reason=BinaryPrimitives.ReadUInt32LittleEndian(row.Slice(version==2?40:56));
+                        matching.Add(new Change(role,version,number,"0x"+reason.ToString("x8")));
+                    }
+                }
+                at+=width;
+            }
+            cursor=next;
+        }
+        var after=Query(volume);
+        Need(after.Id==end.Id&&begin.Next>=after.First&&begin.Next>=after.LowestValid,"USN_WINDOW_REPLACED");
+        return new Window(calls,calls*ReadBytes,cursor,records,matching.ToArray());
+    }
+}
+'@ -ErrorAction Stop
+
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02OfflineFileTrust
+{
+    const uint UiNone=2,WholeChain=1,FileChoice=1,Verify=1,Close=2;
+    const uint ChainExcludeRoot=0x80,CacheOnly=0x1000,DisableWeakDigests=0x2000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct TrustFile
+    {
+        internal uint Size;
+        internal IntPtr Name, FileHandle, KnownSubject;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct TrustData
+    {
+        internal uint Size;
+        internal IntPtr Policy, Sip;
+        internal uint UI, Revocation, Choice;
+        internal IntPtr File;
+        internal uint Action;
+        internal IntPtr State, Url;
+        internal uint Flags, UIContext;
+        internal IntPtr SignatureSettings;
+    }
+
+    [DllImport("wintrust.dll",ExactSpelling=true)]
+    static extern int WinVerifyTrust(IntPtr window,ref Guid action,ref TrustData data);
+
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle file,StringBuilder name,uint length,uint flags);
+
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,[Out]byte[] data,int length);
+
+    public static string OriginalIdentity(SafeFileHandle file,string expected)
+    {
+        var path=new StringBuilder(512);
+        uint got=GetFinalPathNameByHandleW(file,path,512,0);
+        if(got==0)throw new Win32Exception(Marshal.GetLastWin32Error());
+        if(got>=512||!String.Equals(path.ToString(),@"\\?\"+expected,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("TRUST_SOURCE_FINAL_PATH");
+        var attrs=new byte[8];
+        if(!GetFileInformationByHandleEx(file,9,attrs,attrs.Length))throw new Win32Exception(Marshal.GetLastWin32Error());
+        if((BitConverter.ToUInt32(attrs,0)&0x410)!=0)throw new InvalidOperationException("TRUST_SOURCE_KIND");
+        var id=new byte[24];
+        if(!GetFileInformationByHandleEx(file,18,id,id.Length))throw new Win32Exception(Marshal.GetLastWin32Error());
+        return BitConverter.ToString(id).Replace("-","").ToLowerInvariant();
+    }
+
+    public static string[] VerifyFromCache(SafeFileHandle original,string path)
+    {
+        if(IntPtr.Size!=8||Marshal.SizeOf<TrustData>()!=88||Marshal.SizeOf<TrustFile>()!=32)
+            throw new InvalidOperationException("TRUST_NATIVE_ABI");
+        var action=new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+        bool added=false;
+        IntPtr pathPtr=IntPtr.Zero,filePtr=IntPtr.Zero;
+        try{
+            original.DangerousAddRef(ref added);
+            pathPtr=Marshal.StringToHGlobalUni(path);
+            var file=new TrustFile{Size=32,Name=pathPtr,FileHandle=original.DangerousGetHandle()};
+            filePtr=Marshal.AllocHGlobal(32);
+            Marshal.StructureToPtr(file,filePtr,false);
+            var data=new TrustData{Size=88,UI=UiNone,Revocation=WholeChain,Choice=FileChoice,
+                File=filePtr,Action=Verify,Flags=ChainExcludeRoot|CacheOnly|DisableWeakDigests};
+            int result=WinVerifyTrust(new IntPtr(-1),ref action,ref data);
+            data.Action=Close;
+            int closed=WinVerifyTrust(new IntPtr(-1),ref action,ref data);
+            return new[]{"0x"+unchecked((uint)result).ToString("x8"),
+                "0x"+unchecked((uint)closed).ToString("x8")};
+        }finally{
+            if(filePtr!=IntPtr.Zero)Marshal.FreeHGlobal(filePtr);
+            if(pathPtr!=IntPtr.Zero)Marshal.FreeHGlobal(pathPtr);
+            if(added)original.DangerousRelease();
+        }
+    }
+}
+'@ -ErrorAction Stop
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02RuntimeRights
+{
+    const uint Mutation=0x000d0156;
+    const uint Full=0x1f01ff,Read=0x120089,Write=0x120116,Execute=0x1200a0;
+    [StructLayout(LayoutKind.Sequential)]
+    struct Mapping {internal uint Read,Write,Execute,All;}
+
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string name,uint access,uint share,IntPtr security,uint mode,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle h,StringBuilder output,uint size,uint flags);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int query,[Out]byte[] bytes,int length);
+    [DllImport("advapi32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetKernelObjectSecurity(SafeFileHandle h,uint request,[Out]byte[] sd,int capacity,out int used);
+    [DllImport("advapi32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool DuplicateToken(SafeAccessTokenHandle original,int level,out SafeAccessTokenHandle duplicate);
+    [DllImport("advapi32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool AccessCheck(byte[] sd,SafeAccessTokenHandle token,uint access,ref Mapping map,[Out]byte[] privileges,
+        ref int length,out uint granted,[MarshalAs(UnmanagedType.Bool)] out bool allowed);
+
+    static void Win(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static string Hex(byte[] bytes)=>Convert.ToHexString(bytes).ToLowerInvariant();
+    public static SafeAccessTokenHandle QueryToken(SafeAccessTokenHandle original)
+    {
+        Win(DuplicateToken(original,2,out var duplicate));return duplicate;
+    }
+    public static SafeFileHandle Open(string path,bool directory)
+    {
+        var h=CreateFileW(path,0x20080,directory?3u:1u,IntPtr.Zero,3,
+            directory?0x02200000u:0x00200000u,IntPtr.Zero);
+        if(h.IsInvalid){int err=Marshal.GetLastWin32Error();h.Dispose();throw new Win32Exception(err);}
+        return h;
+    }
+    static uint Expand(uint mask)
+    {
+        uint result=mask&0x0fffffff;
+        if((mask&0x80000000)!=0)result|=Read;
+        if((mask&0x40000000)!=0)result|=Write;
+        if((mask&0x20000000)!=0)result|=Execute;
+        if((mask&0x10000000)!=0)result|=Full;
+        return result;
+    }
+    public sealed record Grant(string Sid,string Mask);
+    public sealed record Result(string FileId,string Owner,int DescriptorBytes,string DescriptorSha,
+        int Links,bool DeletePending,string GrantedMask,bool Mutates,Grant[] MutationAllowAces,int UnclassifiedAces);
+
+    public static Result Facts(SafeFileHandle original,string path,bool directory,SafeAccessTokenHandle token)
+    {
+        var shape=new byte[8];Win(GetFileInformationByHandleEx(original,9,shape,shape.Length));
+        if((BitConverter.ToUInt32(shape,0)&0x410)!=(directory?0x10u:0u))
+            throw new InvalidOperationException("ACLSourceKind");
+        var name=new StringBuilder(512);
+        uint n=GetFinalPathNameByHandleW(original,name,512,0);
+        if(n==0)throw new Win32Exception(Marshal.GetLastWin32Error());
+        if(n>=512||!String.Equals(name.ToString(),@"\\?\"+path,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("ACLSourcePath");
+        var id=new byte[24];Win(GetFileInformationByHandleEx(original,18,id,id.Length));
+        var standard=new byte[24];Win(GetFileInformationByHandleEx(original,1,standard,standard.Length));
+        var sd=new byte[16384];
+        Win(GetKernelObjectSecurity(original,7,sd,sd.Length,out int used));
+        if(used<20||used>sd.Length)throw new InvalidOperationException("ACLSourceWidth");
+        Array.Resize(ref sd,used);
+        var acl=new RawSecurityDescriptor(sd,0);
+        if(acl.Owner==null||acl.DiscretionaryAcl==null)throw new InvalidOperationException("ACLSourceNullAuthority");
+        var allow=new List<Grant>();
+        int unknown=0;
+        foreach(var ace in acl.DiscretionaryAcl){
+            if((ace.AceFlags&AceFlags.InheritOnly)!=0)continue;
+            if(ace is QualifiedAce q){
+                uint flags=Expand(unchecked((uint)q.AccessMask))&Mutation;
+                if(q.AceQualifier==AceQualifier.AccessAllowed&&flags!=0)
+                    allow.Add(new Grant(q.SecurityIdentifier.Value,"0x"+flags.ToString("x8")));
+            }else unknown++;
+        }
+        var mapping=new Mapping{Read=Read,Write=Write,Execute=Execute,All=Full};
+        byte[] privileges=new byte[1024];int privilegeLength=privileges.Length;
+        Win(AccessCheck(sd,token,0x02000000,ref mapping,privileges,ref privilegeLength,out uint granted,out bool access));
+        int links=BitConverter.ToInt32(standard,16);
+        return new Result(Hex(id),acl.Owner.Value,sd.Length,Hex(SHA256.HashData(sd)),links,standard[20]!=0,
+            "0x"+granted.ToString("x8"),access&&(granted&Mutation)!=0,allow.ToArray(),unknown);
+    }
+}
+'@ -ErrorAction Stop
+function Read-Json([string]$leaf){Get-Content -Raw -LiteralPath $leaf|ConvertFrom-Json -AsHashtable}
+$trusted=Read-Json 'CC02_FOUR_PHASE_OFFLINE_ALL_TPA_TRUST_ACTUAL_V1.json'
+$extra=Read-Json 'CC02_FOUR_PHASE_OFFLINE_LIVE_NATIVE_TRUST_ACTUAL_V1.json'
+$manifests=Read-Json 'CC02_FOUR_PHASE_OFFLINE_MODULE_MANIFESTS_ACTUAL_V1.json'
+$acls=Read-Json 'CC02_FOUR_PHASE_RUNTIME_SOURCE_RIGHTS_ACTUAL_V1.json'
+$confirmedParent=Read-Json 'CC02_FOUR_PHASE_WINDOWS_APPS_PARENT_RIGHTS_ACTUAL_V1.json'
+$pkg=(Read-Json 'CC02_FOUR_PHASE_HOSTED_RUNNER_DEPENDENCY_ROOT_ACTUAL_V1.json').installedPackage.installLocation
+$known=@($trusted.actualFiles)+@($extra.extraPackageImages)+@($manifests.files)
+if($trusted.independentlyVerifiedRequired -ne 279 -or $extra.verifiedExtraCount -ne 1 -or
+    $known.Count -ne 282 -or $confirmedParent.state -cne 'OBSERVED' -or
+    @($known|Where-Object hresult -CNE '0x00000000').Count){throw 'Original complete signed current inventory'}
+$ids=[Collections.Generic.List[string]]::new()
+$childParents=[Collections.Generic.List[string]]::new()
+$paths=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$held=[Collections.Generic.List[IDisposable]]::new()
+$vol=$null;$proc=$null;$oldEnd=$null;$seen=@();$readCount=0;$knownBytes=0L;$headCount=0;$proof=$null
+$state='UNKNOWN';$issue=$null;$complete=$false;$originalChild=$null
+try{
+    $vol=[CC02ReadUsnInterval]::OpenC()
+    $begin=[CC02ReadUsnInterval]::Query($vol)
+    $who=[Security.Principal.WindowsIdentity]::GetCurrent([Security.Principal.TokenAccessLevels]::Query -bor [Security.Principal.TokenAccessLevels]::Duplicate)
+    try{
+        $token=[CC02RuntimeRights]::QueryToken($who.AccessToken)
+        try {
+            foreach($head in $acls.ancestorFacts){
+                $expected=if($head.path -ceq $confirmedParent.path){$confirmedParent.facts}else{$head.facts}
+                if(!$expected -or !$expected.FileId.StartsWith('b15eeaec8deaec5e')){throw 'Physical ancestor inventory'}
+                $handle=[CC02RuntimeRights]::Open($head.path,$true)
+                $held.Add($handle)
+                $fact=[CC02RuntimeRights]::Facts($handle,$head.path,$true,$token)
+                if($fact.FileId -cne $expected.FileId -or $fact.DescriptorSha -cne $expected.DescriptorSha -or $fact.DeletePending){
+                    throw 'Changed native ancestor'
+                }
+                $ids.Add($fact.FileId.Substring(16))
+                if($head.path -ceq $pkg -or $head.path.StartsWith($pkg+'\',[StringComparison]::OrdinalIgnoreCase)){
+                    $childParents.Add($fact.FileId.Substring(16))
+                }
+                $headCount++
+            }
+        }finally{$token.Dispose()}
+    }finally{$who.Dispose()}
+    foreach($file in $known){
+        if(!$file.path.StartsWith($pkg+'\',[StringComparison]::OrdinalIgnoreCase) -or !$paths.Add($file.path)){
+            throw 'Known file namespace'
+        }
+        $f=[IO.FileStream]::new($file.path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+        try{
+            $id=[CC02OfflineFileTrust]::OriginalIdentity($f.SafeFileHandle,$file.path)
+            if($id -cne $file.fileId -or !$id.StartsWith('b15eeaec8deaec5e') -or $f.Length -ne $file.bytes){
+                throw 'Known file identity or width'
+            }
+            $digest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($f)).ToLowerInvariant()
+            if($digest -cne $file.sha256){throw 'Known files differ from independent signatures'}
+            $ids.Add($id.Substring(16))
+            $knownBytes+=$f.Length
+            $readCount++
+        }finally{$f.Dispose()}
+    }
+    $freeze=(Read-Json 'SOURCE_LOCK.json')['cc02_four_phase_r5_v10_source_pin_overlap_v1'].files
+    $exe='CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_V29_V1.exe'
+    foreach($leaf in @($exe,'CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_V29_V1.dll')){
+        $path=Join-Path $root $leaf
+        $pin=@($freeze|Where-Object path -CEQ $path)
+        if($pin.Count -ne 1){throw 'Public fixture launch identity'}
+        $f=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+        $held.Add($f)
+        if($f.Length -ne $pin[0].bytes -or
+          [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($f)).ToLowerInvariant() -cne $pin[0].sha256){
+            throw 'Exact fixture raw bytes'
+        }
+    }
+    $pi=[Diagnostics.ProcessStartInfo]::new((Join-Path $root $exe))
+    $pi.WorkingDirectory=$root;$pi.UseShellExecute=$false;$pi.CreateNoWindow=$true
+    $pi.RedirectStandardInput=$true;$pi.RedirectStandardOutput=$true;$pi.RedirectStandardError=$true
+    $pi.ArgumentList.Add('public-fixture')
+    $proc=[Diagnostics.Process]::Start($pi)
+    $handle=$proc.SafeHandle
+    $born=$proc.StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture)
+    $first=$proc.StandardOutput.ReadLineAsync();$err=$proc.StandardError.ReadToEndAsync()
+    if(!$first.Wait(9000)){throw 'Fixture runtime ready deadline'}
+    $ready=$first.GetAwaiter().GetResult()|ConvertFrom-Json -AsHashtable
+    if($ready.state -cne 'READY' -or $ready.pid -ne $proc.Id -or $ready.runnerInvocations -ne 0 -or $proc.HasExited){
+        throw 'Fixture source-only role'
+    }
+    $seen=@(foreach($module in $proc.Modules){
+        if($module.FileName.StartsWith($pkg+'\',[StringComparison]::OrdinalIgnoreCase)){
+            if(!$paths.Contains($module.FileName)){throw 'Unlisted actual module in package'}
+            $module.ModuleName
+        }
+    })
+    if('clrjit.dll' -notin $seen -or 'coreclr.dll' -notin $seen -or $proc.SafeHandle -ne $handle){
+        throw 'Original public runner live source images'
+    }
+    $rest=$proc.StandardOutput.ReadToEndAsync()
+    $proc.StandardInput.WriteLine('release')
+    $proc.StandardInput.Close()
+    if(!$proc.WaitForExit(9000)){throw 'Fixture original terminal deadline'}
+    $complete=$true
+    if(![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($rest,$err),2000) -or $proc.ExitCode -ne 0 -or
+        $err.Result.Length -or $rest.Result.Length){throw 'Fixture original EOF'}
+    $originalChild=[ordered]@{pid=$proc.Id;created=$born;exit=$proc.ExitCode;stdoutEof=$true;stderrEof=$true}
+    $oldEnd=[CC02ReadUsnInterval]::Query($vol)
+    $proof=[CC02ReadUsnInterval]::ReadSet($vol,$begin,$oldEnd,$ids.ToArray(),$childParents.ToArray())
+    if($proof.Matching.Count){throw 'Observed tracked USN change'}
+    $state='PUBLIC_WINDOW_VERIFIED'
+}catch{
+    $errBase=$_.Exception.GetBaseException()
+    $issue=if($errBase -is [ComponentModel.Win32Exception]){'win32-'+$errBase.NativeErrorCode}else{$errBase.Message}
+}finally{
+    if($proc){
+        if(!$complete -and !$proc.HasExited){
+            try{$proc.StandardInput.WriteLine('release');$proc.StandardInput.Close()}catch{}
+            if(!$proc.WaitForExit(3000)){$proc.Kill();$null=$proc.WaitForExit(3000)}
+        }
+        if($proc.HasExited){$proc.Dispose()}
+    }
+    foreach($f in $held){$f.Dispose()}
+    if($vol){$vol.Dispose()}
+}
+$row=[ordered]@{schema='cc02-public-runtime-exact-usn-epoch-v1';recordedAt=(Get-Date).ToString('o');pid=$PID;
+    created=(Get-Process -Id $PID).StartTime.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture);
+    sid=$sid;administrator=$admin;state=$state;issue=$issue;verifiedSameFileIdShaAndLength=$readCount;
+    rehashedContentBytes=$knownBytes;heldAncestors=$headCount;trackedKnownCount=$ids.Count;
+    trackedPackageParents=$childParents.Count;loadedPackage=$seen;originalChild=$originalChild;
+    beginNext=$begin.Next;endNext=$oldEnd.Next;journalId=if($begin){$begin.Id.ToString()}else{$null};
+    boundedScan=$proof;protectedWrites=0;formalStarts=0;credentialReads=0;fullFormalClosure=$false}
+$f=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_RUNTIME_USN_PUBLIC_EPOCH_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$raw=$enc.GetBytes(($row|ConvertTo-Json -Depth 12 -Compress)+[char]10);$f.Write($raw);$f.Flush($true)}finally{$f.Dispose()}

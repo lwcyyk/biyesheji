@@ -1,0 +1,9 @@
+# 原生Root代码与拒绝态readiness包准备
+
+沿用用户总授权，只准备g2_native_outer_entry_v2.exe新RX叶子及G2_NATIVE_OUTER_ENTRY_READINESS_V1新保护目录。目录内仅发布manifest.json、root_proof.json两个拒绝态输入。Root证明六个字段全false，运行approved=false；正式observe不具备准入资格。
+
+代码来自已构建Root V2，209920字节、SHA d7f8ab3910ecfe40540adf52871b294664671f5b3967cb6ee3b5ae2545797cc8。目标代码D:\G2-CC02-FormalHostCode-V1\g2_native_outer_entry_v2.exe；目录D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS\G2_NATIVE_OUTER_ENTRY_READINESS_V1。每个对象最多一次CREATE_NEW，已有或归属不明即停止。只为新对象设置原BA/SYSTEM控制及普通RX/FR，无既有ACL变更。
+
+随后最多一次--inspect：核真实高权限同主体现实令牌、Root实际代码SHA、S8出版File ID和只读来源，预期在ROOT_bootstrap_origin_qualified=false处停止。inspect控制流在任意资格值下均不创建Job或S。正常拒绝回证和原进程身份/退出由外层保存。
+
+该范围建立实际通用原生外层输入和拒绝门，不激活Formal Root/S/P，不读凭据。完整Root开销、未知保管、源和R3/R5/R8继续待证。

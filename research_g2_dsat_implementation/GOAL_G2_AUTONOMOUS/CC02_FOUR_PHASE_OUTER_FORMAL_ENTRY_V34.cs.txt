@@ -1,0 +1,362 @@
+
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+internal static class CC02OuterFormalEntryV1
+{
+    const string WorkRoot=@"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS";
+    const string Dotnet=@"C:\Program Files\dotnet\dotnet.exe";
+    const string Config="CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V2.runtimeconfig.json";
+    const string Supervisor="CC02_FOUR_PHASE_SUPERVISOR_ATTEMPT8_V1.dll";
+    const string PackageLeaf="CC02_FOUR_PHASE_FORMAL_PREDISPATCH_EVIDENCE_V8.json";
+    static readonly Guid ActualBuild=Guid.Parse("7f1ab0f1-d8b8-4ab6-ae81-fc9095eae797");
+    static Attempt Retained;
+    static int attempted;
+
+
+    sealed record PipeAllocation(int WorkCalls,int WorkRequests,int TailCalls,int TailRequests)
+    {
+        internal CC02OuterRawCaptureV1.ReadReservations BoundTo(long workDeadline)=>
+            new CC02OuterRawCaptureV1.ReadReservations(workDeadline,WorkCalls,WorkRequests,TailCalls,TailRequests);
+    }
+
+    static PipeAllocation PipeBudget(JsonElement root,JsonElement seed)
+    {
+        var allocation=root.GetProperty("rawReadReservations");
+        ExactKeys(allocation,new[]{"workCalls","workRequests","tailCalls","tailRequests","otherWorkCalls",
+            "otherWorkRequests","otherTailCalls","otherTailRequests"});
+        var total=seed.GetProperty("scope").GetProperty("budget");
+        int cap=2*CC02OuterRawCaptureV1.MaximumReadsPerLane;
+        int bytes=cap*(CC02OuterRawCaptureV1.LaneLimit+1);
+        int Part(string field,string other,string maximum,int localCap){
+            int raw=allocation.GetProperty(field).GetInt32();
+            int outside=allocation.GetProperty(other).GetInt32();
+            int bound=total.GetProperty(maximum).GetInt32();
+            Need(raw>=0&&raw<=localCap&&outside>=0&&(long)raw+outside<=bound,"OUTER_PIPE_R2_ALLOCATION");
+            return raw;
+        }
+        return new PipeAllocation(Part("workCalls","otherWorkCalls","workCalls",cap),
+            Part("workRequests","otherWorkRequests","workRead",bytes),
+            Part("tailCalls","otherTailCalls","tailCalls",cap),
+            Part("tailRequests","otherTailRequests","tailRead",bytes));
+    }
+
+    sealed class Plan
+    {
+        CC02OuterLateAdmissionV1 seed;
+        internal readonly int ingressMs,readMs,sealMs;
+        internal readonly PipeAllocation Raw;
+        internal readonly int PendingExtraCalls;
+        internal Plan(CC02OuterLateAdmissionV1 seed,int ingress,int read,int seal,PipeAllocation raw,int pendingExtraCalls){
+            this.seed=seed;ingressMs=ingress;readMs=read;sealMs=seal;Raw=raw;PendingExtraCalls=pendingExtraCalls;
+        }
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        internal CC02OuterLateAdmissionV1.BoundMaterial Bind(CC02OuterMasterTransferV4.Target target,
+            CC02FourPhaseRunWindowV1 window)
+        {
+            var owned=Interlocked.Exchange(ref seed,null);
+            Need(owned!=null,"OUTER_LATE_BINDING_REUSED");
+            return owned.Bind(target,window);
+        }
+    }
+
+    sealed class Attempt
+    {
+        internal SafeFileHandle Verifier,UncertainMaster;
+        internal CC02ArmedSourceEnvelopeV4.FreshMaster Fresh;
+        internal readonly List<FileStream> Pins=new();
+        internal readonly CC02OuterInheritedLanesV1 Lanes=new();
+        internal byte[][] Members;
+        internal CC02OuterBootWindowV4 Boot;
+        internal byte[] PackageSha;
+        internal CC02OuterUnstartedFailureV1 UnstartedFailure;
+        internal CC02OuterInheritedLanesV1.FinishResult End;
+        internal CC02FourPhaseRunWindowV1 Window;
+        internal CC02ArmedSourceEnvelopeV4.Meter Work;
+        internal CC02ProtectedMasterProviderV1.Meter MasterMeter;
+        internal CC02OuterPhysicalPredispatchV1.Meter Preparation;
+        internal int MasterRequest,SupervisorRequest;
+        internal bool OriginalReleases,NeedsCustody;
+        internal string Stage="HOST";
+    }
+
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidOperationException(issue);}
+    static string Ft(long v)=>v.ToString(CultureInfo.InvariantCulture);
+    static byte[] Digest(string text,string issue)
+    {
+        Need(text?.Length==64,issue);
+        bool nonzero=false;
+        foreach(char c in text){
+            Need(c>='0'&&c<='9'||c>='a'&&c<='f',issue);
+            nonzero|=c!='0';
+        }
+        Need(nonzero,issue);
+        return Convert.FromHexString(text);
+    }
+
+    static void ExactKeys(JsonElement root,string[] choices)
+    {
+        Need(root.ValueKind==JsonValueKind.Object,"OUTER_DISPATCH_PACKAGE_OBJECT");
+        var remaining=new HashSet<string>(choices,StringComparer.Ordinal);
+        foreach(var item in root.EnumerateObject())Need(remaining.Remove(item.Name),"OUTER_DISPATCH_PACKAGE_KEYS");
+        Need(remaining.Count==0,"OUTER_DISPATCH_PACKAGE_KEYS");
+    }
+
+    static Plan ParsePackage(byte[] raw,byte[] expected)
+    {
+        Need(raw.Length>0&&raw.Length<=12288&&CryptographicOperations.FixedTimeEquals(SHA256.HashData(raw),expected),
+            "OUTER_DISPATCH_PACKAGE_SHA");
+        using var parsed=JsonDocument.Parse(raw,new JsonDocumentOptions{MaxDepth=12});
+        var root=parsed.RootElement;
+        ExactKeys(root,new[]{"schema","seed","seedSha256","ingressMs","readMs","sealMs","rawReadReservations"});
+        Need(root.GetProperty("schema").GetString()=="cc02-four-phase-outer-dispatch-v2","OUTER_DISPATCH_PACKAGE_SCHEMA");
+        int ingress=root.GetProperty("ingressMs").GetInt32();
+        int read=root.GetProperty("readMs").GetInt32();
+        int seal=root.GetProperty("sealMs").GetInt32();
+        Need(ingress>0&&ingress<=30000&&read>120000&&read<seal&&seal<150000,"OUTER_DISPATCH_TIME_SLICES");
+        byte[] seedBytes=Encoding.UTF8.GetBytes(root.GetProperty("seed").GetRawText());
+        var seed=CC02OuterLateAdmissionV1.Read(seedBytes,root.GetProperty("seedSha256").GetString(),ActualBuild);
+        return new Plan(seed,ingress,read,seal,PipeBudget(root,root.GetProperty("seed")),
+            CC02FourPhaseEntryV32.RevisedResources(root.GetProperty("seed").GetProperty("scope"))?7:1);
+    }
+
+    static Plan ReadPackage(CC02OuterPhysicalPredispatchV1.Meter prep,byte[] expected)
+    {
+        prep.Charge();
+        var file=new FileStream(Path.Combine(WorkRoot,PackageLeaf),FileMode.Open,FileAccess.Read,FileShare.Read,1);
+        try{
+            prep.Charge(8);
+            long length=file.Length;
+            Need(length>0&&length<=12288,"OUTER_DISPATCH_PACKAGE_LENGTH");
+            var original=new byte[(int)length+1];
+            prep.Charge(original.Length);
+            Need(file.Read(original,0,original.Length)==length,"OUTER_DISPATCH_PACKAGE_SHORT_OR_LONG");
+            return ParsePackage(original.AsSpan(0,(int)length).ToArray(),expected);
+        }finally{prep.Close(file);}
+    }
+
+    static void LoadInputs(Attempt owner,CC02OuterPhysicalPredispatchV1.Meter prep)
+    {
+        foreach(var input in CC02OuterPhysicalPredispatchV1.ExactPins()){
+            prep.Charge();
+            var file=new FileStream(input.Path,FileMode.Open,FileAccess.Read,FileShare.Read,1);
+            owner.Pins.Add(file);
+            bool packed=input.Name==CC02OuterPhysicalPredispatchV1.InputBundleName;
+            if(packed)owner.Members=CC02OuterPhysicalPredispatchV1.ReadStartupBundle(prep,input,file);
+            else CC02OuterPhysicalPredispatchV1.InspectPinned(prep,input,file);
+            if(packed||input.Name=="probe"){
+                prep.Close(file);
+                owner.Pins.RemoveAt(owner.Pins.Count-1);
+            }
+        }
+    }
+
+    sealed record Transfer(CC02OuterBootWindowV4.OwnedMaterial Material,byte[] ScopeSha,byte[] ProofSha);
+
+    static Transfer BindBootMaterial(Attempt owner,Plan plan)
+    {
+        byte[][] source=Interlocked.Exchange(ref owner.Members,null);
+        Need(source!=null,"OUTER_DISPATCH_MATERIAL_REUSED");
+        var b=plan.Bind(owner.Lanes.OriginalTarget,owner.Window);
+        byte[][] members={b.Scope,source[0],source[1]};
+        byte[][] shas={b.ScopeSha,SHA256.HashData(source[0]),SHA256.HashData(source[1])};
+        var boot=new CC02OuterBootWindowV4.OwnedMaterial(members,shas,b.Proof,b.ProofSha,source[2],source[3]);
+        return new Transfer(boot,b.ScopeSha,b.ProofSha);
+    }
+
+    static long At(CC02FourPhaseRunWindowV1 w,int millis)=>w.Start+(long)(millis*(w.Frequency/1000.0));
+
+    static async Task<bool> Dispatch(Attempt owner,Plan plan)
+    {
+        owner.Window=CC02FourPhaseRunWindowV1.Capture();
+        var readReserve=plan.Raw.BoundTo(owner.Window.Work);
+        var work=owner.Work=new CC02ArmedSourceEnvelopeV4.Meter(owner.Window.Work);
+        var provider=owner.MasterMeter=new CC02ProtectedMasterProviderV1.Meter(owner.Window.Work);
+        owner.Stage="OPEN_VERIFIER";
+        work.Operation();
+        owner.Verifier=CC02OuterPhysicalPredispatchV1.CreateFileW(CC02ProtectedMasterProviderV1.Verifier,0x00120082,3,
+            IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+        if(owner.Verifier.IsInvalid)throw new Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+        owner.Stage="CREATE_MASTER";
+        try{
+            owner.Fresh=CC02ArmedSourceEnvelopeV4.FreshMaster.CreateProtected(provider,owner.Verifier,out owner.UncertainMaster);
+            owner.NeedsCustody=true;
+        }catch(InvalidOperationException error){
+            owner.NeedsCustody=owner.UncertainMaster!=null||provider.Calls>=4&&error.Message!="MASTER_CREATE_NT_c0000035";
+            throw;
+        }catch{
+            owner.NeedsCustody=owner.UncertainMaster!=null||provider.Calls>=4;
+            throw;
+        }finally{
+            owner.MasterRequest=provider.Calls>=4?1:0;
+        }
+        work.Operation();owner.Verifier.Dispose();
+
+        owner.Stage="PREPARE_ORIGINAL_LANES";
+        owner.Lanes.OpenProtected(work);
+        long ingress=At(owner.Window,plan.ingressMs);
+        Need(owner.Window.CoversIngress(ingress)&&Stopwatch.GetTimestamp()<ingress,"OUTER_DISPATCH_INGRESS_CUTOFF");
+        string args="\""+Dotnet+"\" exec --runtimeconfig \""+Path.Combine(WorkRoot,Config)+"\" \""+
+            Path.Combine(WorkRoot,Supervisor)+"\" run-bound "+Ft(Environment.ProcessId)+" "+Ft(ingress);
+        owner.Stage="CREATE_SUSPENDED_SUPERVISOR";
+        owner.SupervisorRequest=1;
+        var birth=owner.Lanes.Launch(work,args,WorkRoot,owner.Fresh);
+        // The interpreter, config and supervisor remain pinned through the terminal phase.
+        // Transfer a single set of prepared member arrays to the source envelope.
+        owner.Boot=owner.Lanes.BindBoot(work,owner.Fresh,ingress,owner.Window);
+        var material=BindBootMaterial(owner,plan);
+        owner.Stage="ARM_ORIGINAL_MASTER";
+        await owner.Boot.StageAsync(material.Material).ConfigureAwait(false);
+        owner.Lanes.PrepareTerminal(CC02OuterTerminalWitnessV6.OuterEpoch.Capture(work),material.ScopeSha,material.ProofSha);
+        owner.Stage="RESUME_ORIGINAL";
+        owner.Boot.Resume(work);
+        work.Operation();birth.Thread.Dispose();
+
+        owner.Stage="TERMINAL_OBSERVATION";
+        long sealUntil=At(owner.Window,plan.sealMs);
+        owner.End=await owner.Lanes.FinishAsync(At(owner.Window,plan.readMs),sealUntil,readReserve,
+            new CC02OuterExtendedRawV1.Budget(plan.PendingExtraCalls,16688,8216)).ConfigureAwait(false);
+        if(!owner.End.EndpointsReleased||owner.End.Sealed?.Terminal!=true){
+            if(owner.End.PendingEndpoints==null)return false;
+            long settleUntil=sealUntil+(owner.Window.Tail-sealUntil)/2;
+            var late=await owner.Lanes.ReapBeforeAsync(owner.End,settleUntil).ConfigureAwait(false);
+            if(!late.Released)return false;
+        }
+
+        ReleaseOriginals(owner,birth.Process,owner.Boot.OriginalMaster);
+        return owner.End.EvidenceReady;
+    }
+
+    static void ReleaseOriginals(Attempt owner,SafeFileHandle liveProcessHandle,FileStream master)
+    {
+        var tail=new CC02ArmedSourceEnvelopeV4.Meter(owner.Window.Tail);
+        owner.Stage="ORIGINAL_RELEASE";
+        if(liveProcessHandle!=null){tail.Operation();liveProcessHandle.Dispose();}
+        tail.Operation();master.Dispose();
+        foreach(var pin in owner.Pins){tail.Operation();pin.Dispose();}
+        owner.Pins.Clear();
+        owner.OriginalReleases=true;
+        owner.NeedsCustody=false;
+        owner.Stage="TERMINAL_READBACK";
+    }
+
+    static bool RecoverPreparedStop(Attempt owner)
+    {
+        if(owner.Boot==null||owner.End!=null)return false;
+        long now=Stopwatch.GetTimestamp();
+        long slice=(owner.Window.Tail-now)/3;
+        if(slice<=0)return false;
+        var result=owner.Lanes.StopPreparedAsync(now+slice,now+2*slice).GetAwaiter().GetResult();
+        if(!result.Released)return false;
+        try{
+            ReleaseOriginals(owner,null,owner.Boot.OriginalMaster);
+            return true;
+        }catch(Exception error) when(error is IOException||error is InvalidDataException||error is InvalidOperationException||
+            error is UnauthorizedAccessException||error is Win32Exception){
+            return false;
+        }
+    }
+
+    static bool RecoverUnstarted(Attempt owner)
+    {
+        if(!owner.NeedsCustody||owner.MasterRequest!=1||owner.SupervisorRequest!=0||owner.Fresh==null||
+            owner.UncertainMaster!=null||owner.UnstartedFailure!=null)return false;
+        int stage=owner.Stage=="CREATE_MASTER"?1:owner.Stage=="PREPARE_ORIGINAL_LANES"?2:0;
+        long now=Stopwatch.GetTimestamp();
+        long slice=(owner.Window.Tail-now)/2;
+        if(slice<=0)return false;
+        try{
+            var attempt=CC02OuterUnstartedFailureV1.Begin(owner.Fresh,now+slice,stage,owner.PackageSha);
+            if(attempt==null)return false;
+            owner.UnstartedFailure=attempt;
+            var result=attempt.ObserveOnce();
+            if(!result.Completed||!result.Confirmed)return false;
+            var tail=new CC02ArmedSourceEnvelopeV4.Meter(owner.Window.Tail);
+            owner.Lanes.CloseBeforeLaunch(tail);
+            if(owner.Verifier!=null&&!owner.Verifier.IsClosed&&!owner.Verifier.IsInvalid){
+                tail.Operation();owner.Verifier.Dispose();
+            }
+            ReleaseOriginals(owner,null,attempt.Original);
+            return true;
+        }catch(Exception error) when(error is IOException||error is InvalidDataException||error is InvalidOperationException||
+            error is UnauthorizedAccessException||error is Win32Exception||error is TimeoutException){
+            return false;
+        }
+    }
+
+    static void PreflightReport(Attempt owner,string issue,long cutoff=long.MaxValue)
+    {
+        string report=JsonSerializer.Serialize(new {schema="cc02-outer-formal-entry-stop-v1",stage=owner.Stage,issue,
+            masterAttempts=owner.MasterRequest,supervisorAttempts=owner.SupervisorRequest,needsCustody=owner.NeedsCustody});
+        if(Stopwatch.GetTimestamp()>=cutoff)throw new InvalidOperationException("OUTER_FAILURE_REPORT_CUTOFF");
+        Console.WriteLine(report);
+    }
+
+    static bool FinishFailureWithoutMaster(Attempt owner,CC02OuterPhysicalPredispatchV1.Meter prep,string issue)
+    {
+        long cutoff=owner.Window.Start==0?prep.Deadline:owner.Window.Tail;
+        try{
+            if(owner.Verifier!=null&&!owner.Verifier.IsClosed&&!owner.Verifier.IsInvalid){
+                if(Stopwatch.GetTimestamp()>=cutoff)return false;
+                prep.Close(owner.Verifier);
+            }
+            foreach(var file in owner.Pins){
+                if(Stopwatch.GetTimestamp()>=cutoff)return false;
+                prep.Close(file);
+            }
+            if(Stopwatch.GetTimestamp()>=cutoff)return false;
+            PreflightReport(owner,issue,cutoff);
+            return true;
+        }catch(Exception fault) when(fault is IOException||fault is InvalidOperationException||fault is UnauthorizedAccessException){
+            return false;
+        }
+    }
+
+    public static int Main(string[] argv)
+    {
+        var owner=new Attempt();
+        var prep=new CC02OuterPhysicalPredispatchV1.Meter();
+        owner.Preparation=prep;
+        if(argv.Length!=2||argv[0]!="dispatch"||!OperatingSystem.IsWindows()||!Environment.Is64BitProcess||
+            Environment.Version.ToString()!="9.0.10"){
+            PreflightReport(owner,"OUTER_DISPATCH_ARGUMENTS",prep.Deadline);
+            return 2;
+        }
+        try{
+            Need(Interlocked.CompareExchange(ref attempted,1,0)==0,"OUTER_DISPATCH_ALREADY_USED");
+            byte[] expected=Digest(argv[1],"OUTER_DISPATCH_INDEPENDENT_SHA");
+            var host=CC02OuterPhysicalPredispatchV1.InspectPerson(prep,Environment.ProcessId,Dotnet,0,1);
+            Need(host.TokenType==1&&host.OwnerMatch&&!host.InJob,"OUTER_DISPATCH_JOB_OR_HOST");
+            owner.Stage="INDEPENDENT_PACKAGE";
+            var plan=ReadPackage(prep,expected);
+            owner.PackageSha=expected;
+            owner.Stage="PIN_EXACT_SOURCES";
+            LoadInputs(owner,prep);
+            bool accepted=Dispatch(owner,plan).GetAwaiter().GetResult();
+            if(!owner.NeedsCustody)return accepted?0:2;
+        }catch(Exception fault) when(fault is IOException||fault is InvalidDataException||fault is InvalidOperationException||fault is Win32Exception||
+            fault is UnauthorizedAccessException||fault is ArgumentException||fault is JsonException||fault is TimeoutException){
+            if(!owner.NeedsCustody){
+                string label=fault is Win32Exception windows?"OUTER_DISPATCH_WIN32_"+windows.NativeErrorCode:fault.Message;
+                if(FinishFailureWithoutMaster(owner,prep,label?.Length<=160?label:"OUTER_DISPATCH_PREFLIGHT_UNKNOWN"))return 2;
+                owner.NeedsCustody=true;
+            }else if(RecoverUnstarted(owner)||RecoverPreparedStop(owner))return 2;
+        }
+        // A failed wait or pending native I/O does not release the sole original ownership.
+        // Future custodian integration consumes this explicit pending state.
+        Retained=owner;
+        Thread.Sleep(Timeout.Infinite);
+        GC.KeepAlive(Retained);
+        return 2;
+    }
+}

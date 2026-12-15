@@ -1,0 +1,87 @@
+"""Deterministic in-memory counterexamples in the existing return-slot path."""
+from pathlib import Path
+from _sha2 import sha256
+import ast,json,os,sys,threading,types
+assert sys.version_info[:3]==(3,12,14)
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+source=Path(r'D:\毕业设计\auth-lifecycle\tests\test_job_membership_native_qualification_zip_source_view_v12.py')
+raw=source.read_bytes();assert sha256(raw).hexdigest()=='d8c82a1e4e9841e9a1087379ebd4c80bfdb8695d84cdf657a38e5e7e10fd23ea'
+t=ast.parse(raw)
+def node(t,n):return next(x for x in t.body if getattr(x,'name',None)==n)
+native=node(t,'Native');methods={n.name:n for n in native.body if isinstance(n,ast.FunctionDef)}
+ns=dict(ctypes=types.SimpleNamespace(arguments=lambda args:tuple(args)))
+exec(compile(ast.Module(body=[node(t,'Refusal'),node(t,'need'),methods['call'],methods['recover_returned_slots']],type_ignores=[]),str(source),'exec'),ns)
+class Slot:
+    def __init__(self,stage=0):self.stage=stage;self.result=1;self.last_error=0;self.acks=0
+    def snapshot(self):
+        if self.stage==1:return dict(stage=1,opcode=22)
+        return dict(stage=self.stage,opcode=22,return_kind=0,raw_return=1,last_error=0,effect=0,handle_count=0,handle0=0,handle1=0,pid=0,tid=0,raw_transferred=0)
+    def ack(self):self.acks+=1
+def state():
+    x=types.SimpleNamespace(native_return_slots={},return_slot_recovery_attempted=set(),ownership_unknown=False,
+                            owned={},pending={},log=[],lock=threading.RLock(),evidence=None,_api_codes={'ReadFile':22})
+    x.adopt=lambda *a:None
+    x.call=types.MethodType(ns['call'],x);x.recover_returned_slots=types.MethodType(ns['recover_returned_slots'],x)
+    return x
+
+# A healthy blocking read is native-pending at the first cleanup sweep.
+p=state();p.native_return_slots[1]=Slot(1)
+p.pending[1]=dict(api='ReadFile',sequence=1,returned='UNKNOWN')
+early=p.recover_returned_slots()
+assert p.ownership_unknown and early==[dict(sequence=1,state='NATIVE_PENDING')]
+# Then the original reader returns normally, acknowledges and is reaped.
+p.native_return_slots.clear();p.pending.clear()
+cleanup=node(t,'cleanup')
+condition=next(n.value for n in ast.walk(cleanup)if isinstance(n,ast.Assign)and any(isinstance(q,ast.Subscript)and isinstance(q.slice,ast.Constant)and q.slice.value=='CLEANUP_CONFIRMED'for q in n.targets))
+record={'errors':[]};bus=types.SimpleNamespace(emergency=[])
+confirmed=eval(compile(ast.Expression(condition),'<exact cleanup condition>','eval'),dict(record=record,native=p,bus=bus))
+assert confirmed is False
+cleanup_text=ast.get_source_segment(raw.decode('utf-8'),cleanup)
+assert cleanup_text.index('native.recover_returned_slots()')<cleanup_text.index('native.request_stop(job)')<cleanup_text.index('bus.join_after_stop()')
+
+# A native return becomes stage2 before its Python caller resumes. Recovery
+# consumes pending; the original caller then appends the same record again.
+q=state()
+class Meter:
+    limits={'native':200};role='P'
+    def __init__(self):self.used={'native':0}
+    def admit(self,**kw):return 1.0
+    def take(self,name):self.used[name]+=1
+    def now(self):return 1.25
+q.meter=Meter();events=[]
+def invoke(slot,opcode,args):
+    slot.stage=2;events.append('C_STAGE2_VISIBLE_BEFORE_PYTHON_CALLER_RESUMES')
+    events.append(dict(recovery=q.recover_returned_slots()))
+q._abi=types.SimpleNamespace(Frame=Slot,invoke=invoke)
+error=None
+try:q.call('ReadFile',7,b'x',1,0,None,read_handle=7)
+except BaseException as e:error=e
+assert isinstance(error,KeyError)and q.meter.used['native']==1 and len(q.log)==2
+assert q.log[0]is q.log[1]and not q.pending and q.ownership_unknown
+assert q.native_return_slots[1].acks==0
+abi=(Path(r'D:\毕业设计\auth-lifecycle\native\g2_platform_abi.c')).read_text(encoding='utf-8')
+assert abi.index('InterlockedExchange(&f->stage,2)')<abi.index('static PyObject *invoke(')
+invoke_text=abi[abi.index('static PyObject *invoke('):abi.index('static void frame_dealloc(')]
+assert invoke_text.index('Py_BEGIN_ALLOW_THREADS')<invoke_text.index('dispatch_native(f,&p)')<invoke_text.index('Py_END_ALLOW_THREADS')
+
+out=dict(schema='g2-existing-return-slot-cleanup-interleaving-countermodels/1',
+ state='CONFIRMED_TWO_ORIGINAL_SOURCE_MEMORY_COUNTEREXAMPLES; WINDOWS_SCHEDULE_OBSERVATION_SEPARATE',
+ source=dict(path=str(source),bytes=len(raw),sha256=sha256(raw).hexdigest()),
+ healthy_pending_read=dict(input='One ordinary registered ReadFile is at native stage1 when original cleanup starts',
+                          first_recovery=early,all_later_pending_and_owned_empty=True,threads_later_reaped=True,
+                          sticky_ownership_unknown=p.ownership_unknown,exact_final_cleanup_condition=confirmed,
+                          conclusion='A healthy pending read can permanently poison cleanup before the owned Job is stopped'),
+ returned_read_race=dict(input='ReadFile stage2 is visible during released GIL, then cleanup recovers before Python caller finalization',
+                         events=events,raised=type(error).__name__,native_calls_charged=1,log_entries=2,same_record_object_twice=True,
+                         frame_argument_acknowledgements=0,original_failure_marker_preserved=True,
+                         conclusion='Original caller can append a duplicate and raise KeyError after recovery removed pending'),
+ consequence='The prior normal native-log cardinality and clean-pending-read expectation cannot be promoted to all-path qualification. Repair lifecycle ownership and idempotent logging before formal admission.',
+ actual_same_Windows_attempt_reachability='UNKNOWN; the C stage/GIL order supports this source schedule, but no new Windows role was started',
+ engineering_scope='Implementation defect in existing generic binding, not a new research mechanism or a separation claim against strongest generic methods',
+ project_source_edits=0,original_Windows_entry_runs=0,project_Native_calls=0,OS_threads_created=0,Job_creates=0,
+ formal_Native_starts=0,formal_quota_consumed=0,new_research_candidate_mechanisms=0,separation_claims=0,
+ full_G4=False,full_B_H=False,full_R1_R8=False,G2_GOAL_COMPLETED=False,
+ audit_source=dict(path=__file__,sha256=sha256(Path(__file__).read_bytes()).hexdigest()))
+b=json.dumps(out,ensure_ascii=False,indent=2).encode()+b'\n'
+with(R/'G2_P12_RETURN_SLOT_INTERLEAVING_ACTUAL_V1.json').open('xb')as f:assert f.write(b)==len(b);f.flush();os.fsync(f.fileno())
+print(json.dumps(dict(state=out['state'],healthy_cleanup_confirmed=confirmed,race_error=type(error).__name__,duplicate_log_entries=len(q.log),formal_Native_starts=0)))

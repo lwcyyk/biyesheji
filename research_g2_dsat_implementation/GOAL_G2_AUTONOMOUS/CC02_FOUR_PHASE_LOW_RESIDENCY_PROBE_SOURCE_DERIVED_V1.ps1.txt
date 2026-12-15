@@ -1,0 +1,80 @@
+$defines=@'
+
+function Load-ScopedNative([string]$Encoded,[string]$Expected,[string]$TypeName) {
+    $bytes = [Convert]::FromBase64String($Encoded)
+    Require ((Hash-Bytes $bytes) -ceq $Expected) 'EMBEDDED_NATIVE_SOURCE_SHA'
+    return ([Reflection.Assembly]::Load($bytes)).GetType($TypeName,$true,$false)
+}
+
+function New-NativeMethods {
+    return (Load-ScopedNative '__ABI__' '87da227f550c94ba7b70745f798b3e55e7603a67264d46847fde0b28decafd7f' 'CC02SyntheticNative')
+}
+'@
+$race=@'
+
+function Race-ClaimOpen([string] $Path) {
+    Require ([string]::Equals($Path,(Fixture-Path 'claim'),[StringComparison]::OrdinalIgnoreCase)) 'NATIVE_RACE_FIXED_LEAF'
+    Use-Budget 'TWO_CONCURRENT_CREATE_NEW' -Calls 2
+    # Keep the old lifecycle admission allowance until the integrated call ledger is proven.
+    Use-Budget 'RACE_LIFECYCLE_ADMISSION' -Calls 15
+    $type = Load-ScopedNative '__RACE__' '7422eaab0723bf302cc28314efcabcbe13c40be85be1b6722bdf765f10b28776' 'CC02PublicRace.Attempt'
+    $prior = [Activator]::CreateInstance($type)
+    $script:PendingNativeRace = $prior
+    try {
+        $prior.Once($Path,$WorkDeadlineTicks)
+    } finally {
+        if (-not $prior.Drained) {
+            $script:ClosingIssues.Add('RACE_WORKER_EFFECT_OR_OWNERSHIP_UNKNOWN')
+        }
+    }
+    Require $prior.Drained 'RACE_COMPLETION_UNKNOWN'
+    $results = @(foreach ($slot in @($prior.First,$prior.Second)) {
+        $h = $slot.Original
+        if ($h.ToInt64() -ne -1) { Hold-Handle $h }
+        @{ issued=$slot.Issued; h=$h; error=$slot.Error }
+    })
+    $script:PendingNativeRace = $null
+    Require ($prior.InWindow -and $results.Count -eq 2) 'RACE_COMPLETION_UNKNOWN'
+    Require ($results[0].issued -and $results[1].issued) 'RACE_ISSUE_UNKNOWN'
+    return $results
+}
+'@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$old='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V11.ps1'
+$new='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V12.ps1'
+if((Get-FileHash -LiteralPath $old).Hash.ToLowerInvariant() -cne 'c398e8f55b114a0c44d407b91808b4232959ec62629b93be389a4878ca96c1ba'){throw 'Prior source pin'}
+$probe=[IO.File]::ReadAllText((Join-Path $root $old),$utf8)
+function Base64-Pinned([string]$name,[string]$digest){
+    $data=[IO.File]::ReadAllBytes((Join-Path $root $name))
+    if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data)).ToLowerInvariant() -cne $digest){throw 'Precompiled source pin'}
+    [Convert]::ToBase64String($data)
+}
+$defines=$defines.Replace('__ABI__',(Base64-Pinned 'CC02_FOUR_PHASE_R5_PUBLIC_PRECOMPILED_PROBE_ABI_V1.dll' '87da227f550c94ba7b70745f798b3e55e7603a67264d46847fde0b28decafd7f'))
+$race=$race.Replace('__RACE__',(Base64-Pinned 'CC02_FOUR_PHASE_R5_PUBLIC_PRECOMPILED_RACE_V1.dll' '7422eaab0723bf302cc28314efcabcbe13c40be85be1b6722bdf765f10b28776'))
+$t=$null;$e=$null
+$ast=[Management.Automation.Language.Parser]::ParseInput($probe,[ref]$t,[ref]$e)
+if($e.Count){throw 'Old source parse'}
+function Find-One($name){
+    $node=$ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name},$true)
+    if($node.Count -ne 1){throw ('Unique original function '+$name)}
+    $node[0]
+}
+$fns=@((Find-One 'Race-ClaimOpen'),(Find-One 'New-NativeMethods'))
+$data=@($race,$defines)
+for($i=0;$i -lt $fns.Count;$i++){
+    $node=$fns[$i]
+    $probe=$probe.Substring(0,$node.Extent.StartOffset)+$data[$i]+$probe.Substring($node.Extent.EndOffset)
+}
+$probe=$probe.Replace($old,$new).Replace('Writer=25; Recovery=22','Writer=19; Recovery=22').
+    Replace('Writer=10; Recovery=6','Writer=4; Recovery=6').
+    Replace('$script:movedWorkCloses = 0',('$script:movedWorkCloses = 0'+[char]10+'$script:PendingNativeRace = $null'))
+$astNew=[Management.Automation.Language.Parser]::ParseInput($probe,[ref]$t,[ref]$e)
+if($e.Count){throw ($e|Out-String)}
+$b=$utf8.GetBytes($probe)
+if($b.Length -gt 65536 -or $b.Length -le 54892){throw ('Current source width '+$b.Length)}
+$f=[IO.FileStream]::new((Join-Path $root $new),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+[ordered]@{leaf=$new;bytes=$b.Length;sha256=(Get-FileHash -LiteralPath $new).Hash.ToLowerInvariant();parseErrors=$e.Count;formalStarts=0}|ConvertTo-Json -Compress

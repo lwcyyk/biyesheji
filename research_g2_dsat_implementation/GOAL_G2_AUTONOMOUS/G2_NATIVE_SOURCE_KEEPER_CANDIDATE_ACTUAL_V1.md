@@ -1,0 +1,9 @@
+# Source-keeper candidate and conditional source cost
+
+A workspace source-keeper candidate opened, fully hashed and retained ten fixed system files, checked ordinary-account read-only access, created narrow metadata/section grants, and rechecked the original handles before exit. In diagnostic mode it also hashed its own image and matched the running image to a section of that same file. The independent process exited 0 with both output streams at EOF and zero known handles. It did not launch Entry or qualify an issuer; the test process was in the ordinary tool environment.
+
+The normal release gate rejected the component-only command and rejected the current ordinary host before reading source bodies. An `/O1 /Gy /Gw /GL /LTCG` release build is 176,128 bytes; its separate diagnostic build passed the same fixed source-holder check. The release build has not been published or exercised under an eligible no-Job administrator host.
+
+The present candidate design reads the keeper executable once in the keeper and once again in Entry's issuer-file pin: **352,258 requested bytes including two EOF requests** for this smaller build. Under the earlier 33,451,393-byte conditional subtotal, one-read replacement of the current three candidate images adds 22,016 bytes. If neither keeper read is already covered and no other costs are reduced, adding these two reads gives 33,825,667 bytes, **271,235 bytes above 32 MiB**, before keeper metadata, transport and failure costs. This is a conditional accounting gap; actual formal usage and any actual overrun remain UNKNOWN.
+
+The keeper has no formal Entry-start implementation, independent final receipt or complete failure custody; its stdout is not charged by its native meter. A keeper would also add a live process to the formal chain. Source authorization, loaded-image trust, full R1-R8/B-H, evidence capacity and issuer-lifetime proof remain open. Formal Native starts 0, quota 1.

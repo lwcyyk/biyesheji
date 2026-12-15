@@ -1,0 +1,56 @@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$known=Get-Content -LiteralPath 'CC02_FOUR_PHASE_HOSTED_RUNNER_DEPENDENCY_ROOT_ACTUAL_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$path=Join-Path $known.installedPackage.installLocation 'AppxSignature.p7x'
+$f=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+try{
+    if($f.Length -lt 8 -or $f.Length -gt 20000){throw 'Installed signature width'}
+    $buf=[byte[]]::new([int]$f.Length);$f.ReadExactly($buf)
+    if([Text.Encoding]::ASCII.GetString($buf,0,4) -cne 'PKCX'){throw 'Installed p7x header'}
+    $raw=[byte[]]::new($buf.Length-4);[Array]::Copy($buf,4,$raw,0,$raw.Length)
+}finally{$f.Dispose()}
+$cms=[Security.Cryptography.Pkcs.SignedCms]::new()
+$cms.Decode($raw)
+$mathematics=$false
+$mathIssue=$null
+try{$cms.CheckSignature($true);$mathematics=$true}catch{$mathIssue=$_.Exception.GetBaseException().Message}
+function Hex([byte[]]$b){[Convert]::ToHexString($b).ToLowerInvariant()}
+$body=$cms.ContentInfo.Content
+$offsets=[Collections.Generic.List[int]]::new()
+for($i=0;$i+36 -le $body.Length;$i++){
+    if($body[$i] -eq 65 -and $body[$i+1] -eq 88 -and $body[$i+2] -eq 66 -and $body[$i+3] -eq 77){$offsets.Add($i)}
+}
+$hashes=@(foreach($o in $offsets){Hex ([byte[]]$body[($o+4)..($o+35)])})
+$bound=$mathematics -and $hashes.Count -eq 1 -and $hashes[0] -ceq $known.blockMapSha256
+$signers=@(foreach($s in $cms.SignerInfos){
+    $cert=$s.Certificate
+    if($null -eq $cert){[ordered]@{noCertificate=$true};continue}
+    $chain=[Security.Cryptography.X509Certificates.X509Chain]::new()
+    try{
+        $policy=$chain.ChainPolicy
+        $policy.DisableCertificateDownloads=$true
+        $policy.RevocationMode=[Security.Cryptography.X509Certificates.X509RevocationMode]::Offline
+        $policy.UrlRetrievalTimeout=[TimeSpan]::FromSeconds(2)
+        $policy.ExtraStore.AddRange($cms.Certificates)
+        $isTrusted=$chain.Build($cert)
+        [ordered]@{subject=$cert.Subject;issuer=$cert.Issuer;thumbprint=$cert.Thumbprint;
+            certSha256=(Hex ($cert.GetCertHash([Security.Cryptography.HashAlgorithmName]::SHA256)));
+            digestAlgorithm=$s.DigestAlgorithm.Value;validFrom=$cert.NotBefore.ToUniversalTime().ToString('o');
+            validUntil=$cert.NotAfter.ToUniversalTime().ToString('o');actualOfflineChain=$isTrusted;
+            chainStatus=@($chain.ChainStatus|ForEach-Object {[string]$_.Status})}
+    }finally{$chain.Dispose()}
+})
+$result=[ordered]@{schema='cc02-installed-appx-offline-signature-v1';recordedAt=(Get-Date).ToString('o');path=$path;
+    readBytes=$buf.Length;signatureSha256=(Hex ([Security.Cryptography.SHA256]::HashData($buf)));
+    installedStatus=$known.installedPackage.status;contentType=$cms.ContentInfo.ContentType.Value;
+    authenticatedContentBytes=$body.Length;signatureMathematics=$mathematics;signatureIssue=$mathIssue;
+    blockMapTagOffsets=$offsets.ToArray();tagPayloadSha256=$hashes;previousBlockMapSha256=$known.blockMapSha256;
+    previousBlockMapDigestBound=$bound;signers=$signers;certificateDownloadsDisabled=$true;
+    formalDependencyAdmission='INCOMPLETE';formalStarts=0;protectedWrites=0;credentialReads=0}
+$p=Join-Path $root 'CC02_FOUR_PHASE_HOSTED_RUNNER_OFFLINE_SIGNATURE_ACTUAL_V1.json'
+$out=[IO.FileStream]::new($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$b=$utf8.GetBytes(($result|ConvertTo-Json -Depth 12 -Compress)+[char]10);$out.Write($b);$out.Flush($true)}
+finally{$out.Dispose()}
+$result|ConvertTo-Json -Depth 12 -Compress

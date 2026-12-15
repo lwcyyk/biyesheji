@@ -1,0 +1,87 @@
+$ErrorActionPreference = 'Stop'
+$root = (Get-Location).ProviderPath
+$encoding = [Text.UTF8Encoding]::new($false,$true)
+function Text([string]$leaf) { [IO.File]::ReadAllText((Join-Path $root $leaf),$encoding) }
+function Json([string]$leaf) { Text $leaf | ConvertFrom-Json -AsHashtable }
+function Sha([byte[]]$bytes) { [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes)) }
+function Write-New([string]$leaf,[byte[]]$bytes) {
+    $file=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$file.Write($bytes);$file.Flush($true)}finally{$file.Dispose()}
+}
+function Once([string]$source,[string]$before,[string]$after) {
+    $at=$source.IndexOf($before,[StringComparison]::Ordinal)
+    if($at -lt 0 -or $at -ne $source.LastIndexOf($before,[StringComparison]::Ordinal)){throw ('Public source anchor '+$before)}
+    $source.Remove($at,$before.Length).Insert($at,$after)
+}
+function Apply-Edits([string]$source,$edits) {
+    foreach($pair in $edits.GetEnumerator()){ $source=Once $source $pair.Key $pair.Value }
+    $source
+}
+$chain=Json 'CC02_FOUR_PHASE_R2_EXIT_PIN_HOST_CHAIN_BUILD_V1.json'
+$epoch=Json 'CC02_FOUR_PHASE_RUNTIME_REBOOT_REBASE_ACTUAL_V2.json'
+$physical=Json 'CC02_FOUR_PHASE_R2_EXIT_PIN_HOST_CHAIN_PHYSICAL_ACTUAL_V1.json'
+if([datetimeoffset](Get-CimInstance Win32_OperatingSystem).LastBootUpTime -ne [datetimeoffset]$epoch.bootTime){throw 'Current boot changed'}
+$paths=[IO.File]::ReadAllBytes((Join-Path $root $epoch.tpaLeaf))
+if($paths.Length -ne $chain.host.tpaBytes -or (Sha $paths) -cne $chain.host.tpaSha){throw 'TPA source digest'}
+$assemblyPaths=$encoding.GetString($paths).Split([IO.Path]::PathSeparator)
+$base=Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$start=$base.IndexOf('$runtime=');$end=$base.IndexOf('$test=Build ')
+if($start -lt 0 -or $end -le $start){throw 'Compiler source boundary'}
+$compiler=$base.Substring($start,$end-$start).Replace('[IO.Directory]::EnumerateFiles($runtime,''*.dll'')','$assemblyPaths').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([ScriptBlock]::Create($compiler))
+$managedLeaf='CC02_FOUR_PHASE_V25_R5_PUBLIC_HOSTED_V1.dll'
+$nativeLeaf='CC02_FOUR_PHASE_V25_R5_PUBLIC_HOSTED_V1.exe'
+$managedSource=Apply-Edits (Text 'CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_V29_V1.cs.txt') ([ordered]@{
+    'C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime.v26-1116-1210-0_26.1116.1210.0_x64__3k8sg7r9htsxt\dependencies\native\powershell'=$epoch.engineRoot
+    '0485b8c49f05c746d6e404a81f90d573b4b9ff8d4c5cc93bf2d3fe66a1eb02f8'=$chain.binding.sha256
+    'd792513aace6f3429e30566e2189ad3ece8f6986cf1843b48dc89b4d189913c5'=$chain.binding.native.sha256
+    'CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V3.dll",35328,"d0d6ab6525660d2853d7c3ca6b6ac43f12f3abfefcafe1c846b9e0d230c89514"'=($chain.host.dll+'",'+$chain.host.dllBytes+',"'+$chain.host.dllSha+'"')
+    'CC02_SYNTHETIC_SLOT_RUNNER_V29.ps1",23875,RunnerSha'=($chain.binding.source+'",'+$chain.binding.bytes+',RunnerSha')
+    'CC02_RUNNER_V24_NATIVE.dll",46592,NativeSha'=($chain.binding.native.leaf+'",'+$chain.binding.native.bytes+',NativeSha')
+    '63886,false'=([string]$chain.binding.probeBytes+',false')
+})
+$managed=Build 'CC02PublicRunnerV37R5Fixture' @($managedSource)
+$managedDigest=Sha $managed
+$nativeSource=Apply-Edits (Text $chain.host.sources[1]) ([ordered]@{
+    $chain.host.dll=$managedLeaf
+    ([string]$chain.host.dllBytes+',"'+$chain.host.dllSha+'"')=([string]$managed.Length+',"'+$managedDigest+'"')
+})
+$nativeSourceLeaf='CC02_FOUR_PHASE_V25_R5_PUBLIC_HOSTED_V1.cpp'
+$managedSourceLeaf='CC02_FOUR_PHASE_V25_R5_PUBLIC_HOSTED_V1.cs.txt'
+Write-New $managedSourceLeaf ($encoding.GetBytes($managedSource))
+Write-New $managedLeaf $managed
+Write-New $nativeSourceLeaf ($encoding.GetBytes($nativeSource))
+if(Test-Path -LiteralPath $nativeLeaf){throw 'Public native fixture exists'}
+& 'C:\Strawberry\c\bin\g++.exe' '-std=c++17' '-Wall' '-Wextra' '-Wno-cast-function-type' '-Os' '-municode' '-DNTDDI_VERSION=0x0A000000' '-D_WIN32_WINNT=0x0A00' '-static-libgcc' '-static-libstdc++' '-o' $nativeLeaf $nativeSourceLeaf '-lbcrypt'
+if($LASTEXITCODE -ne 0){throw 'Public native fixture compilation'}
+$native=[IO.File]::ReadAllBytes((Join-Path $root $nativeLeaf))
+$loader=Apply-Edits (Text 'CC02_FOUR_PHASE_R5_V10_V44_SOURCE_LOADER_V2.cs.txt') ([ordered]@{
+    'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V10.dll",170496'=($chain.outer.build+'",'+$chain.outer.bytes)
+    '41ceb13e1826954c05308e82ef573e953ffb8bbf20bb19fa51937d2408ef8335'=$chain.outer.sha256
+    'CC02_FOUR_PHASE_SUPERVISOR_EMBEDDED_TPA_CANDIDATE_V2.dll",121856'=($chain.supervisor.build+'",'+$chain.supervisor.bytes)
+    'c6f94c4f377769a7b7a8c8b5c1f1daa7824dab8c9bfd2439f11df09f9215794c'=$chain.supervisor.sha256
+    'CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V3.exe'=$chain.host.exe
+    '655583,655583,"ad26be68c8544d05cb749641e346a640c031a07d999719ae3c9bce040a6c6b6f"'=($chain.host.exeBytes.ToString()+','+$chain.host.exeBytes+',"'+$chain.host.exeSha+'"')
+})
+$loaderLeaf='CC02_FOUR_PHASE_V25_R5_PUBLIC_DOTNET_LOADER_V1.cs.txt'
+Write-New $loaderLeaf ($encoding.GetBytes($loader))
+$fixture=Apply-Edits (Text 'CC02_FOUR_PHASE_R5_V10_SOURCE_PIN_OVERLAP_EXECUTED.ps1.txt') ([ordered]@{
+    'CC02_FOUR_PHASE_R5_V10_V44_SOURCE_LOADER_V2.cs.txt'=$loaderLeaf
+    'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V13.ps1'='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V16.ps1'
+    '4c07ceebf2ea0ecb7b3c0a44c67ad82e3b90a85198ed2eff88a63deab09898dd'=$chain.binding.probeSha
+    '63886'=[string]$chain.binding.probeBytes
+    'CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_V29_V1.exe'';bytes=655571;sha256=''97c05d5d5fd1c55eafb33c8f8ea258fda25418cd3b4f9e490cf7d673e07bb302' = ($nativeLeaf+"';bytes="+$native.Length+";sha256='"+(Sha $native))
+    'CC02_FOUR_PHASE_R5_PUBLIC_HOSTED_V29_V1.dll'';bytes=14848;sha256=''e2f09c36bacfd03ad57f120e4fa3febf5de8a6c1a9689ac8fac4a799102e805d' = ($managedLeaf+"';bytes="+$managed.Length+";sha256='"+$managedDigest)
+    '$outerReady.sourceCalls -ne 37'=('$outerReady.sourceCalls -ne '+$physical.actualSourceRead.calls)
+    'V10 and V44 native source operations'='V25 and V55 native source operations'
+    'V10 LoadInputs and V44 Pin in public loaders; V29, Native and V3 managed entry loaded by a public embedded runner; V13 Probe preamble'='V25 outer and V55 source pins; public Runner V37 and Native V31 source residency; exact Probe V16 preamble'
+    'CC02_FOUR_PHASE_R5_V10_SOURCE_PIN_OVERLAP_ACTUAL_V1.json'='CC02_FOUR_PHASE_V25_R5_PUBLIC_OVERLAP_ACTUAL_V1.json'
+})
+$fixture=$fixture.Replace('$record.publicTempRemoved=',("`$record.currentOuterSha256='"+$chain.outer.sha256+"'"+[char]10+
+    "`$record.currentNativeSha256='"+$chain.binding.native.sha256+"'"+[char]10+
+    "`$record.bootTime='"+$epoch.bootTime+"'"+[char]10+'$record.publicTempRemoved='))
+$tokens=$null;$errors=$null
+[void][Management.Automation.Language.Parser]::ParseInput($fixture,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw (($errors|ForEach-Object Message)-join [char]10)}
+Write-New 'CC02_FOUR_PHASE_V25_R5_PUBLIC_OVERLAP_EXECUTED_V1.ps1.txt' ($encoding.GetBytes($fixture))

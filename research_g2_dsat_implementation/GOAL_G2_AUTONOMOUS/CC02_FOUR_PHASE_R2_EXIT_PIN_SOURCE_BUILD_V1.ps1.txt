@@ -1,0 +1,98 @@
+$ErrorActionPreference = 'Stop'
+$root = (Get-Location).ProviderPath
+$encoding = [Text.UTF8Encoding]::new($false, $true)
+function Read-Source([string]$leaf) { [IO.File]::ReadAllText((Join-Path $root $leaf), $encoding) }
+function Get-Sha([byte[]]$bytes) { [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes)) }
+function Write-New([string]$leaf, [byte[]]$bytes) {
+    $file = [IO.FileStream]::new((Join-Path $root $leaf), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try { $file.Write($bytes); $file.Flush($true) } finally { $file.Dispose() }
+}
+function Replace-Once([string]$source, [string]$before, [string]$after) {
+    $at = $source.IndexOf($before, [StringComparison]::Ordinal)
+    if ($at -lt 0 -or $at -ne $source.LastIndexOf($before, [StringComparison]::Ordinal)) { throw ('Source anchor: ' + $before) }
+    $source.Remove($at, $before.Length).Insert($at, $after)
+}
+$nativePrior = 'CC02_RUNNER_V30_NATIVE.cs.txt'
+$runnerPrior = 'CC02_SYNTHETIC_SLOT_RUNNER_V36.ps1'
+$chain = Read-Source 'CC02_FOUR_PHASE_ARGUMENT_LIFETIME_HOST_CHAIN_BUILD_V1.json' | ConvertFrom-Json -AsHashtable
+$native = Read-Source $nativePrior
+$runner = Read-Source $runnerPrior
+if ((Get-Sha ($encoding.GetBytes($runner))) -cne $chain.binding.sha256) { throw 'Runner V36 digest' }
+$base = Read-Source 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$start = $base.IndexOf('$runtime=')
+$end = $base.IndexOf('$test=Build ')
+if ($start -lt 0 -or $end -le $start) { throw 'Compiler source boundary' }
+. ([ScriptBlock]::Create($base.Substring($start, $end - $start)))
+$priorDll = [IO.File]::ReadAllBytes((Join-Path $root $chain.binding.native.leaf))
+if ((Get-Sha $priorDll) -cne $chain.binding.native.sha256) { throw 'Native V30 file digest' }
+$priorName = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $root $chain.binding.native.leaf)).Name
+$control = Build $priorName @($native)
+if ((Get-Sha $control) -cne $chain.binding.native.sha256) { throw 'Native V30 deterministic build mismatch' }
+$nativeEol = if ($native.Contains("`r`n")) { "`r`n" } else { "`n" }
+$helper = @'
+        // Sole process-owned, non-inherited read pins. The receiver observes the
+        // original Runner's real termination before accepting terminal evidence.
+        static readonly IDisposable[] readPinsUntilExit=new IDisposable[7];
+        static int readPinSlots;
+
+        static int ReserveProcessReadPin(Budget b) {
+            Need(!b.AdmissionOnly,"EXIT_PIN_RUN_SCOPE");
+            int slot=Interlocked.Increment(ref readPinSlots)-1;
+            Need(slot<readPinsUntilExit.Length,"EXIT_PIN_LIMIT");
+            return slot;
+        }
+
+        public static void PinReadOnlyFolderForProcess(Budget b,string path,string id,string sd) {
+            int slot=ReserveProcessReadPin(b);
+            readPinsUntilExit[slot]=PinFolder(b,path,id,sd,false);
+        }
+
+        public static void PinReadOnlyFileForProcess(Budget b,string path,int length,string sha,bool image,
+                string expectedId,out string id) {
+            int slot=ReserveProcessReadPin(b);
+            readPinsUntilExit[slot]=PinFile(b,path,length,sha,image,expectedId,out id);
+        }
+
+'@
+$anchor = '        public static SafeFileHandle PinFolder(Budget b,string path,string id,string sd,bool maySync) {'
+$native = Replace-Once $native $anchor (($helper -replace '\r?\n', $nativeEol) + $nativeEol + $anchor)
+$runnerEol = if ($runner.Contains("`r`n")) { "`r`n" } else { "`n" }
+$before = @'
+        $handle=[CC02SyntheticRunner.Native]::PinFolder($meter,$v[0],$v[1],$v[2],$maySync)
+        $owned.Add($handle)
+        if($maySync){$syncPins[$e.Key]=$handle}
+'@
+$after = @'
+        if($maySync){
+            $handle=[CC02SyntheticRunner.Native]::PinFolder($meter,$v[0],$v[1],$v[2],$true)
+            $owned.Add($handle)
+            $syncPins[$e.Key]=$handle
+        } else {
+            [CC02SyntheticRunner.Native]::PinReadOnlyFolderForProcess($meter,$v[0],$v[1],$v[2])
+        }
+'@
+$runner = Replace-Once $runner ($before -replace '\r?\n', $runnerEol) ($after -replace '\r?\n', $runnerEol)
+$runner = Replace-Once $runner '    $owned.Add([CC02SyntheticRunner.Native]::PinFile($meter,$image,495616,$imageSha,$true,[ref]$imageFileId))' `
+    '    [CC02SyntheticRunner.Native]::PinReadOnlyFileForProcess($meter,$image,495616,$imageSha,$true,$null,[ref]$imageFileId)'
+$runner = Replace-Once $runner '    $owned.Add([CC02SyntheticRunner.Native]::PinFile($meter,(SlotPath ''tool''),$ProbeLength,$ProbeSha256,$false,$ProbeFileId,[ref]$protectedSourceId))' `
+    '    [CC02SyntheticRunner.Native]::PinReadOnlyFileForProcess($meter,(SlotPath ''tool''),$ProbeLength,$ProbeSha256,$false,$ProbeFileId,[ref]$protectedSourceId)'
+$binary = Build 'CC02RunnerNativeV31ProcessReadPins' @($native)
+$nativeSha = Get-Sha $binary
+$runner = $runner.Replace($chain.binding.native.sha256,$nativeSha).Replace([string]$chain.binding.native.bytes,[string]$binary.Length)
+$tokens = $null; $errors = $null
+[void][System.Management.Automation.Language.Parser]::ParseInput($runner,[ref]$tokens,[ref]$errors)
+if ($errors.Count) { throw (($errors | ForEach-Object Message) -join [char]10) }
+$sourceLeaf = 'CC02_RUNNER_V31_NATIVE.cs.txt'
+$binaryLeaf = 'CC02_RUNNER_V31_NATIVE.dll'
+$runnerLeaf = 'CC02_SYNTHETIC_SLOT_RUNNER_V37.ps1'
+Write-New $sourceLeaf ($encoding.GetBytes($native))
+Write-New $binaryLeaf $binary
+Write-New $runnerLeaf ($encoding.GetBytes($runner))
+$record = [ordered]@{schema='cc02-runner-process-owned-read-pins-build-v1';recordedAt=[DateTimeOffset]::Now.ToString('o')
+    runner=[ordered]@{leaf=$runnerLeaf;bytes=$encoding.GetByteCount($runner);sha256=Get-Sha ($encoding.GetBytes($runner))}
+    native=[ordered]@{leaf=$binaryLeaf;bytes=$binary.Length;sha256=$nativeSha}
+    nativeSource=[ordered]@{leaf=$sourceLeaf;bytes=$encoding.GetByteCount($native);sha256=Get-Sha ($encoding.GetBytes($native))}
+    priorRunner=$runnerPrior;priorNative=$nativePrior;priorNativeDeterministicallyRebuilt=$true;retainedFolders=5;retainedFiles=2
+    formalFourPhaseStarts=0;remainingFormalFourPhaseRuns=1;jointAdmission='INCOMPLETE'}
+Write-New 'CC02_FOUR_PHASE_R2_EXIT_PIN_SOURCE_BUILD_V1.json' ($encoding.GetBytes(($record | ConvertTo-Json -Depth 7 -Compress) + "`n"))
+$record | ConvertTo-Json -Depth 7 -Compress

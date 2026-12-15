@@ -1,0 +1,114 @@
+--- run_dsat_poison28_supervisor_r1266.py
++++ run_dsat_poison28_supervisor_r1407.py
+@@ -23,7 +23,7 @@
+ PROJECT = Path(r"D:\毕业设计\auth-lifecycle")
+ DRIVER = Path(r"D:\G2-CC02-FormalHostCode-V1\G2_R47_PY312_SOURCE_ONLY_V1\r47_code\test_dsat_runner_poison_classification_r1266.py")
+ RUNNER = Path(r"D:\G2-CC02-FormalHostCode-V1\G2_R47_PY312_SOURCE_ONLY_V1\r47_code\run_dsat_current_build_regressions.py")
+-SUPERVISOR = Path(r"D:\G2-CC02-FormalHostCode-V1\G2_R47_PY312_SOURCE_ONLY_V1\r47_code\run_dsat_poison28_supervisor_r1266.py")
++SUPERVISOR = Path(r"D:\G2-CC02-FormalHostCode-V1\G2_R47_PY312_SOURCE_ONLY_V1\r47_code\run_dsat_poison28_supervisor_r1407.py")
+ PYTHON = Path(r"D:\G2-CC02-FormalHostCode-V1\G2_R47_PY312_SOURCE_ONLY_V1\python.exe")
+ PYTHON_PATH_PROFILE = PYTHON.parent / "python312._pth"
+ PYTHON_PATH_PROFILE_SHA256 = "dcaaeb85c6c5e7f2a339aa0d2e82e7d0ea12abae357552aa7b8a223e8ae1ead6"
+@@ -776,7 +776,10 @@
+     # one deadline check and two queries, all using ordinary API capacity.
+     summary_checks = 4
+     final_job_calls = 3
+-    need = readback_checks + summary_checks + final_job_calls
++    # Both remaining read handles close before the final ordinary Job queries.
++    # cleanup=True expands their own ceiling but their charges stay in api.counts.
++    reader_closes = 2 * (1 + 1)  # hard-deadline QPC and CloseHandle, per stream
++    need = readback_checks + summary_checks + reader_closes + final_job_calls
+     require(sum(api.counts.values()) + need <= api.max_calls - CLEANUP_API_RESERVE,
+             "T20_PARENT_QPC_ALLOWANCE")
+ 
+@@ -1025,6 +1028,12 @@
+             function = getattr(self.dll, name)
+             function.argtypes, function.restype = arguments, result
+             self.functions[name] = function
++        # Relative 100 ns waits on the original child. No new timer handle.
++        self.ntdll = ctypes.WinDLL("ntdll.dll", use_last_error=True, winmode=0x00000800)
++        wait = self.ntdll.NtWaitForSingleObject
++        wait.argtypes = [HANDLE, ctypes.c_ubyte, ptr(LARGE_INTEGER)]
++        wait.restype = ctypes.c_int32
++        self.functions["NtWaitForSingleObject"] = wait
+ 
+     def call(self, name, *args, cleanup=False):
+         # A fixed emergency allowance is reserved inside the approved API ceiling.
+@@ -1387,6 +1396,7 @@
+                     "global_seq": self.sequence + 1, "stream_seq": state["read_frames"],
+                     "sha256": state["read_sha256"], "base64": encoded}
+                 self.append("CHILD_" + name.upper(), {"raw_bytes": returned.value, "base64": encoded}, raw_frame=frame)
++                require(returned.value > 0, "PIPE_NO_PROGRESS")
+                 progress = True
+             if not progress: break
+ 
+@@ -1535,6 +1545,35 @@
+             require(status == 258, "PROCESS_WAIT_UNEXPECTED")
+         return self.exited
+ 
++    def wait_period(self, maximum_ms, seconds):
++        # One interval, including at most one early-timeout correction.
++        # Recheck QPC without taking another resource sample in that interval.
++        clock = self.deadline
++        now = clock.elapsed_ticks()
++        period = maximum_ms * clock.frequency // 1000
++        end = min(seconds * clock.frequency, now + period)
++        require(period > 0, "POLL_BELOW_CLOCK_RESOLUTION")
++        for _ in range(2):
++            if now >= end:
++                return now
++            units = (end - now) * 10_000_000 // clock.frequency
++            require(0 < units <= maximum_ms * 10_000, "WAIT_PRECISION_UNAVAILABLE")
++            timeout = LARGE_INTEGER(-units)
++            status, _error = self.api.call("NtWaitForSingleObject", self.process, 0, ctypes.byref(timeout))
++            if status == 0:
++                self.exited = True
++                result = DWORD()
++                self.api.check("GetExitCodeProcess", self.process, ctypes.byref(result))
++                self.exit_code = result.value
++            elif status != 258:
++                raise AdmissionError("PROCESS_NTWAIT_STATUS_%08X" % (status & 0xffffffff))
++            observed = clock.elapsed_ticks()
++            require(observed >= now, "WAIT_CLOCK_REGRESSED")
++            now = observed
++            if self.exited or now >= end:
++                return now
++        raise AdmissionError("WAIT_INTERVAL_UNCONFIRMED")
++
+     def terminate_owned(self):
+         if self.process is None or self.exited: return
+         if self.member:
+@@ -1662,22 +1701,29 @@
+             "job_identity": "private creation-time job bound to this invocation", "membership_confirmed": child.member})
+         output.append("RESOURCE_BEFORE", observer.sample(child, job))
+         child.resume()
++        elapsed_ticks = deadline.elapsed_ticks()
+         while not child.exited:
+-            elapsed_ticks = deadline.elapsed_ticks()
+             if elapsed_ticks >= WORK_SECONDS * deadline.frequency and not job.termination_requested:
+                 job.terminate(1)
+-            if elapsed_ticks >= READ_SECONDS * deadline.frequency: break
++            require(elapsed_ticks < READ_SECONDS * deadline.frequency, "SUPERVISOR_DEADLINE")
+             output.drain(child)
+             output.append("RESOURCE_SAMPLE", observer.sample(child, job))
+-            child.wait(deadline.wait_ms(policy["observer"]["poll_ms"], WORK_SECONDS if not job.termination_requested else READ_SECONDS))
+-        if child.exited and deadline.remaining_ticks(READ_SECONDS) > 0:
++            elapsed_ticks = child.wait_period(policy["observer"]["poll_ms"],
++                READ_SECONDS if job.termination_requested else WORK_SECONDS)
++        if child.exited:
++            deadline.admit()
+             while not all(output.eof.values()):
+                 deadline.admit()
++                previous = sum(output.raw_counts.values())
+                 output.drain(child)
++                require(all(output.eof.values()) or sum(output.raw_counts.values()) > previous,
++                        "TERMINAL_PIPE_STALLED")
+             sample = observer.sample(child, job, after_exit=True)
+             output.append("RESOURCE_AFTER_EXIT", sample)
+             require(all(sample[key]["memory"] != "UNKNOWN" for key in
+                         ("CHILD_PROCESS_IO", "SUPERVISOR_PROCESS_IO")), "TERMINAL_MEMORY_INCOMPLETE")
++            require(job.termination_requested or elapsed_ticks < WORK_SECONDS * deadline.frequency,
++                    "WORK_EXIT_NOT_CONFIRMED_IN_TIME")
+             if child.exit_code==0 and not job.termination_requested:
+                 require_t20_terminal_api_headroom(api,policy["t20_parent_readback_limits"]["calls"])
+                 t20_meter=T20ReadbackBudget(policy["_explicit_io"],deadline.admit,policy["t20_parent_readback_limits"])

@@ -1,0 +1,100 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Reflection;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+public static class CC02ReceiverInlineWitness {
+    const int Header=984,Maximum=11784;
+    const BindingFlags Flags=BindingFlags.Static|BindingFlags.NonPublic;
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidOperationException(issue);}
+    static Type Receiver(Assembly asm)=>asm.GetType("CC02RunReceiverV18",true);
+    static object Meter(Type t,long deadline){
+        var type=t.GetNestedType("Meter",BindingFlags.NonPublic|BindingFlags.Public);
+        var value=Activator.CreateInstance(type,BindingFlags.Instance|BindingFlags.NonPublic|BindingFlags.Public,
+            null,new object[]{deadline,deadline},null);
+        type.GetField("Closing",BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic).SetValue(value,true);
+        return value;
+    }
+    static int Value(object meter,string field) =>
+        (int)meter.GetType().GetField(field,BindingFlags.Instance|BindingFlags.Public|BindingFlags.NonPublic).GetValue(meter);
+    static byte[] Pattern(int size){
+        var bytes=new byte[size];
+        for(int i=0;i<size;i++)bytes[i]=(byte)(i*131+7);
+        return bytes;
+    }
+    sealed record Witness(int ConvertedLength,int ReadBytes,int Requests,int Reads,bool FrameAccepted,bool ActualEof,
+        bool HeaderIntact,byte[] Received,bool HeldOpen);
+
+    static Witness PipeCase(Type r,bool revised,bool locator,bool closed,int expected,int actual,bool keepOpen){
+        int width=locator?32:expected;
+        byte[] payload=Pattern(actual),digest=new byte[32];
+        byte[] head=Pattern(Header),receipt=new byte[Header+(revised?0:Maximum)];
+        head.CopyTo(receipt,0);
+        string key="cc02-receiver-inline-public-"+Guid.NewGuid().ToString("N");
+        long deadline=Stopwatch.GetTimestamp()+5*Stopwatch.Frequency;
+        object meter=Meter(r,deadline);
+        using var reader=new NamedPipeServerStream(key,PipeDirection.In,1,PipeTransmissionMode.Message,
+            PipeOptions.Asynchronous,16384,16384);
+        using var writer=new NamedPipeClientStream(".",key,PipeDirection.Out,PipeOptions.Asynchronous);
+        var wait=reader.WaitForConnectionAsync();
+        writer.Connect(5000);
+        wait.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+        Need(reader.ReadMode==PipeTransmissionMode.Message,"PIPE_READ_MODE");
+        using(var deadlineToken=new CancellationTokenSource(5000))
+            writer.WriteAsync(payload,deadlineToken.Token).AsTask().GetAwaiter().GetResult();
+        if(!keepOpen)writer.Dispose();
+        object[] args=revised?new object[]{meter,reader,receipt,digest,locator,closed,expected,deadline}:
+            new object[]{meter,reader,locator?digest:receipt,locator?0:Header,width,deadline};
+        var method=r.GetMethod(revised?"ReadFinalPayload":"Read",Flags);
+        int got=(int)method.Invoke(null,args);
+        if(revised)receipt=(byte[])args[2];
+        bool accepted=got==width&&reader.IsMessageComplete;
+        bool same=receipt.AsSpan(0,Header).SequenceEqual(head);
+        bool eof=false,held=false;
+        var probe=new byte[1];
+        using(var watch=new CancellationTokenSource(keepOpen?30:5000)){
+            try{eof=reader.ReadAsync(probe,watch.Token).AsTask().GetAwaiter().GetResult()==0;}
+            catch(OperationCanceledException) when(keepOpen&&watch.IsCancellationRequested){held=true;}
+        }
+        return new Witness(receipt.Length,got,Value(meter,"Tail"),Value(meter,"TailRead"),accepted,eof,
+            same,locator?digest.AsSpan(0,got).ToArray():receipt.AsSpan(Header,got).ToArray(),held);
+    }
+    static object Deny(Type r,bool closed,int requested){
+        long deadline=Stopwatch.GetTimestamp()+5*Stopwatch.Frequency;
+        object meter=Meter(r,deadline);
+        var head=Pattern(Header);
+        object[] args={meter,null,head,new byte[32],false,closed,requested,deadline};
+        string issue=null;
+        try{r.GetMethod("ReadFinalPayload",Flags).Invoke(null,args);}
+        catch(TargetInvocationException error){issue=error.InnerException.Message;}
+        Need(issue=="FINAL_INLINE_STORAGE_BOUND"&&Value(meter,"Tail")==0&&ReferenceEquals(head,args[2]),"BOUND_OR_DEBIT");
+        return new{closed,requested,calls=0,initialStorage=Header,issue};
+    }
+    public static string Run(string oldPath,string newPath){
+        var old=Receiver(Assembly.LoadFrom(Path.GetFullPath(oldPath)));
+        var revised=Receiver(Assembly.LoadFrom(Path.GetFullPath(newPath)));
+        var samples=new[]{(true,true,73829,32,false),(false,false,512,512,false),(false,true,Maximum,Maximum,false),
+            (false,true,80,79,false),(false,false,16,16,true)};
+        var cases=new List<object>();
+        foreach(var (locator,closed,expected,actual,held) in samples){
+            var x=PipeCase(old,false,locator,closed,expected,actual,held);
+            var y=PipeCase(revised,true,locator,closed,expected,actual,held);
+            Need(x.Requests==y.Requests&&y.Requests==1&&x.Reads==y.Reads&&x.ReadBytes==y.ReadBytes&&
+                x.FrameAccepted==y.FrameAccepted&&x.ActualEof==y.ActualEof&&y.ActualEof!=held&&
+                y.HeldOpen==held&&x.HeaderIntact&&y.HeaderIntact&&x.Received.AsSpan().SequenceEqual(y.Received),"READER_EQUIVALENCE");
+            Need(y.ConvertedLength==(locator?Header:Header+expected),"EXACT_BUFFER");
+            cases.Add(new{locator,closed,expected,actual,previousBuffer=x.ConvertedLength,buffer=y.ConvertedLength,
+                readCalls=y.Requests,readRequests=y.Reads,completeFrame=y.FrameAccepted,eof=y.ActualEof,held=y.HeldOpen,
+                unchangedHeaderAndPrefix=true});
+        }
+        return JsonSerializer.Serialize(new{schema="cc02-receiver-deferred-inline-real-message-v1",initialHeader=Header,
+            oldPreallocation=Header+Maximum,savedLiveBytes=Maximum,cases,
+            rejects=new[]{Deny(revised,false,513),Deny(revised,true,Maximum+1)},
+            formalStarts=0,protectedWrites=0,credentialReads=0});
+    }
+}

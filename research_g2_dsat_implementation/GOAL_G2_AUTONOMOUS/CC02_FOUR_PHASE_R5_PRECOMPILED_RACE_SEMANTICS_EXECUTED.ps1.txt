@@ -1,0 +1,61 @@
+
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$root=(Get-Location).ProviderPath
+$binary=Join-Path $root 'CC02_FOUR_PHASE_R5_PUBLIC_PRECOMPILED_RACE_V1.dll'
+if((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -cne '7422eaab0723bf302cc28314efcabcbe13c40be85be1b6722bdf765f10b28776'){
+    throw 'Exact test-only race module'
+}
+$asm=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($binary))
+$raced=$asm.GetType('CC02PublicRace.Attempt',$true)
+$t=$null;$e=$null
+$tree=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V11.ps1'),[ref]$t,[ref]$e)
+if($e.Count){throw 'Protected source parser'}
+$declaration=$tree.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -ceq 'New-NativeMethods'},$true)
+. ([ScriptBlock]::Create($declaration.Extent.Text))
+$api=New-NativeMethods
+$dir=Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) ('cc02-public-thread-race-'+[Guid]::NewGuid().ToString('N'))
+if(Test-Path -LiteralPath $dir){throw 'Existing public race fixture directory'}
+$null=New-Item -ItemType Directory -Path $dir
+$leaf=Join-Path $dir 'g2-local.claim'
+$rows=[Collections.Generic.List[object]]::new()
+try{
+    foreach($mode in @('fresh','occupied','expired')){
+        $attempt=[Activator]::CreateInstance($raced)
+        $clock=[Diagnostics.Stopwatch]::GetTimestamp()
+        $deadline=if($mode -eq 'expired'){$clock-1}else{$clock+5*[Diagnostics.Stopwatch]::Frequency}
+        try{
+            $attempt.Once($leaf,$deadline)
+            $results=@($attempt.First,$attempt.Second)
+            if(!$attempt.Drained){throw 'Local test-only race still has live operations'}
+            $submitted=@($results|Where-Object {$_.Issued})
+            $winners=@($submitted|Where-Object {$_.Error -eq 0})
+            $conflicts=@($submitted|Where-Object {$_.Error -in @(80,183)})
+            switch($mode){
+                'fresh' {if(!$attempt.InWindow -or $submitted.Count -ne 2 -or $winners.Count -ne 1 -or $conflicts.Count -ne 1){throw 'Public fresh race'}}
+                'occupied' {if(!$attempt.InWindow -or $submitted.Count -ne 2 -or $winners.Count -ne 0 -or $conflicts.Count -ne 2){throw 'Public no-overwrite'}}
+                'expired' {if($attempt.InWindow -or $submitted.Count -ne 0 -or $winners.Count -ne 0 -or (Test-Path -LiteralPath $leaf)){throw 'Public deadline gate'}}
+            }
+            $duplicate=$null
+            try{$attempt.Once($leaf,$deadline)}catch{$duplicate=$_.Exception.InnerException.Message}
+            if($duplicate -cne 'PUBLIC_RACE_ALREADY_STARTED'){throw 'Duplicate test-only race issued'}
+            $rows.Add([ordered]@{mode=$mode;nativeAttempts=$submitted.Count;winners=$winners.Count;
+                conflicts=$conflicts.Count;drained=$attempt.Drained;inWindow=$attempt.InWindow;duplicateRejected=$true})
+        }finally{
+            if($attempt.Drained){
+                foreach($slot in @($attempt.First,$attempt.Second)){
+                    if($slot.Original.ToInt64() -ne -1 -and $api::CloseHandle($slot.Original) -eq 0){
+                        throw 'Original owned fixture handle cleanup'
+                    }
+                }
+            }
+        }
+        if($mode -eq 'occupied'){[IO.File]::Delete($leaf)}
+    }
+}finally{
+    [IO.File]::Delete($leaf)
+    [IO.Directory]::Delete($dir,$false)
+}
+[ordered]@{schema='cc02-r5-public-thread-race-semantics-v1';rows=$rows.ToArray();fixtureRemoved=![IO.Directory]::Exists($dir);
+    formalStarts=0;credentialReads=0;protectedWrites=0}|ConvertTo-Json -Depth 7 -Compress

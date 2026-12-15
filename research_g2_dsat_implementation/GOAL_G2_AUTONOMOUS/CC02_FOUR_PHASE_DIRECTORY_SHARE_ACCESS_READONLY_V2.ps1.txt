@@ -1,0 +1,40 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$u=[Text.UTF8Encoding]::new($false,$true)
+$spec=Get-Content -LiteralPath 'CC02_FOUR_PHASE_DIRECTORY_SHARE_ACCESS_BUILD_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$probe=Get-Content -LiteralPath 'CC02_FOUR_PHASE_PROBE_DIRECTORY_LIFETIME_BUILD_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$data=[IO.File]::ReadAllBytes((Join-Path $root $spec.native.leaf))
+if([Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($data)) -cne $spec.native.sha256){throw 'Directory candidate source'}
+$a=[Reflection.Assembly]::Load($data)
+$native=$a.GetType('CC02SyntheticRunner.Native',$true)
+$budget=$a.GetType('CC02SyntheticRunner.Budget',$true)
+$flags=[Reflection.BindingFlags]'Static,NonPublic,Public'
+$rows=[Collections.Generic.List[object]]::new()
+foreach($admission in @($false,$true)){
+    $meter=[Activator]::CreateInstance($budget,[object[]]@([int]$probe.bytes,[bool]$admission))
+    $meter.Deadline=$meter.TailDeadline=[Diagnostics.Stopwatch]::GetTimestamp()+20*[Diagnostics.Stopwatch]::Frequency
+    $h=$native.GetMethod('PinFolder',$flags).Invoke($null,[object[]]@($meter,'C:\','b15eeaec8deaec5e05000000000005000000000000000000','9883229953ef0673df9d964decd6f2363795c46090c20a397a006c4ff7a8c6ea',$false))
+    try{
+        $parameters=[object[]]@($h,0,$null,56,0)
+        $status=$native.GetMethod('NtQueryObject',$flags).Invoke($null,$parameters)
+        if($status -ne 0 -or $parameters[4] -ne 56){throw 'Granted access query'}
+        $access=[uint32]$parameters[2].GrantedAccess
+        $expected=if($admission){0x120080}else{0x120081}
+        if($access -ne $expected){throw 'Directory data-read access mismatch'}
+        $rows.Add([ordered]@{admission=$admission;grantedAccess=('0x{0:x8}' -f $access);pinCalls=$meter.Calls;reads=$meter.Reads})
+    }finally{$null=$native.GetMethod('Close',$flags).Invoke($null,[object[]]@($meter,$h,$true))}
+}
+$meter=[Activator]::CreateInstance($budget,[object[]]@([int]$probe.bytes,$false))
+$meter.Deadline=$meter.TailDeadline=[Diagnostics.Stopwatch]::GetTimestamp()+20*[Diagnostics.Stopwatch]::Frequency
+$pin=$native.GetMethods($flags)|Where-Object {$_.Name -ceq 'PinFile' -and $_.GetParameters().Count -eq 7}
+$parameters=[object[]]@($meter,([IO.Path]::Combine($root,[string]$probe.leaf)),[int]$probe.bytes,$probe.sha256,$false,$null,'')
+$file=$pin.Invoke($null,$parameters)
+try{$sourceId=[string]$parameters[6];if($meter.Calls -ne 5){throw 'Candidate Probe source cost'}}
+finally{$null=$native.GetMethod('Close',$flags).Invoke($null,[object[]]@($meter,$file,$true))}
+$record=[ordered]@{schema='cc02-directory-share-access-readonly-v1';recordedAt=[DateTimeOffset]::Now.ToString('o')
+    nativeSha256=$spec.native.sha256;rows=$rows;candidateProbe=$probe;candidateSourceFileId=$sourceId
+    candidateProbeReadCalls=$meter.Calls;allExpected=$true;currentProtectedProbe='V16 unchanged';processStarts=0
+    formalStarts=0;remaining=1;credentialReads=0;protectedWrites=0}
+$f=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_DIRECTORY_SHARE_ACCESS_READONLY_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$f.Write($u.GetBytes(($record|ConvertTo-Json -Depth 9 -Compress)+[char]10));$f.Flush($true)}finally{$f.Dispose()}
+$record|ConvertTo-Json -Depth 9 -Compress

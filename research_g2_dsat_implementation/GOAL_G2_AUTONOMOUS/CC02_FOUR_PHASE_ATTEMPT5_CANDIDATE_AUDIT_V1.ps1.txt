@@ -1,0 +1,123 @@
+$ErrorActionPreference='Stop'
+$root=$PWD.ProviderPath
+$u=[Text.UTF8Encoding]::new($false,$true)
+$flags=[Reflection.BindingFlags]'Static,Public,NonPublic'
+function Lock([string]$path){
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try{[ordered]@{path=$path;bytes=$f.Length;sha256=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($f))}}
+    finally{$f.Dispose()}
+}
+function ReadJson([string]$leaf){Get-Content -LiteralPath (Join-Path $root $leaf) -Raw|ConvertFrom-Json -AsHashtable}
+function OpenImage([string]$leaf,[string]$expected){
+    $b=[IO.File]::ReadAllBytes((Join-Path $root $leaf))
+    if([Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($b)) -cne $expected){throw "Assembly mismatch $leaf"}
+    [Reflection.Assembly]::Load($b)
+}
+function Need([bool]$ok,[string]$tag){if(!$ok){throw $tag}}
+$candidate=ReadJson 'CC02_FOUR_PHASE_ATTEMPT5_CHAIN_BUILD_ACTUAL_V1.json'
+$prior=ReadJson 'CC02_FOUR_PHASE_ATTEMPT4_CHAIN_BUILD_ACTUAL_V1.json'
+$fourth=ReadJson 'CC02_FOUR_PHASE_ATTEMPT4_RESULT_AND_PROBE_OUTPUT_DIAGNOSIS_V1.json'
+$priorPackage=ReadJson 'CC02_FOUR_PHASE_FORMAL_PREDISPATCH_EVIDENCE_V4.json'
+$outer=OpenImage $candidate.outer.build $candidate.outer.sha256
+$supervisor=OpenImage $candidate.supervisor.build $candidate.supervisor.sha256
+$oldOuter=OpenImage $prior.outer.build $prior.outer.sha256
+$binding=$candidate.binding
+$caps=$candidate.pendingCaps
+$rootSlot='C:\ProgramData\G2-CC02-SlotQualification-V1'
+$runner=[IO.File]::ReadAllText((Join-Path $root $binding.source),$u)
+$probe=[IO.File]::ReadAllText((Join-Path $root 'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V19.ps1'),$u)
+$pair=@('initial.attempt5.json','ordinary-before.attempt5.json','writer.attempt5.json','restart.attempt5.json','after.attempt5.json')
+foreach($leaf in @($pair|ForEach-Object {'verifier\'+$_})+@('tool\CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V19.ps1',
+    'staging\SYN_A.raw','published\SYN_A.raw','authority\SYN_A.claim','authority\SYN_B.claim')){
+    Need ($runner.Contains("'$leaf'") -and $probe.Contains("'$leaf'")) "Leaf mismatch $leaf"
+}
+$ws=@($fourth.currentActualFourOriginalsLifetimePeakWorkingSets.Values)
+$pc=@($fourth.currentActualLifetimePeakPrivate.Values)
+$innerWs=[uint64]($ws[1]+$ws[2]+$ws[3]);$innerPc=[uint64]($pc[1]+$pc[2]+$pc[3])
+$vectors=@(
+    @('fourth actual prefix', $innerWs,$innerPc,$ws[0],$pc[0],$true),
+    @('working boundary', ($caps.R5WorkingSet-1),1,1,1,$true),
+    @('working one byte above', $caps.R5WorkingSet,1,1,1,$false),
+    @('private boundary', 1,($caps.R5PrivateCommit-1),1,1,$true),
+    @('private one byte above', 1,$caps.R5PrivateCommit,1,1,$false),
+    @('missing peak', 0,1,1,1,$false)
+)
+$rows=@()
+foreach($assembly in @($outer,$supervisor)){
+    $witness=$assembly.GetType('CC02OuterTerminalWitnessV6',$true)
+    $fit=$witness.GetMethod('OverlapFits',$flags)
+    foreach($v in $vectors){
+        $ok=$fit.Invoke($null,[object[]]@([uint64]$v[1],[uint64]$v[2],[uint64]$v[3],[uint64]$v[4]))
+        Need ($ok -eq $v[5]) ('Peak test '+$v[0])
+        $rows+=[ordered]@{assembly=$assembly.GetName().Name;test=$v[0];accepted=$ok}
+    }
+}
+$priorFit=$oldOuter.GetType('CC02OuterTerminalWitnessV6',$true).GetMethod('OverlapFits',$flags)
+Need (!$priorFit.Invoke($null,[object[]]@($innerWs,$innerPc,[uint64]$ws[0],[uint64]$pc[0]))) 'Original working limit control'
+
+$scope=$priorPackage.seed.scope
+$scope.runnerBytes=$binding.bytes;$scope.runnerSha=$binding.sha256
+$scope.probeBytes=$binding.probeBytes;$scope.probeSha=$binding.probeSha
+$scope.probeFileId=$binding.probeFileId;$scope.probePublicationDaclSha256=$binding.probeDaclSha
+$scope.supervisorBuildMvid=$candidate.supervisor.mvid
+$scope.jointAdmissionSha256='1'*64
+$scope.budget.peakWorkingSet=$caps.R5WorkingSet
+$scope.budget.peakPrivateCommit=$caps.R5PrivateCommit
+$scope.budget.persistBytes=$caps.R7
+$guards=@()
+foreach($assembly in @($outer,$supervisor)){
+    $entry=$assembly.GetType('CC02FourPhaseEntryV32',$true)
+    foreach($field in @('peakWorkingSet','peakPrivateCommit','persistBytes','workCalls','tailCalls','namedBufferBytes')){
+        $cap=$scope.budget[$field]
+        foreach($delta in 0,1){
+            $scope.budget[$field]=$cap+$delta
+            $j=[Text.Json.JsonDocument]::Parse(($scope|ConvertTo-Json -Depth 12 -Compress))
+            try{
+                $issue=$null
+                try{$null=$entry.GetMethod('CheckGuard',$flags).Invoke($null,[object[]]@($j.RootElement))}
+                catch{$issue=$_.Exception.InnerException.Message}
+                if($delta -eq 0){Need ($null -eq $issue) "Guard refused $field at cap"}
+                else{Need ($issue -ceq 'COMBINED_EXECUTION_GATE') "Guard did not reject $field"}
+                $guards+=[ordered]@{assembly=$assembly.GetName().Name;field=$field;value=$cap+$delta;accepted=$null -eq $issue}
+            }finally{$scope.budget[$field]=$cap;$j.Dispose()}
+        }
+    }
+}
+
+$native=OpenImage $binding.native.leaf $binding.native.sha256
+$t=$native.GetType('CC02SyntheticRunner.Native',$true)
+$meter=[Activator]::CreateInstance($native.GetType('CC02SyntheticRunner.Budget',$true),[object[]]@([int]$binding.probeBytes,$false))
+$meter.Deadline=[Diagnostics.Stopwatch]::GetTimestamp()+20*[Diagnostics.Stopwatch]::Frequency
+$meter.TailDeadline=$meter.Deadline+5*[Diagnostics.Stopwatch]::Frequency
+$absence=@(foreach($leaf in @($pair|ForEach-Object {'verifier\'+$_})+@('staging\SYN_A.raw','published\SYN_A.raw','authority\SYN_A.claim','authority\SYN_B.claim')){
+    $path=[IO.Path]::Combine($rootSlot,$leaf)
+    try{$null=$t.GetMethod('RequireMissing').Invoke($null,[object[]]@($meter,$path));$state='PASS';$issue=$null}
+    catch{$state='UNKNOWN';$issue=$_.Exception.InnerException.GetType().Name}
+    [ordered]@{path=$path;state=$state;issue=$issue}
+})
+$physical=$outer.GetType('CC02OuterPhysicalPredispatchV1',$true)
+$mt=$physical.GetNestedType('Meter',[Reflection.BindingFlags]'NonPublic')
+$identity=@(foreach($row in @(
+    @('admin',7764,'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',[long]134401724923287145,1),
+    @('ordinary',16916,'C:\Windows\explorer.exe',[long]134401482825353127,0)
+)){
+    try{
+        $observed=$physical.GetMethod('InspectPerson',$flags).Invoke($null,[object[]]@([Activator]::CreateInstance($mt,$true),[int]$row[1],$row[2],$row[3],[int]$row[4]))
+        [ordered]@{role=$row[0];state='PASS';actual=$observed}
+    }catch{[ordered]@{role=$row[0];state='UNKNOWN';issue=$_.Exception.InnerException.Message}}
+})
+$outputs=@(foreach($leaf in @($candidate.outer.build,$candidate.supervisor.build,$candidate.host.exe,$candidate.host.dll,
+    $candidate.observer.build,$candidate.observer.loader,$binding.source,$binding.startupPack.leaf,$binding.native.leaf)){
+    Lock (Join-Path $root $leaf)
+})
+$record=[ordered]@{
+    schema='cc02-v36-attempt5-candidate-pure-boundary-and-readonly-audit-v1';at=[DateTimeOffset]::Now.ToString('o')
+    candidate=Lock (Join-Path $root 'CC02_FOUR_PHASE_ATTEMPT5_CHAIN_BUILD_ACTUAL_V1.json');artifacts=$outputs
+    legacyWorkingSetControlRejected=$true;workingSetAndCommitCases=$rows;guardCases=$guards;matchedLeafCount=10
+    protectedAbsence=$absence;hostIdentity=$identity;service=(Get-Service -Name seclogon).Status.ToString()
+    newPackageAbsent=![IO.File]::Exists((Join-Path $root $candidate.newFormalPackage));newParentAbsent=![IO.File]::Exists((Join-Path $root $candidate.newParentReceipt))
+    totalConsumed=4;approvedRemaining=0;newFormalEntries=0;credentialReads=0;protectedWrites=0
+}
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_ATTEMPT5_CANDIDATE_AUDIT_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$raw=$u.GetBytes(($record|ConvertTo-Json -Depth 13 -Compress)+[char]10);$out.Write($raw);$out.Flush($true)}finally{$out.Dispose()}
+[ordered]@{numericCases=$rows.Count;guardCases=$guards.Count;absence=$absence;hostIdentity=$identity;formalEntries=0}|ConvertTo-Json -Depth 8 -Compress

@@ -1,0 +1,730 @@
+"""One seven-byte Windows custody diagnostic. No Bootstrap or formal G2 work."""
+import ast
+import ctypes as c
+from ctypes import wintypes as w
+from datetime import datetime
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+import winreg
+
+APPROVAL_ITEM = '__ACTUAL_CC02_WRITER_APPROVAL_ITEM__'
+OWNER_CONFIRMATION_ITEM = '__ACTUAL_CC02_WRITER_OWNER_ITEM__'
+ACTIVE_LOCK = '__ACTUAL_CC02_WRITER_ACTIVE_LOCK__'
+SCOPE_HASH = 'ccfa07d4e60017cd17e8d8a9d625a43fdc734609c6b713dd8a2df42f6fc246cc'
+ISSUE = 'CC02_RETAINED_PROFILE_SCOPED_WRITER_CORRECTION_V2'
+RESULT_PREFIX = 'CC02_RETAINED_PROFILE_SCOPED_WRITER_V2'
+ROOT = Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+ERROR_BROKEN_PIPE = 109
+WAIT_TIMEOUT = 258
+MAX_STREAM = 4096
+MAX_RECEIPT = 65536
+PAYLOAD = b'{"z":0}'
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+def now():
+    return datetime.now().astimezone().isoformat()
+
+def hash_bytes(raw):
+    return sha256(raw).hexdigest()
+
+def pin(path, raw):
+    return {"path": str(path), "bytes": len(raw), "sha256": hash_bytes(raw)}
+
+def file_id(meta):
+    return meta["volume_serial"] + meta["file_id"]
+
+def canonical(value):
+    return (json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+def checked_bytes(path, maximum):
+    meta = path.lstat()
+    require(not meta.st_file_attributes & 0x400 and meta.st_size <= maximum, "unexpected evidence object")
+    with path.open("rb", buffering=0) as stream:
+        raw = stream.read(meta.st_size + 1)
+    require(len(raw) == meta.st_size, "evidence length changed")
+    return raw
+
+def pinned_bytes(row, maximum=None):
+    path = Path(row["path"])
+    require(maximum is None or row["bytes"] <= maximum, "control input exceeds frozen width")
+    raw = checked_bytes(path, row["bytes"])
+    require(pin(path, raw) == row, "pinned source drift: " + path.name)
+    return raw
+
+def write_frame(stream, name, value, limit):
+    raw = canonical({"record": name, "value": value})
+    require(len(raw) <= limit and stream.tell() + len(raw) <= MAX_RECEIPT, "receipt frame width exceeded")
+    require(stream.write(raw) == len(raw), "receipt frame write incomplete")
+    stream.flush()
+    os.fsync(stream.fileno())
+    return raw
+
+def main():
+    require(APPROVAL_ITEM.startswith('["request_user_input_async","call_') and APPROVAL_ITEM.endswith('",0]'),
+            "explicit approval item is absent")
+    require(OWNER_CONFIRMATION_ITEM.startswith('["request_user_input_async","call_')
+            and OWNER_CONFIRMATION_ITEM.endswith('",1]'), "directory responsibility confirmation is absent")
+    require(len(ACTIVE_LOCK) == 64 and Path.cwd() == ROOT, "active lock or working directory is absent")
+    require(sys.platform == "win32" and tuple(sys.version_info[:3]) == (3, 12, 14) and c.sizeof(c.c_void_p) == 8,
+            "host runtime drift")
+    raw = checked_bytes(ROOT / "SOURCE_LOCK.json", 1048576)
+    require(hash_bytes(raw) == ACTIVE_LOCK, "active source lock changed")
+    lock = json.loads(raw)
+    pins = {Path(row["path"]).name: row for row in lock["report_pins"]}
+    bundle = json.loads(pinned_bytes(pins["HUMAN_APPROVAL_BUNDLE.json"], 524288))
+    issues = {issue["id"]: issue for issue in bundle["issues"]}
+    issue = issues[ISSUE]
+    require(issue["ready_for_decision"] and issue["decision"] == "UNDECIDED" and issue["execution_status"] == "NOT_RUN",
+            "scope unavailable or already resolved")
+    require(issues["CC02_BOOTSTRAP_GRANT"]["decision"] == "UNDECIDED", "formal Grant stage changed")
+    scope = issue["target"]
+    require(hash_bytes(canonical(scope)) == issue["scope_canonical_sha256"] == SCOPE_HASH, "effect scope drift")
+    host = issue["frozen_host"]
+    self_path = ROOT / (RESULT_PREFIX + "_EXECUTION_SOURCE.py.txt")
+    require(Path(__file__) == self_path, "unexpected host entry")
+    draft = pinned_bytes(host["draft"], 65536)
+    bound = draft.replace(b"__ACTUAL_CC02_WRITER_APPROVAL_ITEM__", APPROVAL_ITEM.encode("ascii"), 1)
+    bound = bound.replace(b"__ACTUAL_CC02_WRITER_OWNER_ITEM__", OWNER_CONFIRMATION_ITEM.encode("ascii"), 1)
+    bound = bound.replace(b"__ACTUAL_CC02_WRITER_ACTIVE_LOCK__", ACTIVE_LOCK.encode("ascii"), 1)
+    exec_src = checked_bytes(self_path, 65536)
+    require(bound == exec_src, "executed host differs beyond the approval and active-lock bindings")
+    build = sys.getwindowsversion().build
+    require(build == host["windows_build"], "Windows build drift")
+
+    profile = scope["actual_profile"]
+    program_cfg = scope["actual_child"]
+    known_runtime = json.loads(pinned_bytes(profile["prior_qualification"]))
+    require(known_runtime["profile_retained"] and known_runtime["profile_name"] == profile["name"], "profile proof drift")
+    prepared = json.loads(pinned_bytes(pins["CC02_EARLY_PREPARATION_RESULT.json"]))
+    catalogue = json.loads(pinned_bytes(profile["runtime_catalogue"]))
+    program_origin = json.loads(pinned_bytes(program_cfg["child_source_record"]))
+    program = program_origin["child_program"]
+    require(len(program.encode()) == program_cfg["exact_child_code"]["bytes"]
+            and hash_bytes(program.encode()) == program_cfg["exact_child_code"]["sha256"], "writer program drift")
+
+    helper_pin = pins["QUALIFY_CC02_ISOLATION.py"]
+    namespace = {"__file__": helper_pin["path"], "__name__": "cc02_scoped_writer_frozen_abi"}
+    exec(compile(pinned_bytes(helper_pin), helper_pin["path"], "exec"), namespace)
+    archive_pin = pins["CC02_EARLY_ARCHIVE_NAMESPACE_SOURCE_DRAFT.py.txt"]
+    parsed = ast.parse(pinned_bytes(archive_pin), filename=archive_pin["path"])
+    names = {"Standard", "win", "open_object", "identity", "dacl_bytes", "token_identity",
+             "environment_block", "process_fingerprint"}
+    helpers = [node for node in parsed.body
+               if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
+    require({node.name for node in helpers} == names and len(helpers) == len(names), "unexpected helper source")
+    ArchiveProbe(namespace, helpers, archive_pin, scope, known_runtime).run(prepared, catalogue, program, host, exec_src, build)
+
+class ArchiveProbe:
+    def __init__(self, ns, helpers, helper_pin, scope, known_runtime):
+        self.ns = ns
+        self.scope = scope
+        self.profile = scope["actual_profile"]
+        self.mutations = scope["physical_mutations"]
+        self.result = {"schema": "cc02-single-scoped-writer-result/1", "scope_sha256": SCOPE_HASH,
+                       "child_calls": 0, "child_resumes": 0, "termination_calls": 0, "created_files": 0,
+                       "move_calls": 0, "cleanup_delete_calls": 0, "runtime_reads": 0,
+                       "synthetic_file_reads": 0, "capture_requested": {"stdout": 0, "stderr": 0},
+                       "process_observation_finished": False, "token_reversions": [],
+                       "authority_objects_written": 0, "formal_target_runs": 0,
+                       "Policy_reads": 0, "Approval_reads": 0, "attempt_slots": 0, "grants_issued": 0, "job_creations": 0}
+        self.owned = {}
+        self.capture = {"stdout": bytearray(), "stderr": bytearray()}
+        self.eof = set()
+        self.monitor = None
+        self.errors = []
+        self.live_max = 0
+        self.cutoff = None
+        self.pi = ns["ProcessInformation"]()
+        self.attr = None
+        self.sid = c.c_void_p()
+        self.stage = Path(self.mutations["staging"])
+        self.seal = Path(self.mutations["published"])
+        self.roots = scope["precondition_directory_bindings"]
+        self.owner = self.roots["authority"]["owner_sid"]
+        self.expected_token = known_runtime["actual_token"]
+        require(self.expected_token == {"is_appcontainer": True, "sid": self.profile["sid"],
+                                        "user_sid": self.owner, "capability_count": 0}, "runtime token binding drift")
+        self.exe = Path(self.profile["image"])
+        H, D, B, V = w.HANDLE, w.DWORD, w.BOOL, c.c_void_p
+        self.bad = V(-1).value
+        k, a = ns["k32"], ns["advapi"]
+        ue = c.WinDLL("userenv.dll", use_last_error=True, winmode=0x800)
+        bind = ns["bind"]
+        self.api = {
+            "create": bind(k, "CreateProcessW", B, w.LPCWSTR, w.LPWSTR, V, V, B, D, V, w.LPCWSTR,
+                           c.POINTER(ns["StartupInfoEx"]), c.POINTER(ns["ProcessInformation"])),
+            "init": bind(k, "InitializeProcThreadAttributeList", B, V, D, D, c.POINTER(c.c_size_t)),
+            "attribute": bind(k, "UpdateProcThreadAttribute", B, V, D, c.c_size_t, V, c.c_size_t, V, V),
+            "delete_attr": bind(k, "DeleteProcThreadAttributeList", None, V),
+            "make_pipe": bind(k, "CreatePipe", B, c.POINTER(H), c.POINTER(H), c.POINTER(ns["SecurityAttributes"]), D),
+            "handle_flags": bind(k, "SetHandleInformation", B, H, D, D),
+            "peek": bind(k, "PeekNamedPipe", B, H, V, D, c.POINTER(D), c.POINTER(D), c.POINTER(D)),
+            "derive": bind(ue, "DeriveAppContainerSidFromAppContainerName", c.c_long, w.LPCWSTR, c.POINTER(V)),
+            "free_sid": bind(a, "FreeSid", V, V),
+            "open_process": bind(k, "OpenProcess", H, D, B, D),
+            "move": bind(k, "MoveFileExW", B, w.LPCWSTR, w.LPCWSTR, D),
+            "flush": bind(k, "FlushFileBuffers", B, H),
+            "mark_delete": bind(k, "SetFileInformationByHandle", B, H, c.c_int, V, D),
+            "reopen": bind(k, "ReOpenFile", H, H, D, D, D),
+            "parse_sd": bind(a, "ConvertStringSecurityDescriptorToSecurityDescriptorW", B, w.LPCWSTR,
+                             D, c.POINTER(V), c.POINTER(D)),
+            "get_dacl": bind(a, "GetSecurityDescriptorDacl", B, V, c.POINTER(B), c.POINTER(V), c.POINTER(B)),
+            "current_thread": bind(k, "GetCurrentThread", H),
+            "thread_token": bind(a, "OpenThreadToken", B, H, D, B, c.POINTER(H)),
+        }
+        context = {
+            "ns": ns, "c": c, "w": w, "D": D, "H": H, "B": B, "V": V, "Path": Path,
+            "FileId": ns["FileIdInfo"], "info": ns["get_file_info"], "win_open": ns["open_file"],
+            "BAD": self.bad, "require": require, "close": ns["close"],
+            "process_token": ns["open_token"], "token_buffer": ns["token_buffer"], "sid_text": ns["sid_text"],
+            "plan": {"environment_names": self.profile["environment_names"]},
+            "final_name": bind(k, "GetFinalPathNameByHandleW", D, H, w.LPWSTR, D, D),
+            "aclinfo": bind(a, "GetAclInformation", B, V, V, D, D),
+            "getace": bind(a, "GetAce", B, V, D, c.POINTER(V)),
+            "create_env": bind(ue, "CreateEnvironmentBlock", B, c.POINTER(V), H, B),
+            "delete_env": bind(ue, "DestroyEnvironmentBlock", B, V),
+            "query_image": bind(k, "QueryFullProcessImageNameW", B, H, D, w.LPWSTR, c.POINTER(D)),
+            "times": bind(k, "GetProcessTimes", B, H, *([c.POINTER(w.FILETIME)] * 4)),
+        }
+        exec(compile(ast.Module(body=helpers, type_ignores=[]), helper_pin["path"], "exec"), context)
+        require(c.sizeof(context["Standard"]) == 24 and c.sizeof(self.pi) == 24
+                and c.sizeof(ns["StartupInfoEx"]) == 112, "Windows ABI drift")
+        self.core = context
+        self.win = context["win"]
+        self.security = bind(a, "GetSecurityInfo", D, H, D, D, c.POINTER(V), c.POINTER(V),
+                             c.POINTER(V), c.POINTER(V), c.POINTER(V))
+        self.sd_control = bind(a, "GetSecurityDescriptorControl", B, V, c.POINTER(w.WORD), c.POINTER(D))
+
+    def hold(self, name, handle):
+        require(name not in self.owned and handle not in (None, 0, self.bad), "unexpected handle ownership")
+        self.owned[name] = handle
+        self.live_max = max(self.live_max, len(self.owned))
+        require(self.live_max <= 18, "host handle bound")
+        return handle
+
+    def close(self, name):
+        handle = self.owned.pop(name)
+        if not self.ns["close"](handle):
+            self.errors.append({"close_unknown": name, "winerror": c.get_last_error()})
+            raise RuntimeError("close result unknown: " + name)
+
+    def same_acl(self, handle, expected, object_type=1, expected_group=None, evidence_key=None):
+        owner, group, acl, sd = (c.c_void_p() for _ in range(4))
+        parts = 7 if expected_group is not None else 5
+        code = self.security(handle, object_type, parts, c.byref(owner),
+                             c.byref(group) if expected_group is not None else None,
+                             c.byref(acl), None, c.byref(sd))
+        observed = {"GetSecurityInfo_winerror": code}
+        if evidence_key is not None:
+            self.result[evidence_key] = observed
+        if code:
+            raise OSError(code, "GetSecurityInfo")
+        try:
+            bits, rev = w.WORD(), w.DWORD()
+            self.win(self.sd_control(sd, c.byref(bits), c.byref(rev)), "protected DACL query")
+            observed.update(owner_sid=self.ns["sid_text"](owner) if owner else None,
+                            primary_group_sid=self.ns["sid_text"](group) if group else None,
+                            protected=bool(bits.value & 0x1000), dacl_present=bool(acl))
+            require(acl, "DACL absent")
+            sizes = (w.DWORD * 3)()
+            self.win(self.core["aclinfo"](acl, c.byref(sizes), c.sizeof(sizes), 2), "DACL count")
+            observed.update(ace_count=sizes[0], acl_bytes_in_use=sizes[1])
+            require(1 <= sizes[0] <= 4 and sizes[1] <= 1024, "unexpected DACL size")
+            ace_data = b"".join(self.core["dacl_bytes"](acl))
+            observed["dacl_sha256"] = hash_bytes(ace_data)
+            if evidence_key is not None:
+                observed["raw_aces_hex"] = ace_data.hex()
+            require(observed["protected"] and observed["owner_sid"] == self.owner, "owner or protected descriptor drift")
+            require(observed["dacl_sha256"] == expected, "DACL bytes drift")
+            if expected_group is not None:
+                require(observed["primary_group_sid"] == expected_group, "primary group drift")
+            return observed
+        finally:
+            require(self.ns["free"](sd) is None, "release security descriptor")
+
+    def prepare(self, prepared, catalogue):
+        require(prepared["status"] == "CC02_EARLY_PREPARATION_VERIFIED", "prepared state drift")
+        owner_token = w.HANDLE()
+        self.win(self.ns["open_token"](self.ns["get_process"](), 8, c.byref(owner_token)), "query host owner token")
+        self.hold("owner_token", owner_token.value)
+        try:
+            require(self.ns["user_sid"](owner_token) == self.owner
+                    and w.DWORD.from_buffer_copy(self.ns["token_buffer"](owner_token, 20)).value == 0
+                    and w.DWORD.from_buffer_copy(self.ns["token_buffer"](owner_token, 29)).value == 0,
+                    "ordinary owner token drift")
+        finally:
+            self.close("owner_token")
+        key = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key + "\\" + self.profile["sid"], 0, winreg.KEY_READ) as mapping:
+            moniker, kind = winreg.QueryValueEx(mapping, "Moniker")
+        require(kind == winreg.REG_SZ and moniker.casefold() == self.profile["name"].casefold(), "retained profile absent")
+        require(self.exe == ROOT / "CC02_EARLY_PRE_WRITER_V1" / "runtime" / "python.exe", "runtime path drift")
+        for name, expected in self.roots.items():
+            path = Path(expected["path"])
+            require(all(not p.lstat().st_file_attributes & 0x400 for p in (path, *path.parents)),
+                    "Archive reparse drift")
+            with os.scandir(path) as entries:
+                observed = [row.name for _, row in zip(range(4), entries)]
+            wanted = {"staging", "published", "authority"} if name == "CC02_EARLY_ARCHIVE_V1" else set()
+            if name == "staging":
+                wanted = {Path(self.scope["previous_failed_fixture_preserved"]["path"]).name}
+            require(set(observed) == wanted and len(observed) == len(wanted), "Archive namespace drift")
+            h = self.hold(name, self.core["open_object"](path, True, 0x20080, 3))
+            require(file_id(self.core["identity"](h, path, True)) == expected["file_identity_48hex"],
+                    "Archive directory identity drift")
+            self.same_acl(h, expected["protected_dacl_digest"])
+        self.check_previous_fixture()
+        self.verify_runtime(prepared, catalogue)
+
+    def check_previous_fixture(self):
+        expected = self.scope["previous_failed_fixture_preserved"]
+        old = Path(expected["path"])
+        require(old.parent == self.stage.parent and old.name != self.stage.name, "old fixture path drift")
+        require(not old.lstat().st_file_attributes & 0x400, "old fixture reparse drift")
+        if "old_fixture" not in self.owned:
+            self.hold("old_fixture", self.core["open_object"](old, False, 0x20080, 1))
+        handle = self.owned["old_fixture"]
+        actual = self.core["identity"](handle, old, False)
+        require(file_id(actual) == file_id(expected) and actual["bytes"] == expected["bytes"] == 0
+                and actual["hardlinks"] == 1,
+                "old failed fixture identity or size drift")
+        self.same_acl(handle, expected["expected_protected_acl_sha256"])
+        self.result["preserved_previous_fixture"] = actual
+
+    def verify_runtime(self, prepared, catalogue):
+        runtime = self.exe.parent
+        files = {Path(row["identity"]["returned_final_path"]): row
+                 for row in prepared["ledger"]["created_files"]
+                 if Path(row["identity"]["returned_final_path"]).is_relative_to(runtime)}
+        dirs = {Path(row["identity"]["returned_final_path"]): row
+                for row in prepared["ledger"]["created_directories"]
+                if Path(row["identity"]["returned_final_path"]).is_relative_to(runtime)}
+        pins = {ROOT / "CC02_EARLY_PRE_WRITER_V1" / row["relative"]: row for row in catalogue["files"]
+                if Path(row["relative"]).parts[0] == "runtime"}
+        require(len(files) == 184 and len(dirs) <= 32 and set(pins) == set(files), "runtime inventory drift")
+        expected = {directory: set() for directory in dirs}
+        for path in (*files, *dirs):
+            if path != runtime:
+                expected[path.parent].add(path.name)
+        for path, row in dirs.items():
+            require(not path.lstat().st_file_attributes & 0x400, "runtime reparse component")
+            h = self.hold("runtime_directory", self.core["open_object"](path, True, 0x20080, 3))
+            try:
+                require(file_id(self.core["identity"](h, path, True)) == file_id(row["identity"]),
+                        "runtime directory identity drift")
+                self.same_acl(h, row["final_acl"]["aces_sha256"])
+                with os.scandir(path) as entries:
+                    seen = {entry.name for _, entry in zip(range(len(expected[path]) + 1), entries)}
+                require(seen == expected[path], "runtime directory has missing or extra entry")
+            finally:
+                self.close("runtime_directory")
+        for path, row in files.items():
+            name = "image" if path == self.exe else "runtime_file"
+            require(not path.lstat().st_file_attributes & 0x400, "runtime file reparse drift")
+            h = self.hold(name, self.core["open_object"](path, False, 0x80020080, 1))
+            try:
+                meta = self.core["identity"](h, path, False)
+                require(meta == row["identity"] and meta["hardlinks"] == 1
+                        and row["sha256"] == pins[path]["sha256"], "prepared file identity drift")
+                self.same_acl(h, row["final_acl"]["aces_sha256"])
+                size = meta["bytes"] + 1
+                self.result["runtime_reads"] += size
+                require(self.result["runtime_reads"] <= 10234341, "runtime read request budget")
+                self.read_exact(h, size, row["sha256"])
+            finally:
+                if name != "image":
+                    self.close(name)
+        require(self.result["runtime_reads"] == 10234341 and "image" in self.owned, "periodic runtime guard incomplete")
+
+    def read_exact(self, handle, requested, digest):
+        buf, size = c.create_string_buffer(requested), w.DWORD()
+        self.win(self.ns["read_file"](handle, buf, requested, c.byref(size), None), "read exact raw bytes")
+        data = buf.raw[:size.value]
+        require(size.value == requested - 1 and hash_bytes(data) == digest, "raw bytes or sentinel mismatch")
+        return data
+
+    def create_fixture(self):
+        require(not os.path.lexists(self.stage) and not os.path.lexists(self.seal), "fixture name occupied")
+        sd, acl = c.c_void_p(), c.c_void_p()
+        exists, defaulted = w.BOOL(), w.BOOL()
+        sa = self.ns["SecurityAttributes"]
+        self.win(self.api["parse_sd"](self.mutations["explicit_dacl_at_creation"], 1, c.byref(sd), None), "decode staging DACL")
+        try:
+            self.win(self.api["get_dacl"](sd, c.byref(exists), c.byref(acl), c.byref(defaulted))
+                     and exists and acl, "approved staging descriptor")
+            digest = hash_bytes(b"".join(self.core["dacl_bytes"](acl)))
+            descriptor = sa(c.sizeof(sa), sd, True)
+            handle = self.ns["open_file"](str(self.stage), 0x40000000, 3, c.byref(descriptor), 1, 0x00200000, None)
+            self.win(handle not in (None, 0, self.bad), "exclusive protected staging create")
+            self.result["created_files"] = 1
+            self.hold("writer", handle)
+            witness = self.hold("staging_metadata", self.api["reopen"](handle, 0x20080, 3, 0))
+            try:
+                meta = self.core["identity"](witness, self.stage, False)
+                require(meta["bytes"] == 0 and meta["hardlinks"] == 1, "new staging object shape")
+                self.same_acl(witness, digest)
+            finally:
+                self.close("staging_metadata")
+            self.result["staging_identity_at_create"] = meta
+            self.result["staging_acl_sha256"] = digest
+        finally:
+            require(self.ns["free"](sd) is None, "release source descriptor")
+
+    def pipe(self, name, child_reads):
+        read_end, write_end = w.HANDLE(), w.HANDLE()
+        sa = self.ns["SecurityAttributes"]
+        attrs = sa(c.sizeof(sa), None, True)
+        ok = self.api["make_pipe"](c.byref(read_end), c.byref(write_end), c.byref(attrs), 8192)
+        for key, handle in (("read", read_end.value), ("write", write_end.value)):
+            if handle:
+                self.hold(name + "_" + key, handle)
+        self.win(ok and read_end and write_end, "create private pipe " + name)
+        host_end = write_end if child_reads else read_end
+        self.win(self.api["handle_flags"](host_end, 1, 0), "clear inherited flag on host pipe end")
+        return read_end.value, write_end.value
+
+    def launch(self, program):
+        self.win(self.api["derive"](self.profile["name"], c.byref(self.sid)) == 0 and self.sid
+                 and self.ns["sid_text"](self.sid) == self.profile["sid"], "derive retained SID")
+        env = self.core["environment_block"]()
+        stdin_read, _ = self.pipe("stdin", True)
+        _, stdout_write = self.pipe("stdout", False)
+        _, stderr_write = self.pipe("stderr", False)
+        handles = (w.HANDLE * 4)(self.owned["writer"], stdin_read, stdout_write, stderr_write)
+        caps = self.ns["SecurityCapabilities"](self.sid, None, 0, 0)
+        size = c.c_size_t()
+        c.set_last_error(0)
+        require(not self.api["init"](None, 2, 0, c.byref(size)) and c.get_last_error() == 122
+                and 0 < size.value <= 65536, "attribute list size")
+        attrs = c.create_string_buffer(size.value)
+        self.win(self.api["init"](attrs, 2, 0, c.byref(size)), "init launch attributes")
+        self.attr = attrs
+        self.win(self.api["attribute"](attrs, 0, 0x20009, c.byref(caps), c.sizeof(caps), None, None), "assign actual profile")
+        self.win(self.api["attribute"](attrs, 0, 0x20002, handles, c.sizeof(handles), None, None), "four inherited handles")
+        info = self.ns["StartupInfoEx"]()
+        info.base.cb, info.base.flags = c.sizeof(info), 0x100
+        info.base.stdin, info.base.stdout, info.base.stderr = stdin_read, stdout_write, stderr_write
+        info.attribute_list = c.cast(attrs, c.c_void_p)
+        argv = self.scope["actual_child"]["argv"]["fixed_prefix"] + [program, str(self.owned["writer"]), str(self.stage)]
+        command = subprocess.list2cmdline(argv)
+        require(len(command.encode("utf-16le")) // 2 + 1 <= 32767, "command width")
+        self.result["child_argv"] = argv
+        self.result["inherited_handles"] = list(handles)
+        process_cfg = self.scope["create_time_process_descriptor"]
+        descriptor, acl = c.c_void_p(), c.c_void_p()
+        present, defaulted = w.BOOL(), w.BOOL()
+        self.win(self.api["parse_sd"](process_cfg["descriptor"], 1, c.byref(descriptor), None),
+                 "parse frozen process DACL")
+        try:
+            self.win(self.api["get_dacl"](descriptor, c.byref(present), c.byref(acl), c.byref(defaulted))
+                     and present and acl, "frozen process DACL absent")
+            acl_digest = hash_bytes(b"".join(self.core["dacl_bytes"](acl)))
+            self.same_memory_descriptor_shape(acl, process_cfg["expected_aces"])
+            sa = self.ns["SecurityAttributes"]
+            process_attributes = sa(c.sizeof(sa), descriptor, False)
+            self.cutoff = time.monotonic() + 30
+            self.result["child_calls"] = 1
+            ok = self.api["create"](str(self.exe), c.create_unicode_buffer(command), c.byref(process_attributes),
+                                    None, True, 0x08080404, c.cast(env, c.c_void_p), str(self.exe.parent),
+                                    c.byref(info), c.byref(self.pi))
+            error = c.get_last_error()
+            if not ok:
+                self.result["unexpected_process_outputs"] = bool(self.pi.process or self.pi.thread)
+                raise OSError(error, "CreateProcessW suspended with explicit DACL")
+            self.hold("process", self.pi.process)
+            self.hold("thread", self.pi.thread)
+        finally:
+            require(self.ns["free"](descriptor) is None, "release frozen process descriptor")
+        self.same_acl(self.pi.process, acl_digest, 6, process_cfg["primary_group_sid"], "actual_process_dacl")
+        birth = self.core["process_fingerprint"](self.pi.process, int(self.pi.pid))
+        self.result["child_identity"] = birth
+        require(Path(birth["path"]) == self.exe and self.ns["wait"](self.pi.process, 0) == WAIT_TIMEOUT,
+                "new suspended child identity or liveness")
+        token = w.HANDLE()
+        self.win(self.ns["open_token"](self.pi.process, 10, c.byref(token)), "read actual child token")
+        self.hold("child_token", token.value)
+        require(self.core["token_identity"](token) == self.expected_token, "wrong actual scoped-writer token")
+        self.result["actual_child_token"] = self.expected_token
+        self.inspect_access("suspended_process")
+        require(self.ns["wait"](self.pi.process, 0) == WAIT_TIMEOUT, "suspended process no longer live")
+        for name in ("writer", "stdin_read", "stdin_write", "stdout_write", "stderr_write"):
+            self.close(name)
+        self.result["host_writer_closed_before_resume"] = True
+        require(time.monotonic() < self.cutoff, "pre-resume deadline")
+        self.result["child_resumes"] = 1
+        require(self.ns["resume_thread"](self.pi.thread) == 1, "suspended count drift")
+        self.close("thread")
+
+    def same_memory_descriptor_shape(self, acl, expected):
+        aces = self.core["dacl_bytes"](acl)
+        actual = []
+        for index, item in enumerate(aces):
+            address = c.c_void_p()
+            self.win(self.core["getace"](acl, index, c.byref(address)), "verify source process ACE")
+            actual.append({"type": item[0], "flags": item[1],
+                           "mask": int.from_bytes(item[4:8], "little"),
+                           "sid": self.ns["sid_text"](address.value + 8)})
+        require(actual == expected, "parsed creation DACL differs from frozen masks")
+
+    def inspect_access(self, phase):
+        report = []
+        restored = []
+        error = []
+        token = self.owned["child_token"]
+
+        def inspect():
+            try:
+                self.win(self.ns["impersonate"](token), "enter actual scoped token")
+                try:
+                    effective = w.HANDLE()
+                    thread = self.api["current_thread"]()
+                    self.win(self.api["thread_token"](thread, 8, True, c.byref(effective)), "verify effective token")
+                    try:
+                        level = w.DWORD.from_buffer_copy(self.ns["token_buffer"](effective, 9)).value
+                        require(level in (2, 3) and self.core["token_identity"](effective) == self.expected_token,
+                                "impersonation level or token drift")
+                    finally:
+                        self.win(self.ns["close"](effective), "close effective token")
+                    if phase == "suspended_process":
+                        masks = self.scope["create_time_process_descriptor"]["required_restricted_denials"]
+                        for name, mask in masks.items():
+                            require(time.monotonic() < self.cutoff, "process access check deadline")
+                            c.set_last_error(0)
+                            handle = self.api["open_process"](mask, False, self.pi.pid)
+                            code = c.get_last_error() if not handle else 0
+                            report.append({"test": name, "mask": mask, "winerror": code})
+                            if handle:
+                                self.win(self.ns["close"](handle), "close process query handle")
+                    else:
+                        for mask in self.scope["post_exit"]["final_file_denied_access_masks"].values():
+                            require(time.monotonic() < self.cutoff, "final file access deadline")
+                            c.set_last_error(0)
+                            handle = self.ns["open_file"](str(self.seal), mask, 7, None, 3, 0x00200000, None)
+                            code = c.get_last_error() if handle in (None, 0, self.bad) else 0
+                            report.append({"mask": mask, "winerror": code})
+                            if code == 0:
+                                self.win(self.ns["close"](handle), "close access probe handle")
+                finally:
+                    self.win(self.ns["revert"](), "revert access verifier")
+                    unexpected = w.HANDLE()
+                    still = self.api["thread_token"](self.api["current_thread"](), 8, True, c.byref(unexpected))
+                    code = c.get_last_error()
+                    if still:
+                        self.win(self.ns["close"](unexpected), "close residual token")
+                    require(not still and code == 1008, "verifier token not restored")
+                    restored.append(phase)
+            except BaseException as exc:
+                error.append({"where": phase, "type": type(exc).__name__, "message": str(exc)})
+
+        monitor = threading.Thread(target=inspect, daemon=True, name="cc02-restricted-access")
+        self.monitor = monitor
+        monitor.start()
+        monitor.join(max(0, self.cutoff - time.monotonic()))
+        self.result[phase + "_actual_access"] = list(report)
+        self.result["token_reversions"].extend(restored)
+        self.errors.extend(error)
+        require(not monitor.is_alive() and restored == [phase] and not error,
+                "restricted verification incomplete")
+        required = len(self.scope["create_time_process_descriptor"]["required_restricted_denials"]) if phase == "suspended_process" else 8
+        require(len(report) == required
+                and all(row["winerror"] == 5 for row in report), "unexpected effective access result")
+
+    def drain(self, name):
+        handle = self.owned[name + "_read"]
+        pending = w.DWORD()
+        if not self.api["peek"](handle, None, 0, None, c.byref(pending), None):
+            code = c.get_last_error()
+            if code == ERROR_BROKEN_PIPE:
+                self.eof.add(name)
+                self.close(name + "_read")
+                return
+            raise OSError(code, "peek " + name)
+        if pending.value:
+            used = self.result["capture_requested"][name]
+            request = min(pending.value, MAX_STREAM + 1 - used)
+            require(request > 0, "capture request ceiling")
+            self.result["capture_requested"][name] += request
+            buf, count = c.create_string_buffer(request), w.DWORD()
+            self.win(self.ns["read_file"](handle, buf, request, c.byref(count), None), "read child stream")
+            require(0 < count.value <= request, "capture result incomplete")
+            self.capture[name].extend(buf.raw[:count.value])
+            require(len(self.capture[name]) <= MAX_STREAM, "capture exceeded raw stream boundary")
+
+    def collect(self):
+        for step in range(3001):
+            require(time.monotonic() < self.cutoff, "child observation deadline")
+            for name in ("stdout", "stderr"):
+                if name not in self.eof:
+                    self.drain(name)
+            if self.eof == {"stdout", "stderr"} and self.ns["wait"](self.pi.process, 0) == 0:
+                break
+            time.sleep(0.01)
+        else:
+            raise RuntimeError("child observation poll budget")
+        code = w.DWORD()
+        self.win(self.ns["exit_code"](self.pi.process, c.byref(code)), "read observed child exit")
+        self.result["exit"] = code.value
+        self.result["process_observation_finished"] = True
+        require(self.core["process_fingerprint"](self.pi.process, int(self.pi.pid)) == self.result["child_identity"],
+                "process identity drift")
+        expected = json.dumps({"kind": "OWNED_FIXTURE_WRITE_COMPLETED_AND_CLOSED", "pid": self.pi.pid,
+                               "length": 7, "sha256": hash_bytes(PAYLOAD)}).encode("ascii")
+        require(code.value == 37 and not self.capture["stderr"]
+                and bytes(self.capture["stdout"]) in (expected + b"\n", expected + b"\r\n"), "child acknowledgement mismatch")
+
+    def recheck_fixture(self, path):
+        handle = self.hold("fixture_read", self.core["open_object"](path, False, 0x80020080, 1))
+        try:
+            identity = self.core["identity"](handle, path, False)
+            require(file_id(identity) == file_id(self.result["staging_identity_at_create"])
+                    and identity["hardlinks"] == 1 and identity["bytes"] == 7, "fixture object changed")
+            self.same_acl(handle, self.result["staging_acl_sha256"])
+            self.result["synthetic_file_reads"] += 8
+            require(self.result["synthetic_file_reads"] <= 16, "fixture verification budget")
+            require(self.read_exact(handle, 8, hash_bytes(PAYLOAD)) == PAYLOAD, "fixture byte comparison")
+            return identity
+        finally:
+            self.close("fixture_read")
+
+    def publish(self):
+        require(self.result["process_observation_finished"] and self.eof == {"stdout", "stderr"}
+                and self.result["host_writer_closed_before_resume"], "write capability completion unknown")
+        self.result["staging_after_writer"] = self.recheck_fixture(self.stage)
+        require(time.monotonic() < self.cutoff and not os.path.lexists(self.seal), "publish gate")
+        self.result["move_calls"] = 1
+        self.win(self.api["move"](str(self.stage), str(self.seal), 8), "same-volume no-replace publication")
+        require(not os.path.lexists(self.stage), "old staging name still present")
+        self.result["directory_syncs"] = []
+        for directory in (self.stage.parent, self.seal.parent):
+            h = self.hold("sync", self.core["open_object"](directory, True, 0x40000080))
+            try:
+                require(file_id(self.core["identity"](h, directory, True)) == self.roots[directory.name]["file_identity_48hex"],
+                        "sync directory changed")
+                self.win(self.api["flush"](h), "sync " + directory.name)
+                self.result["directory_syncs"].append(directory.name)
+            finally:
+                self.close("sync")
+        self.result["published_after_sync"] = self.recheck_fixture(self.seal)
+        self.inspect_access("published_file")
+
+    def remove_fixture(self):
+        h = self.hold("fixture_delete", self.core["open_object"](self.seal, False, 0x30080, 1))
+        try:
+            meta = self.core["identity"](h, self.seal, False)
+            require(meta == self.result["published_after_sync"], "cleanup identity drift")
+            self.same_acl(h, self.result["staging_acl_sha256"])
+            deletion = c.c_ubyte(1)
+            self.result["cleanup_delete_calls"] = 1
+            self.win(self.api["mark_delete"](h, 4, c.byref(deletion), c.sizeof(deletion)), "request deletion of held fixture")
+        finally:
+            self.close("fixture_delete")
+        require(not os.path.lexists(self.stage) and not os.path.lexists(self.seal), "fixture cleanup unconfirmed")
+        self.result["fixture_removed"] = True
+
+    def finish(self):
+        deadline = time.monotonic() + 10
+        for name in ("writer", "stdin_read", "stdin_write", "stdout_write", "stderr_write"):
+            if name in self.owned:
+                try:
+                    self.close(name)
+                except RuntimeError:
+                    continue
+        if "process" in self.owned:
+            try:
+                state = self.ns["wait"](self.pi.process, 0)
+                if state == WAIT_TIMEOUT:
+                    self.result["termination_calls"] = 1
+                    self.win(self.ns["terminate"](self.pi.process, 254), "terminate owned diagnostic")
+                    remaining_ms = min(10000, max(0, int((deadline - time.monotonic()) * 1000)))
+                    state = self.ns["wait"](self.pi.process, remaining_ms)
+                require(state == 0, "owned child exit unknown")
+                code = w.DWORD()
+                self.win(self.ns["exit_code"](self.pi.process, c.byref(code)), "read final process state")
+                self.result["process_observation_finished"] = True
+                self.result["cleanup_observed_exit"] = code.value
+            except BaseException as exc:
+                self.errors.append({"where": "owned_process", "type": type(exc).__name__, "message": str(exc)})
+            if self.eof != {"stdout", "stderr"}:
+                try:
+                    for _ in range(1001):
+                        require(time.monotonic() < deadline, "cleanup stream liveness deadline")
+                        for name in ("stdout", "stderr"):
+                            if name + "_read" in self.owned:
+                                self.drain(name)
+                        if self.eof == {"stdout", "stderr"}:
+                            break
+                        time.sleep(0.01)
+                    else:
+                        raise RuntimeError("cleanup stream poll budget")
+                except BaseException as exc:
+                    self.errors.append({"where": "cleanup_stream", "type": type(exc).__name__, "message": str(exc)})
+        self.result["verifier_joined"] = self.monitor is None or not self.monitor.is_alive()
+        for name in tuple(self.owned):
+            if name in ("child_token", "process") and not self.result["verifier_joined"]:
+                continue
+            try:
+                self.close(name)
+            except RuntimeError:
+                pass
+        if self.attr is not None:
+            self.api["delete_attr"](self.attr)
+        if self.sid and self.api["free_sid"](self.sid):
+            self.errors.append({"where": "diagnostic_sid", "message": "SID release unknown"})
+        self.result["host_handles_peak"] = self.live_max
+        self.result["ownership_closed"] = (not self.owned and not self.result.get("unexpected_process_outputs")
+                                           and not any("close_unknown" in row for row in self.errors))
+
+    def run(self, prepared, catalogue, program, host, exec_src, build):
+        receipt_path = ROOT / host["receipt_name"]
+        require(not os.path.lexists(receipt_path), "single-use receipt slot already exists")
+        passed = False
+        journal = sha256()
+        with receipt_path.open("xb", buffering=0) as receipt:
+            journal.update(write_frame(receipt, "APPROVED_SCOPE_INTENT", {
+                "approval_item": APPROVAL_ITEM, "scope_sha256": SCOPE_HASH, "active_lock_sha256": ACTIVE_LOCK,
+                "runtime_build": build, "host": pin(Path(__file__), exec_src), "started_at": now(),
+                "owner_sid": self.owner, "approved_usage": "single synthetic fixture",
+                "approval_answer": host["approval_answer"],
+                "owner_confirmation_item": OWNER_CONFIRMATION_ITEM,
+                "owner_confirmation_answer": host["owner_confirmation_answer"],
+            }, 4096))
+            try:
+                self.prepare(prepared, catalogue)
+                self.create_fixture()
+                self.launch(program)
+                self.collect()
+                self.publish()
+                self.check_previous_fixture()
+                journal.update(write_frame(receipt, "QUALIFIED_BEFORE_CLEANUP", {**self.result, "recorded_at": now(),
+                            "raw_stdout_hex": self.capture["stdout"].hex(), "raw_stderr_hex": self.capture["stderr"].hex()}, 16384))
+                self.remove_fixture()
+                passed = True
+            except BaseException as exc:
+                self.errors.append({"where": "qualification", "type": type(exc).__name__, "message": str(exc)})
+            finally:
+                self.finish()
+                passed = passed and self.result["ownership_closed"] and self.result["verifier_joined"] and not self.errors
+                self.result.update(status="CC02_ONE_SCOPED_WRITER_VERIFIED" if passed else "CC02_SCOPED_WRITER_STOPPED",
+                                   raw_stdout_hex=self.capture["stdout"].hex(), raw_stderr_hex=self.capture["stderr"].hex(),
+                                   eof=sorted(self.eof), capture_complete=self.eof=={"stdout", "stderr"}
+                                   and all(len(chunk)<=MAX_STREAM for chunk in self.capture.values()),
+                                   errors=self.errors, finished_at=now())
+                journal.update(write_frame(receipt, "FINAL_STATUS", self.result, 45056))
+        raw = checked_bytes(receipt_path, MAX_RECEIPT)
+        require(hash_bytes(raw) == journal.hexdigest()
+                and json.loads(raw.splitlines()[-1]) == {"record": "FINAL_STATUS", "value": self.result}, "receipt readback drift")
+        print(json.dumps({"status": self.result["status"], "receipt": pin(receipt_path, raw),
+                          "child_calls": self.result["child_calls"], "exit": self.result.get("exit")}, ensure_ascii=True))
+        raise SystemExit(0 if passed else 1)
+
+if __name__ == "__main__":
+    main()

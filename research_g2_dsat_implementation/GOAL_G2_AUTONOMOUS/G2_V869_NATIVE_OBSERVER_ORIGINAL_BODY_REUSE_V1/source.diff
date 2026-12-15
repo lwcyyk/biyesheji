@@ -1,0 +1,97 @@
+--- management_host.positive_candidate_v860.py
++++ management_host.positive_candidate_v869.py
+@@ -181,17 +181,21 @@
+     identity=persist_manager_file(path,raw,report_identity=True)
+     return {'path':str(path),'identity':identity['identity'],'bytes':len(raw),'sha256':sha256(raw).hexdigest()}
+ 
+-def pin_source(stack,ref,*,require_unique_link=False):
++SOURCE_READ_CHUNK = 65536
++
++
++def pin_source(stack,ref,*,require_unique_link=False,keep_body=False):
+     path=Path(ref['path']);handle=stack.enter_context(api.open(path,0x80020080,share=1))
+     before=api.identity(handle,path,require_unique_link=require_unique_link)
+     require(before['identity']==ref['identity'] and before['bytes']==ref['bytes'],'MANAGEMENT_SOURCE_ID')
++    require(not keep_body or 0 < before['bytes'] <= SOURCE_READ_CHUNK, 'MANAGEMENT_OBSERVER_BODY_WIDTH')
+     digest=sha256();left=before['bytes']
+     while left:
+-        count=min(left,65536);body=api.read(handle,count)
++        count=min(left,SOURCE_READ_CHUNK);body=api.read(handle,count)
+         require(len(body)==count,'MANAGEMENT_SOURCE_SHORT');digest.update(body);left-=count
+     require(not api.read(handle,1) and digest.hexdigest()==ref['sha256'],'MANAGEMENT_SOURCE_SHA')
+     api.source_end_identity(handle,before)
+-    return handle,before
++    return handle, before, body if keep_body else None
+ 
+ def recheck(sources,parents):
+     for handle,row in sources:api.source_end_identity(handle,row)
+@@ -239,8 +243,14 @@
+             'MANAGEMENT_CODEC_ACTUAL_AUTHORITY')
+ 
+ 
+-def pin_runtime_sources(held, ordinary, plan):
++def pin_runtime_sources(held, ordinary, plan, observer):
+     codec_guards = codec_authority(plan)
++    observer_path = os.path.normcase(observer['path'])
++    observer_guard = codec_guards.get(observer_path)
++    require(observer_guard is not None and observer_guard.get('role') == 'Observer'
++            and all(observer_guard[key] == observer[key] for key in ('identity', 'bytes', 'sha256')),
++            'MANAGEMENT_OBSERVER_RUNTIME_BINDING')
++    observer_body = None
+     source_rows = []
+     parents = {}
+     codec_rows = []
+@@ -250,12 +260,17 @@
+         parents[canonical] = (handle, parent, api.identity(handle, parent, directory=True))
+     for source in plan['runtime_sources']:
+         path = Path(source['path'])
+-        codec = codec_guards.get(os.path.normcase(str(path)))
+-        handle, identity = pin_source(held, source, require_unique_link=codec is not None)
++        canonical = os.path.normcase(str(path))
++        codec = codec_guards.get(canonical)
++        is_observer = canonical == observer_path
++        handle, identity, body = pin_source(
++            held, source, require_unique_link=codec is not None, keep_body=is_observer)
+         source_rows.append((handle, identity))
+         if codec is not None:
+             require_codec_descriptor(handle, codec, ordinary)
+             codec_rows.append((handle, codec))
++        if is_observer:
++            observer_body = body
+         for parent in path.parents:
+             canonical = os.path.normcase(str(parent))
+             if canonical in parents:
+@@ -268,7 +283,8 @@
+                 require(descriptor['owner'] in SD_OWNERS and not maximum & 0xD0156,
+                         'MANAGEMENT_RUNTIME_DIRECTORY_AUTHORITY')
+     require(len(source_rows) == plan['runtime_source_count'] and len(codec_rows) == 8, 'MANAGEMENT_FULL_SOURCE_SET')
+-    return source_rows, list(parents.values()), codec_rows
++    require(observer_body is not None, 'MANAGEMENT_OBSERVER_BODY_MISSING')
++    return source_rows, list(parents.values()), codec_rows, observer_body
+ 
+ 
+ def recheck_runtime_sources(source_rows, parent_rows, codec_rows, ordinary):
+@@ -654,7 +670,10 @@
+         require_bootstrap_source_path(INPUTS,INPUT_BYTES)
+         driver_ref=plan['driver']
+         require_bootstrap_source_path(Path(driver_ref['path']),driver_ref['bytes'])
+-        source_rows, parent_rows, codec_rows = pin_runtime_sources(held,ordinary,plan)
++        observer_rows = [row for row in plan['observer_source_records'] if row['role'] == 'Observer']
++        require(len(observer_rows) == 1, 'MANAGEMENT_SINGLE_OBSERVER_SOURCE_REQUIRED')
++        obs_ref = observer_rows[0]
++        source_rows, parent_rows, codec_rows, obs_raw = pin_runtime_sources(held, ordinary, plan, obs_ref)
+         boot_originals,boot_facts,driver=pin_bootstrap_inputs(held,ordinary)
+         formal=plan['native_positive']
+         verify_original_authority(authority_original,authority_pipe,formal['authority_birth'])
+@@ -712,10 +731,9 @@
+         pipes.extend((stdout_reader,stdout_writer,stderr_reader,stderr_writer))
+         launch_copies=[stdin,stdout_writer,stderr_writer,ack_reader]
+         # Code module for bounded concurrent events only, not a run entry.
+-        obs_ref=next(row for row in plan['observer_source_records'] if row['role']=='Observer')
+-        obs_raw=exact(Path(obs_ref['path']),obs_ref['bytes'],obs_ref['sha256'])
+         obs=types.ModuleType('_v577_management_events');obs.__file__=obs_ref['path'];sys.modules[obs.__name__]=obs
+         exec(compile(obs_raw,obs_ref['path'],'exec'),obs.__dict__)
++        del obs_raw
+         captures=[obs.EventCapture(api,stdout_reader,32768,events=True),obs.EventCapture(api,stderr_reader,8192)]
+         notice=record(DIRECTORY/'management.create.intent.json',{'schema':'g2-v577-private-observer-intent/1',
+             'frame':bootstrap_ref,'maximum_starts':1,'automatic_retries':0,'formal_native_starts':0})

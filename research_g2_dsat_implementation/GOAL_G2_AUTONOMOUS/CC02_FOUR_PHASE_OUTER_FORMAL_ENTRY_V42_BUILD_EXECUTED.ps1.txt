@@ -1,0 +1,81 @@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function Load([string]$leaf){Get-Content -LiteralPath (Join-Path $root $leaf) -Raw|ConvertFrom-Json -AsHashtable}
+function Write-New([string]$leaf,[byte[]]$b){
+    $f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($b);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Read-Text([string]$leaf){[IO.File]::ReadAllText((Join-Path $root $leaf),$utf8)}
+function Sha([byte[]]$raw){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant()}
+$actual=Load 'CC02_FOUR_PHASE_SUPERVISOR_HOSTED_RUNNER_BUILD_V1.json'
+$gate=Load 'CC02_FOUR_PHASE_SUPERVISOR_HOSTED_RUNNER_BINDING_ACTUAL_V1.json'
+$runner=Load 'CC02_FOUR_PHASE_HOSTED_RUNNER_FIXED_ENTRY_BUILD_V1.json'
+$past=Load 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_BUILD_V1.json'
+$oldInner=Load 'CC02_FOUR_PHASE_PROTECTED_WORK_CLOSE_CANDIDATE_ACTUAL_V1.json'
+if(!$gate.parsedByActualManagedHost -or $gate.buildSha -cne $actual.buildSha -or
+    (Get-FileHash -LiteralPath $actual.source).Hash.ToLowerInvariant() -cne $actual.sourceSha){throw 'No V42 observed pair binding'}
+$inner=Read-Text $actual.source
+foreach($fn in @('CheckGuard','CheckScopeSources')){
+    $original='    static void '+$fn+'(JsonElement scope)'
+    if(!$inner.Contains($original)){throw 'Scoped reused source access'}
+    $inner=$inner.Replace($original,$original.Replace('    static','    internal static'))
+}
+$import='CC02_FOUR_PHASE_OUTER_SUPERVISOR_GATE_IMPORT_V2.cs.txt'
+Write-New $import ($utf8.GetBytes($inner))
+$physical=Read-Text 'CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V1.cs.txt'
+$bind=Load 'CC02_FOUR_PHASE_V28_RUNNER_SOURCE_BINDING_ACTUAL_V1.json'
+$replace=[ordered]@{
+    'CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V11.ps1'=$bind.probe
+    '54892,"c398e8f55b114a0c44d407b91808b4232959ec62629b93be389a4878ca96c1ba"'=([string]$bind.probeBytes+',"'+$bind.probeSha+'"')
+    'b15eeaec8deaec5ebdea2300000048000000000000000000'=$bind.probeFileId
+    'CC02_FOUR_PHASE_PROTECTED_WORK_CLOSE_CANDIDATE_V1.dll'=$actual.build
+    $oldInner.candidateSha=$actual.buildSha
+    'CC02_SYNTHETIC_SLOT_RUNNER_V27.ps1'=$bind.source
+    '23797,"5c0d7dec513dfa1dc1751b2e70c05ba5c9a94767264963fed9f56cf156607af4"'=([string]$bind.bytes+',"'+$bind.sha256+'"')
+}
+foreach($kv in $replace.GetEnumerator()){
+    if(([regex]::Matches($physical,[regex]::Escape($kv.Key))).Count -ne 1){throw ('Exact physical source transition '+$kv.Key)}
+    $physical=$physical.Replace($kv.Key,$kv.Value)
+}
+$extra=@(foreach($idx in @(1,2)){
+    $asset=$runner.artifacts[$idx]
+    '        InWorkspace("hostedDependency'+$idx+'","'+$asset.leaf+'",'+$asset.bytes+',"'+$asset.sha256+'"),'
+})
+$point='        new Pin("probe",ProbePath,'
+if(!$physical.Contains($point)){throw 'Frozen physical source boundary'}
+$physical=$physical.Replace($point,(($extra -join [char]10)+[char]10+$point))
+$physicalName='CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V2.cs.txt'
+Write-New $physicalName ($utf8.GetBytes($physical))
+$outer=(Read-Text 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V1.cs.txt').
+    Replace($oldInner.candidate,$actual.build).Replace($oldInner.candidateMvid,$actual.buildMvid)
+$outerLeaf='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V2.cs.txt'
+Write-New $outerLeaf ($utf8.GetBytes($outer))
+$base=Read-Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$i=$base.IndexOf('$runtime=');$j=$base.IndexOf('$test=Build ')
+if($i -lt 0 -or $j -le $i){throw 'Outer compiler boundary'}
+$compiler=$base.Substring($i,$j-$i).Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication').
+    Replace('WithDeterministic($true)','WithDeterministic($true).WithMainTypeName("CC02OuterFormalEntryV1")')
+. ([scriptblock]::Create($compiler))
+$updated=@(foreach($p in $past.linkedSources){
+    $p.Replace('CC02_FOUR_PHASE_OUTER_SUPERVISOR_GATE_IMPORT_V1.cs.txt',$import).
+        Replace('CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V1.cs.txt',$physicalName).
+        Replace('CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V1.cs.txt',$outerLeaf)
+})
+$receiver=[regex]::Match((Read-Text 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+$parts=@($receiver)+@(foreach($leaf in $updated){if($leaf -ne 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1'){Read-Text $leaf}})
+if(!$receiver){throw 'Frozen receiver unwrapped'}
+$bits=Build 'CC02FourPhaseOuterFormalEntryCandidateV2' $parts
+$asm=[Reflection.Assembly]::Load($bits)
+if($asm.EntryPoint.DeclaringType.Name -cne 'CC02OuterFormalEntryV1'){throw 'Updated outer CLR entry'}
+$artifact='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V2.dll'
+Write-New $artifact $bits
+$b=[ordered]@{schema='cc02-outer-formal-entry-v42-build-v1';recordedAt=(Get-Date).ToString('o');
+    build=$artifact;bytes=$bits.Length;sha256=Sha $bits;mvid=$asm.ManifestModule.ModuleVersionId.ToString('D');
+    expectedSupervisorSha=$actual.buildSha;expectedSupervisorMvid=$actual.buildMvid;physicalProbeFileId=$bind.probeFileId;
+    hostedLoadPins=@($runner.artifacts[1],$runner.artifacts[2]);hostedExePinOwner='Supervisor V42';linkedSources=$updated;
+    formalEntryInvocations=0;formalStarts=0;protectedWrites=0;credentialReads=0;jointAdmission='INCOMPLETE'}
+Write-New 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V42_BUILD_V1.json' ($utf8.GetBytes(($b|ConvertTo-Json -Depth 12 -Compress)+[char]10))
+$b|ConvertTo-Json -Depth 12 -Compress

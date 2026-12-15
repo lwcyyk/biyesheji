@@ -1,0 +1,76 @@
+
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+function ReadText($leaf){[IO.File]::ReadAllText((Join-Path $root $leaf),$utf8)}
+function Sha([byte[]]$bytes){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()}
+function Write-New([string]$leaf,[byte[]]$bytes){
+    $f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($bytes);$f.Flush($true)}finally{$f.Dispose()}
+}
+$sourceManifest='CC02_FOUR_PHASE_R5_PUBLIC_CORECLR_TPA_V1.txt'
+[byte[]]$tpa=[IO.File]::ReadAllBytes((Join-Path $root $sourceManifest))
+$manifestSha='f205d8d8704d17bba78a91003b8dcdf6e35fa5162d7c32eed3a1807086e46ee8'
+if($tpa.Length -ne 46683 -or (Sha $tpa) -cne $manifestSha){throw 'Frozen TPA exact bytes'}
+$assemblyPaths=$utf8.GetString($tpa).Split([IO.Path]::PathSeparator)
+if($assemblyPaths.Count -ne 279 -or @($tpa|Where-Object {$_ -gt 127 -or $_ -eq 0}).Count){throw 'Exact ASCII TPA scope'}
+$old=ReadText 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$i=$old.IndexOf('$runtime=');$j=$old.IndexOf('$test=Build ')
+if($i -lt 0 -or $j -le $i){throw 'Managed build boundary'}
+$compiler=$old.Substring($i,$j-$i).Replace("[IO.Directory]::EnumerateFiles(`$runtime,'*.dll')",'$assemblyPaths').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([scriptblock]::Create($compiler))
+$managedSource=(ReadText 'CC02_FOUR_PHASE_HOSTED_RUNNER_FIXED_ENTRY_V1.cs').
+    Replace('CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V1.exe','CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V2.exe')
+$managedSrc='CC02_FOUR_PHASE_HOSTED_RUNNER_FIXED_ENTRY_V2.cs'
+$managedDll='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V2.dll'
+Write-New $managedSrc ($utf8.GetBytes($managedSource))
+$payload=Build 'CC02HostedRunnerEntryV2' @($managedSource)
+Write-New $managedDll $payload
+
+$native=ReadText 'CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_CNG_V2.cpp'
+$first=$native.IndexOf('static const wchar_t Manifest[]=')
+$last=$native.IndexOf('static const wchar_t Managed[]=', $first)
+if($first -lt 0 -or $last -le $first){throw 'Exact V42 separate path'}
+$embedded=[Collections.Generic.List[string]]::new()
+for($i=0;$i -lt $assemblyPaths.Length;$i++){
+    $item=$assemblyPaths[$i]
+    if($i -lt $assemblyPaths.Length-1){$item+=';'}
+    $embedded.Add('    "'+$item.Replace('\','\\').Replace('"','\"')+'"')
+}
+$declaration="static constexpr char EmbeddedTpa[] =`n"+($embedded -join "`n")+";`n"+
+    'static_assert(sizeof(EmbeddedTpa)==46684,"Exact embedded original TPA bytes");'+"`n"
+$native=($native.Substring(0,$first)+$declaration+$native.Substring($last)).
+    Replace('#include <string>',"#include <string>`n#include <string_view>").
+    Replace('CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V1.dll',$managedDll).
+    Replace('35328,"417c3e434adc6c6c76494ae1fe2445888beaefaf7f591fef1dda59b1dbd6b368"',([string]$payload.Length+',"'+(Sha $payload)+'"')).
+    Replace('local_manifest(const std::string& list','local_manifest(std::string_view list').
+    Replace('std::string item=list.substr','std::string_view item=list.substr').
+    Replace('const std::string leaf=item.substr','const std::string_view leaf=item.substr').
+    Replace('ReadLease tpa,managed;','ReadLease managed;').
+    Replace('std::string list,managedBytes;','std::string managedBytes;').
+    Replace('if(!pinned_bytes(Manifest,46683,"f205d8d8704d17bba78a91003b8dcdf6e35fa5162d7c32eed3a1807086e46ee8",tpa,list)||!local_manifest(list,root))return 3;',
+        'if(!local_manifest(std::string_view(EmbeddedTpa,sizeof(EmbeddedTpa)-1),root))return 3;').
+    Replace('{list.c_str(),root.c_str(),root.c_str()}','{EmbeddedTpa,root.c_str(),root.c_str()}')
+if($native.Contains('pinned_bytes(Manifest') -or $native.Contains('std::string list,managedBytes;')){throw 'TPA runtime open still reachable'}
+$cpp='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_EMBEDDED_TPA_V3.cpp'
+$exe='CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V2.exe'
+Write-New $cpp ($utf8.GetBytes($native))
+if(Test-Path -LiteralPath $exe){throw 'Fixed executable output exists'}
+& 'C:\Strawberry\c\bin\g++.exe' '-std=c++17' '-Wall' '-Wextra' '-Wno-cast-function-type' '-Os' '-municode' '-static-libgcc' '-static-libstdc++' '-o' $exe $cpp '-lbcrypt'
+if($LASTEXITCODE -ne 0){throw 'Runtime embed compiler'}
+[byte[]]$raw=[IO.File]::ReadAllBytes((Join-Path $root $exe))
+$text=[Text.Encoding]::Latin1.GetString($raw)
+$needle=[Text.Encoding]::Latin1.GetString($tpa)
+$at=$text.IndexOf($needle,[StringComparison]::Ordinal)
+if($at -lt 0 -or $text.IndexOf($needle,$at+1,[StringComparison]::Ordinal) -ge 0 -or
+    $raw[$at+$tpa.Length] -ne 0 -or $text.Contains($sourceManifest,[StringComparison]::Ordinal)){
+    throw 'Runtime executable TPA raw-byte binding'
+}
+$row=[ordered]@{schema='cc02-hosted-embedded-tpa-build-v1';recordedAt=(Get-Date).ToString('o');
+    exe=$exe;exeBytes=$raw.Length;exeSha=Sha $raw;dll=$managedDll;dllBytes=$payload.Length;dllSha=Sha $payload;
+    sources=@($cpp,$managedSrc);embeddedTpaBytes=$tpa.Length;embeddedTpaSha=$manifestSha;embeddedTpaOffset=$at;
+    embeddedRawMatches=$true;embeddedPathEntries=$assemblyPaths.Count;runtimeManifestLeafInExe=$false;
+    candidateOnly=$true;formalStarts=0;protectedWrites=0;credentialReads=0;formalDependencyAdmission='INCOMPLETE'}
+Write-New 'CC02_FOUR_PHASE_HOSTED_RUNNER_EMBEDDED_TPA_BUILD_V1.json' ($utf8.GetBytes(($row|ConvertTo-Json -Depth 10 -Compress)+[char]10))
+$row|ConvertTo-Json -Depth 10 -Compress

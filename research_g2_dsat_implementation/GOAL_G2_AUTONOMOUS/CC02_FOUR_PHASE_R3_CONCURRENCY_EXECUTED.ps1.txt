@@ -1,0 +1,112 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$read={param($n) [IO.File]::ReadAllText((Join-Path $root $n),$utf8)}
+$prior=& $read 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$start=$prior.IndexOf('$runtime=')
+$end=$prior.IndexOf('$test=Build ')
+if($start -lt 0 -or $end -le $start){throw 'R3_COMPILER_BOUNDARY'}
+. ([scriptblock]::Create($prior.Substring($start,$end-$start).Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(')))
+$receiver=[regex]::Match((& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V18.ps1'),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$receiver){throw 'R3_RECEIVER_SOURCE'}
+$names=@('CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V30.cs','CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V31.cs',
+    'CC02_FOUR_PHASE_ARMED_SOURCE_ENVELOPE_V5.cs.txt','CC02_FOUR_PHASE_JOINT_ADMISSION_V1.cs.txt',
+    'CC02_FOUR_PHASE_OUTER_MASTER_TRANSFER_V4.cs.txt','CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V5.cs.txt',
+    'CC02_FOUR_PHASE_OUTER_ADMISSION_WIRE_V3.cs.txt','CC02_FOUR_PHASE_OUTER_ARM_CUSTODY_V3.cs.txt',
+    'CC02_FOUR_PHASE_PROTECTED_MASTER_PROVIDER_V1.cs.txt')
+$pieces=@($receiver)+@(foreach($name in $names){& $read $name})
+# The released candidate has only the successor entry. The fixture links both guards to compare identical inputs.
+$fixtureBytes=Build 'CC02FourPhaseR3ConcurrencyFixtureV1' $pieces
+$fixture=[Reflection.Assembly]::Load($fixtureBytes)
+$flags=[Reflection.BindingFlags]'NonPublic,Static'
+$original=$fixture.GetType('CC02FourPhaseEntryV30',$true).GetMethod('CheckGuard',$flags)
+$revised=$fixture.GetType('CC02FourPhaseEntryV31',$true).GetMethod('CheckGuard',$flags)
+$join=$fixture.GetType('CC02FourPhaseJointAdmissionV1',$true).GetMethod('Require',$flags)
+$decisionPath=Join-Path $root 'CC02_FOUR_PHASE_R3_CONCURRENCY_DECISION_V1.json'
+$decision=Get-Content -Raw -Encoding UTF8 -LiteralPath $decisionPath|ConvertFrom-Json -AsHashtable
+$decisionHash=(Get-FileHash -LiteralPath $decisionPath -Algorithm SHA256).Hash.ToLowerInvariant()
+function Need([bool]$valid,[string]$reason){if(!$valid){throw $reason}}
+function Scope([int]$n,[string]$id=$decision.evidenceId,[string]$tag=$decisionHash,[string]$mode='run'){
+    $budget=[ordered]@{workCalls=896;workRead=3670016;tailCalls=128;tailRead=524288;peakProcesses=$n
+        peakHandles=48;namedBufferBytes=262144;workWrite=393216;tailWrite=131072;persistBytes=524288
+        peakWorkingSet=268435456;peakPrivateCommit=268435456;combinedProofComplete=$true}
+    if($tag){$budget.r3ConcurrencyDecisionSha256=$tag}
+    [ordered]@{mode=$mode;evidenceId=$id;budget=$budget;jointAdmissionSha256=('a'*64)}
+}
+function Guard([string]$name,$method,$scope,[bool]$allow){
+    $doc=[Text.Json.JsonDocument]::Parse([string]($scope|ConvertTo-Json -Depth 12 -Compress))
+    $failure=''
+    try{$null=$method.Invoke($null,[object[]]@($doc.RootElement))}
+    catch{$failure=$_.Exception.GetBaseException().Message}
+    finally{$doc.Dispose()}
+    Need ($(if($allow){$failure -ceq ''}else{$failure -ceq 'COMBINED_EXECUTION_GATE'})) "R3_GUARD_$name $failure"
+    [ordered]@{mode=$name;peakProcesses=$scope.budget.peakProcesses;accepted=$allow;issue=$failure}
+}
+$wrong=('e'*64)
+$tooMuch=Scope 4;$tooMuch.budget.peakWorkingSet=268435457
+$commit=Scope 4;$commit.budget.peakPrivateCommit=268435457
+$handles=Scope 4;$handles.budget.peakHandles=49
+$incomplete=Scope 4;$incomplete.budget.combinedProofComplete=$false
+$rows=@(
+    (Guard 'v30-four' $original (Scope 4) $false)
+    (Guard 'v31-bound-four' $revised (Scope 4) $true)
+    (Guard 'v31-bound-five' $revised (Scope 5) $false)
+    (Guard 'v31-legacy-three' $revised (Scope 3 ('b'*32) '') $true)
+    (Guard 'v31-wrong-evidence-id' $revised (Scope 4 ('b'*32)) $false)
+    (Guard 'v31-wrong-decision' $revised (Scope 4 $decision.evidenceId $wrong) $false)
+    (Guard 'v31-missing-decision' $revised (Scope 4 $decision.evidenceId '') $false)
+    (Guard 'v31-preflight-mode' $revised (Scope 4 $decision.evidenceId $decisionHash 'preflight') $false)
+    (Guard 'v31-four-exceeds-working-set' $revised $tooMuch $false)
+    (Guard 'v31-four-exceeds-private-commit' $revised $commit $false)
+    (Guard 'v31-four-exceeds-handles' $revised $handles $false)
+    (Guard 'v31-incomplete-joint' $revised $incomplete $false)
+)
+function Verify-Join([string]$mode,[string]$expected){
+    $scope=Scope 4
+    $mvid=$fixture.ManifestModule.ModuleVersionId
+    $scope.runnerSha=('a'*64);$scope.probeSha=('b'*64);$scope.probeFileId=('c'*48)
+    $scope.probePublicationDaclSha256=('d'*64);$scope.desktopCreated='1';$scope.desktopPid=7
+    $scope.supervisorBuildMvid=$mvid.ToString('D')
+    $binding=[ordered]@{supervisorPid=8;supervisorCreated='2';desktopPid=7}
+    foreach($k in @('evidenceId','runnerSha','probeSha','probeFileId','probePublicationDaclSha256','desktopCreated','supervisorBuildMvid')){
+        $binding[$k]=$scope[$k]
+    }
+    $budget=([string]($scope.budget|ConvertTo-Json -Compress))|ConvertFrom-Json -AsHashtable
+    if($mode -eq 'changed-unsigned-budget'){$budget.r3ConcurrencyDecisionSha256=('f'*64)}
+    $evidence=[ordered]@{}
+    for($i=1;$i -le 8;$i++){$evidence["R$i"]=[ordered]@{state='VERIFIED';sha256=('e'*64)}}
+    if($mode -eq 'r5-not-proven'){$evidence.R5.state='UNKNOWN'}
+    $proof=[ordered]@{schema='cc02-four-phase-joint-admission-v1';binding=$binding;budget=$budget;evidence=$evidence}
+    $bytes=$utf8.GetBytes(($proof|ConvertTo-Json -Depth 12 -Compress))
+    $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    $scope.jointAdmissionSha256=$hash
+    $doc=[Text.Json.JsonDocument]::Parse([string]($scope|ConvertTo-Json -Depth 12 -Compress))
+    $failure=''
+    try{$null=$join.Invoke($null,[object[]]@($doc.RootElement,([byte[]]$bytes),$hash,$mvid))}
+    catch{$failure=$_.Exception.GetBaseException().Message}
+    finally{$doc.Dispose()}
+    Need ($failure -ceq $expected) "R3_JOINT_$mode $failure"
+    [ordered]@{mode=$mode;accepted=($failure -eq '');issue=$failure}
+}
+$joint=@(
+    (Verify-Join 'exact-public-proof' '')
+    (Verify-Join 'changed-unsigned-budget' 'JOINT_BUDGET_BINDING')
+    (Verify-Join 'r5-not-proven' 'JOINT_EVIDENCE_INCOMPLETE')
+)
+$released=@($receiver)+@(foreach($name in $names[1..($names.Count-1)]){& $read $name})
+$bits=Build 'CC02FourPhaseR3ConcurrencyCandidateV1' $released
+$assembly=[Reflection.Assembly]::Load($bits)
+Need ($null -eq $assembly.EntryPoint) 'R3_CANDIDATE_ENTRY_POINT_UNEXPECTED'
+function New-Evidence([string]$leaf,[byte[]]$raw){
+    $f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+    try{$f.Write($raw);$f.Flush($true)}finally{$f.Dispose()}
+}
+$evidence=[ordered]@{guardRows=$rows;jointRows=$joint;decisionSha256=$decisionHash;scopeEvidenceId=$decision.evidenceId;
+    testUsesMemoryOnlyProofs=$true;candidateBytes=$bits.Length
+    candidateSha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bits)).ToLowerInvariant()
+    candidateMvid=$assembly.ManifestModule.ModuleVersionId.ToString('D');candidateEntryPoint=$false
+    actualFourPhaseStarts=0;actualCredentialReads=0;protectedWrites=0}
+$json=$evidence|ConvertTo-Json -Depth 10 -Compress
+New-Evidence 'CC02_FOUR_PHASE_R3_CONCURRENCY_CANDIDATE_V1.dll' $bits
+New-Evidence 'CC02_FOUR_PHASE_R3_CONCURRENCY_ACTUAL_V1.json' ($utf8.GetBytes($json+[char]10))
+$json

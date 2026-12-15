@@ -1,0 +1,109 @@
+
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Xml;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02OfflineAppxBlocks
+{
+    const int BlockSize=65536;
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,[Out]byte[] result,int size);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true,CharSet=CharSet.Unicode)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle file,StringBuilder name,uint size,uint flags);
+
+    public sealed record FileEvidence(string Name,long Bytes,string FileId,int Blocks,string Sha256);
+    public sealed class Outcome
+    {
+        public List<FileEvidence> Files {get;}=new();
+        public long ContentReadRequests {get;internal set;}
+        public int MetadataCalls {get;internal set;}
+        public int NativeFileOpens {get;internal set;}
+        public int VerifiedBlocks {get;internal set;}
+        public string Failure {get;internal set;}
+    }
+
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidDataException(issue);}
+    static void Win(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static string Hex(byte[] b)=>Convert.ToHexString(b).ToLowerInvariant();
+
+    public static Outcome Verify(string packageRoot,byte[] map,string[] relative)
+    {
+        var outcome=new Outcome();
+        var needed=new HashSet<string>(relative,StringComparer.OrdinalIgnoreCase);
+        Need(needed.Count==279&&packageRoot.StartsWith(@"C:\Program Files\WindowsApps\",StringComparison.Ordinal),"ACTUAL_BLOCK_SCOPE");
+        var buffer=new byte[BlockSize];
+        var xml=new XmlReaderSettings {DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null};
+        using var stream=new MemoryStream(map,false);
+        using var reader=XmlReader.Create(stream,xml);
+        bool method=false;
+        try{
+            while(reader.Read()){
+                if(reader.NodeType!=XmlNodeType.Element)continue;
+                if(reader.LocalName=="BlockMap"){
+                    Need(!method&&reader.GetAttribute("HashMethod")=="http://www.w3.org/2001/04/xmlenc#sha256","APPX_HASH_KIND");
+                    method=true;
+                }
+                if(reader.LocalName!="File")continue;
+                string name=reader.GetAttribute("Name");
+                if(name==null||!needed.Remove(name))continue;
+                Need(method&&name.StartsWith(@"dependencies\native\powershell\",StringComparison.OrdinalIgnoreCase)&&
+                    !name.Contains("..",StringComparison.Ordinal),"APPX_SIGNED_RELATIVE_NAME");
+                Need(long.TryParse(reader.GetAttribute("Size"),out long length)&&length>0,"APPX_SIGNED_LENGTH");
+                using var area=reader.ReadSubtree();
+                outcome.Files.Add(VerifyOne(packageRoot,name,length,area,buffer,outcome));
+            }
+            Need(needed.Count==0&&outcome.Files.Count==279,"APPX_DEPENDENCY_SET_INCOMPLETE");
+        }catch(Exception failure) when(failure is IOException||failure is FormatException||failure is UnauthorizedAccessException||
+            failure is Win32Exception||failure is XmlException){
+            outcome.Failure=failure.Message;
+        }
+        return outcome;
+    }
+
+    static FileEvidence VerifyOne(string root,string name,long size,XmlReader blocks,byte[] buffer,Outcome bill)
+    {
+        string path=Path.Combine(root,name);
+        bill.NativeFileOpens++;
+        using var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,1,FileOptions.SequentialScan);
+        bill.MetadataCalls++;
+        Need(f.Length==size,"APPX_ACTUAL_LENGTH:"+name);
+        var attr=new byte[8];
+        bill.MetadataCalls++;
+        Win(GetFileInformationByHandleEx(f.SafeFileHandle,9,attr,8));
+        Need((BitConverter.ToUInt32(attr)&0x410)==0,"APPX_ACTUAL_KIND:"+name);
+        string expected=@"\\?\"+path;
+        var canonical=new StringBuilder(expected.Length+1);
+        bill.MetadataCalls++;
+        uint n=GetFinalPathNameByHandleW(f.SafeFileHandle,canonical,(uint)canonical.Capacity,0);
+        Need(n==expected.Length&&String.Equals(canonical.ToString(),expected,StringComparison.OrdinalIgnoreCase),
+            "APPX_ACTUAL_FINAL_PATH:"+name);
+        var id=new byte[24];
+        bill.MetadataCalls++;
+        Win(GetFileInformationByHandleEx(f.SafeFileHandle,18,id,24));
+        long left=size;
+        int count=0;
+        using var sha=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        while(blocks.Read()){
+            if(blocks.NodeType!=XmlNodeType.Element||blocks.LocalName!="Block")continue;
+            Need(left>0,"APPX_SIGNED_BLOCK_COUNT:"+name);
+            int piece=(int)Math.Min(left,BlockSize);
+            bill.ContentReadRequests+=piece;
+            Need(f.Read(buffer,0,piece)==piece,"APPX_ACTUAL_BLOCK_SHORT:"+name);
+            var digest=Convert.FromBase64String(blocks.GetAttribute("Hash")??"");
+            Need(digest.Length==32&&CryptographicOperations.FixedTimeEquals(digest,SHA256.HashData(buffer.AsSpan(0,piece))),
+                "APPX_ACTUAL_BLOCK_DIGEST:"+name+":"+count);
+            sha.AppendData(buffer,0,piece);
+            count++;bill.VerifiedBlocks++;left-=piece;
+        }
+        Need(left==0,"APPX_BLOCK_TAIL_UNKNOWN:"+name);
+        bill.ContentReadRequests++;
+        Need(f.ReadByte()==-1,"APPX_EXTRA_BYTE:"+name);
+        return new FileEvidence(name,size,Hex(id),count,Hex(sha.GetHashAndReset()));
+    }
+}

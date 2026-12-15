@@ -1,0 +1,100 @@
+
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+internal static class CC02PipeReservationFixture
+{
+    static void Need(bool test,string reason){if(!test)throw new InvalidOperationException(reason);}
+
+    sealed class Pair : IDisposable
+    {
+        internal readonly NamedPipeServerStream Reader;
+        internal readonly NamedPipeClientStream Writer;
+        internal Pair(){
+            string name="cc02-public-r2-"+Guid.NewGuid().ToString("N");
+            Reader=new NamedPipeServerStream(name,PipeDirection.In,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,4097,4097);
+            Writer=new NamedPipeClientStream(".",name,PipeDirection.Out,PipeOptions.Asynchronous);
+            var connected=Reader.WaitForConnectionAsync();
+            Writer.Connect(1500);
+            connected.GetAwaiter().GetResult();
+        }
+        public void Dispose(){Writer.Dispose();Reader.Dispose();}
+    }
+
+    static async Task WaitFor(Func<bool> test,string reason)
+    {
+        long cutoff=Stopwatch.GetTimestamp()+3*Stopwatch.Frequency;
+        while(!test()){
+            Need(Stopwatch.GetTimestamp()<cutoff,reason);
+            await Task.Delay(5).ConfigureAwait(false);
+        }
+    }
+
+    static async Task<object> Exercise(CC02OuterMasterTransferV4.Target target,int tailLimit)
+    {
+        using var a=new Pair();
+        using var b=new Pair();
+        long now=Stopwatch.GetTimestamp(),work=now+Stopwatch.Frequency,close=now+10*Stopwatch.Frequency;
+        var r=new CC02OuterRawCaptureV1.ReadReservations(work,2,8194,tailLimit,4094);
+        var collection=CC02OuterRawCaptureV1.Start(target,a.Reader,b.Reader,close,r);
+        var initial=r.Snapshot();
+        Need(initial.WorkCalls==2&&initial.WorkRequests==8194&&initial.TailCalls==0,"TWO_REAL_INITIAL_READS");
+        await WaitFor(()=>Stopwatch.GetTimestamp()>=work,"SHARED_WORK_CUTOFF").ConfigureAwait(false);
+        await a.Writer.WriteAsync(new byte[]{19,20,21}).ConfigureAwait(false);
+        await WaitFor(()=>r.Snapshot().TailCalls==1,"FIRST_TAIL_READING_NOT_DISPATCHED").ConfigureAwait(false);
+        a.Writer.Dispose();
+        await b.Writer.WriteAsync(new byte[]{22,23}).ConfigureAwait(false);
+        var data=await collection.ObserveOnceAsync().ConfigureAwait(false);
+        var seen=data.ReservedAtObservation;
+        Need(data.Settled&&!data.TimedOut&&!data.BothConfirmedEof,"SHARED_BOUND_FALSE_ACCEPTANCE");
+        Need(data.Stdout.Eof&&data.Stdout.Issue==null&&data.Stdout.Calls==2&&
+            data.Stdout.Prefix.AsSpan().SequenceEqual(new byte[]{19,20,21}),"ORIGINAL_STDOUT_PREFIX_AND_EOF");
+        Need(!data.Stderr.Eof&&data.Stderr.Calls==1&&data.Stderr.Issue=="OUTER_RAW_TAIL_RESERVATION"&&
+            data.Stderr.Prefix.AsSpan().SequenceEqual(new byte[]{22,23}),"ORIGINAL_STDERR_PREFIX_AFTER_REFUSAL");
+        Need(seen.WorkCalls==2&&seen.WorkRequests==8194&&seen.TailCalls==1&&seen.TailRequests==4094&&
+            seen.WorkRequests+seen.TailRequests==data.Stdout.Requested+data.Stderr.Requested,
+            "SHARED_BILL_AND_ORIGINAL_LANES");
+        Need(data.BelongsTo(collection)&&data.BoundTo(target.OriginalProcess,target.Pid,target.Created),"ACTUAL_CAPTURE_BINDING");
+        using var c=new Pair();
+        using var e=new Pair();
+        bool reuse=false;
+        try{_ = CC02OuterRawCaptureV1.Start(target,c.Reader,e.Reader,close,r);}
+        catch(InvalidOperationException error) when(error.Message=="OUTER_RAW_RESERVATION_REUSED"){reuse=true;}
+        Need(reuse&&r.Snapshot()==seen,"SHARED_RESERVATION_REUSE");
+        return new{tailLimit,seen.WorkCalls,seen.WorkRequests,seen.TailCalls,seen.TailRequests,firstEof=data.Stdout.Eof,
+            secondEof=data.Stderr.Eof,firstPrefix=data.Stdout.Prefix,secondPrefix=data.Stderr.Prefix,
+            denied=data.Stderr.Issue,duplicateRejected=true,actualReadCalls=data.Stdout.Calls+data.Stderr.Calls};
+    }
+
+    public static async Task<int> Main(string[] args)
+    {
+        if(args.Length==1&&args[0]=="child")return Console.ReadLine()=="release"?0:2;
+        if(args.Length!=1||args[0]!="parent")return 2;
+        var plan=new ProcessStartInfo(@"C:\Program Files\dotnet\dotnet.exe"){
+            UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true
+        };
+        plan.ArgumentList.Add(typeof(CC02PipeReservationFixture).Assembly.Location);
+        plan.ArgumentList.Add("child");
+        using var p=Process.Start(plan);
+        using var raw=new SafeFileHandle(p.SafeHandle.DangerousGetHandle(),false);
+        var target=CC02OuterMasterTransferV4.Target.Bind(new CC02ArmedSourceEnvelopeV4.Meter(
+            Stopwatch.GetTimestamp()+5*Stopwatch.Frequency),raw,p.Id);
+        var stdout=p.StandardOutput.ReadToEndAsync();
+        var stderr=p.StandardError.ReadToEndAsync();
+        var one=await Exercise(target,1).ConfigureAwait(false);
+        var two=await Exercise(target,2).ConfigureAwait(false);
+        Need(!p.HasExited,"ORIGINAL_TARGET_NOT_LIVE_UNTIL_RELEASE");
+        p.StandardInput.WriteLine("release");p.StandardInput.Close();
+        Need(p.WaitForExit(5000)&&p.ExitCode==0&&p.StartTime.ToFileTimeUtc()==target.Created,"ORIGINAL_TARGET_TERMINAL");
+        Need((await stdout.ConfigureAwait(false)).Length==0&&(await stderr.ConfigureAwait(false)).Length==0,"ORIGINAL_TARGET_EOF");
+        Console.WriteLine(JsonSerializer.Serialize(new{one,two,actualPid=target.Pid,actualBirth=target.Created.ToString(),
+            originalTerminal=true,actualBothEof=true,fixtureOnly=true,formalStarts=0,protectedWrites=0,credentialReads=0}));
+        return 0;
+    }
+}

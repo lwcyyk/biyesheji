@@ -1,0 +1,107 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+$oldPath=Join-Path $root 'CC02_FOUR_PHASE_OUTER_PIN_FILE_ALL_EXECUTED.ps1.txt'
+$old=[IO.File]::ReadAllText($oldPath,$enc)
+$lock=(Get-Content -Raw -LiteralPath 'SOURCE_LOCK.json'|ConvertFrom-Json -AsHashtable)['cc02_four_phase_outer_pin_file_all_v1']
+$sourcePin=$lock.files|Where-Object {$_.path -ceq $oldPath}
+if((Get-FileHash -LiteralPath $oldPath).Hash.ToLowerInvariant() -cne $sourcePin.sha256){throw 'V8 fixture source drift'}
+$cut=$old.IndexOf('$person=$personMethod.Invoke')
+if($cut -le 0){throw 'V8 pre-measurement boundary'}
+$setup=$old.Substring(0,$cut).Replace(
+    "'CC02_FOUR_PHASE_PRE_RESUME_PREPARED_ABORT_ACTUAL_V1.json'","'CC02_FOUR_PHASE_OUTER_PIN_FILE_ALL_ACTUAL_V1.json'")
+$setup=$setup.Replace('$prior.candidateSha256 -cne $priorMeasure.candidate.sha256 -or',
+    '$prior.candidateSha256 -cne $lock.files[1].sha256 -or')
+$setup=$setup.Replace("$([char]36)name.Replace('CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V3.cs.txt','CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V4.cs.txt')",
+    "$([char]36)name.Replace('CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V4.cs.txt','CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V5.cs.txt')."+[char]10+
+    "        Replace('CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V6.cs.txt','CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V7.cs.txt')")
+$setup=$setup.Replace("ceq 'CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V4.cs.txt'","ceq 'CC02_FOUR_PHASE_OUTER_PHYSICAL_GATE_IMPORT_V5.cs.txt'").
+    Replace('CC02FourPhaseOuterCombinedPhysicalCandidateV8','CC02FourPhaseOuterStartupBundleCandidateV9')
+. ([ScriptBlock]::Create($setup))
+if(@($names|Where-Object {$_ -ceq 'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V7.cs.txt'}).Count -ne 1){throw 'New startup entry absent'}
+$person=$personMethod.Invoke($null,[object[]]@($meter,[int]$PID,$null,[long]0,[int]0))
+$identity=Snap $meter
+$spec=$gate.GetMethod('StartupMembers',$static).Invoke($null,$null)
+$packPin=$plan|Where-Object {$_.Name -ceq 'startupBundle'}
+if($plan.Count -ne 6 -or $spec.Count -ne 4 -or !$packPin){throw 'Complete replacement plan'}
+try {
+    $null=$loadMethod.Invoke($null,[object[]]@($attempt,$meter))
+    $whole=Snap $meter
+    $source=[ordered]@{calls=$whole.calls-$identity.calls;
+        readRequests=$whole.readRequests-$identity.readRequests;closes=$whole.closes-$identity.closes}
+    if($identity.calls -ne $prior.actualIdentity.calls -or $source.calls -ne $prior.actualSourcePreRead.calls-17 -or
+        $source.readRequests -ne $prior.actualSourcePreRead.readRequests-4347 -or $source.closes -ne 2 -or $ownedPins.Count -ne 4){
+        throw 'Frozen bundle source comparison'
+    }
+    [byte[][]]$actualMembers=$members.GetValue($attempt)
+    $verified=@(for($i=0;$i -lt $spec.Count;$i++){
+        $entry=$spec[$i]
+        $actual=$actualMembers[$i]
+        $comparison=[IO.File]::ReadAllBytes((Join-Path $root $entry.Leaf))
+        if($actual.Length -ne $entry.Bytes -or (Sha $actual) -cne $entry.Sha -or
+            ![Linq.Enumerable]::SequenceEqual[byte]($actual,$comparison)){
+            throw "Exact member $($entry.Leaf)"
+        }
+        [ordered]@{leaf=$entry.Leaf;bytes=$entry.Bytes;sha256=$entry.Sha;byteExact=$true}
+    })
+}finally {
+    foreach($p in $ownedPins){$p.Dispose()}
+    $ownedPins.Clear()
+    $members.SetValue($attempt,$null)
+}
+$readBundle=$gate.GetMethod('ReadStartupBundle',$static)
+function Test-InvalidBundle([string]$label,[string]$path,[string]$requiredPath,[string]$sha,[string]$issue,[int]$calls,[int]$reads){
+    $m=[Activator]::CreateInstance($meterType,$true)
+    $pin=$pinCtor.Invoke([object[]]@('startupBundle',$requiredPath,[int]$packPin.Bytes,$sha,$null,$null))
+    $f=[IO.FileStream]::new($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1)
+    try{
+        $actual=$null
+        try{$null=$readBundle.Invoke($null,[object[]]@($m,$pin,$f))}
+        catch {if(!$_.Exception.InnerException){throw};$actual=$_.Exception.InnerException.Message}
+        if($actual -cne $issue -or $m.Calls -ne $calls -or $m.ReadRequests -ne $reads){
+            throw "Bundle $label $actual / $($m.Calls) / $($m.ReadRequests)"
+        }
+        [ordered]@{case=$label;issue=$actual;inspectionCalls=$m.Calls;requests=$m.ReadRequests}
+    }finally{$f.Dispose()}
+}
+$ownedRoot=Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) ('cc02-startup-packed-'+[Guid]::NewGuid().ToString('N'))
+if([IO.Directory]::Exists($ownedRoot)){throw 'Temporary namespace collision'}
+$null=[IO.Directory]::CreateDirectory($ownedRoot)
+$mutated=Join-Path $ownedRoot 'content.mutated'
+$short=Join-Path $ownedRoot 'content.short'
+$long=Join-Path $ownedRoot 'content.long'
+$packBytes=[IO.File]::ReadAllBytes($packPin.Path)
+$mut=[byte[]]$packBytes.Clone()
+$mut[23871+7]=$mut[23871+7] -bxor 1
+$extended=[byte[]]::new($packBytes.Length+1)
+[Buffer]::BlockCopy($packBytes,0,$extended,0,$packBytes.Length)
+try {
+    Write-New $mutated $mut
+    Write-New $short ([byte[]]($packBytes[0..($packBytes.Length-2)]))
+    Write-New $long $extended
+    $matrix=@(
+        (Test-InvalidBundle 'wrongBundleDigest' $mutated $mutated $packPin.Sha 'OUTER_PREFLIGHT_SOURCE_DIGEST' 5 83822),
+        (Test-InvalidBundle 'sameWidthDifferentMemberWithCorrectLocalPackHash' $mutated $mutated (Sha $mut) 'STARTUP_BUNDLE_MEMBER_SHA' 5 83822),
+        (Test-InvalidBundle 'wrongCanonicalPath' $mutated $short (Sha $mut) 'OUTER_PREFLIGHT_FINAL_PATH' 2 1424),
+        (Test-InvalidBundle 'shortPhysicalArchive' $short $short $packPin.Sha 'OUTER_PREFLIGHT_FILE_SHAPE' 3 1448),
+        (Test-InvalidBundle 'longPhysicalArchive' $long $long $packPin.Sha 'OUTER_PREFLIGHT_FILE_SHAPE' 3 1448)
+    )
+}finally{
+    foreach($p in @($mutated,$short,$long)){[IO.File]::Delete($p)}
+    [IO.Directory]::Delete($ownedRoot,$false)
+}
+$name='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V9.dll'
+Write-New (Join-Path $root $name) $candidate
+$result=[ordered]@{schema='cc02-v9-single-startup-pack-v1';recordedAt=(Get-Date).ToString('o');
+    candidate=$name;candidateBytes=$candidate.Length;candidateSha256=(Sha $candidate);
+    candidateMvid=$assembly.ManifestModule.ModuleVersionId.ToString('D');linkedSources=$names;
+    activePrimaryElevation=$person.Elevation;observedPhysicalFiles=$plan.Count;
+    pack=[ordered]@{path=$packPin.Path;bytes=$packPin.Bytes;sha256=$packPin.Sha;members=$verified};
+    actualIdentity=$identity;actualSourcePreRead=$source;actualWithoutPackage=$whole;
+    unchangedConditionalPackageCalls=4;callsSaved=$prior.actualSourcePreRead.calls-$source.calls;
+    readRequestsSaved=$prior.actualSourcePreRead.readRequests-$source.readRequests;
+    conditionalPreDispatchCalls=$whole.calls+4;conditionalPreDispatchReadRequestsUpper=$whole.readRequests+12297;
+    matrix=$matrix;temporaryScopeRemoved=![IO.Directory]::Exists($ownedRoot);
+    formalStarts=0;credentialReads=0;protectedWrites=0;formalMainInvoked=$false;formalAdmission='INCOMPLETE'}
+Write-New (Join-Path $root 'CC02_FOUR_PHASE_STARTUP_PACK_ACTUAL_V1.json') ($enc.GetBytes(($result|ConvertTo-Json -Depth 15 -Compress)+[char]10))
+$result|ConvertTo-Json -Depth 15 -Compress

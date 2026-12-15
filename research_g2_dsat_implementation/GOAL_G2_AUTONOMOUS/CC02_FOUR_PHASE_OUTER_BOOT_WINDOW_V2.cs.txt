@@ -1,0 +1,162 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+internal sealed class CC02OuterBootWindowV2
+{
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern uint ResumeThread(SafeFileHandle thread);
+
+    static void Need(bool yes,string issue){if(!yes)throw new InvalidOperationException(issue);}
+    static int WaitMillis(long deadline) {
+        long left=deadline-Stopwatch.GetTimestamp();
+        if(left<=0)throw new TimeoutException("OUTER_BOOT_WINDOW_EXPIRED");
+        return (int)Math.Min(30000,Math.Max(1,left*1000/Stopwatch.Frequency));
+    }
+
+    // Receives ownership of the six byte arrays. The producing scope must give up any
+    // additional aliases before using a successful resume as an R3 window boundary.
+    internal sealed class OwnedMaterial
+    {
+        internal sealed class Contents
+        {
+            internal readonly byte[][] Members,Hashes;
+            internal readonly byte[] Proof,ProofSha,Bootstrap,Binder;
+            internal Contents(byte[][] members,byte[][] hashes,byte[] proof,byte[] proofSha,byte[] bootstrap,byte[] binder){
+                Members=members;Hashes=hashes;Proof=proof;ProofSha=proofSha;Bootstrap=bootstrap;Binder=binder;
+            }
+            internal int InputBytes=>checked(Members[0].Length+Members[1].Length+Members[2].Length+Proof.Length+
+                Bootstrap.Length+Binder.Length);
+        }
+        Contents contents;
+        internal OwnedMaterial(byte[][] members,byte[][] hashes,byte[] proof,byte[] proofSha,byte[] bootstrap,byte[] binder){
+            Need(members?.Length==3&&hashes?.Length==3&&
+                members[0]?.Length>0&&members[0].Length<=8192&&
+                members[1]?.Length>0&&members[1].Length<=32768&&
+                members[2]?.Length>0&&members[2].Length<=65536&&
+                hashes[0]?.Length==32&&hashes[1]?.Length==32&&hashes[2]?.Length==32&&
+                proof?.Length>0&&proof.Length<=CC02FourPhaseJointAdmissionV1.MaximumProofBytes&&
+                proofSha?.Length==32&&bootstrap?.Length==CC02FourPhaseEntryV32.BootstrapBytes&&
+                binder?.Length==CC02FourPhaseEntryV32.BinderBytes,"OUTER_BOOT_MATERIAL_WIDTH");
+            contents=new Contents(members,hashes,proof,proofSha,bootstrap,binder);
+        }
+        internal Contents Take(){
+            var claimed=Interlocked.Exchange(ref contents,null);
+            Need(claimed!=null,"OUTER_BOOT_MATERIAL_USED");
+            return claimed;
+        }
+        internal bool Empty=>Volatile.Read(ref contents)==null;
+    }
+
+    readonly CC02OuterSupervisorCreationV1.Created birth;
+    readonly CC02OuterMasterTransferV4.Target target;
+    readonly CC02ArmedSourceEnvelopeV4.FreshMaster fresh;
+    readonly NamedPipeServerStream originalStdoutServer;
+    readonly long deadline;
+    CC02OuterArmCustodyV4 arm;
+    CC02OuterArmCustodyV4.Observation armed;
+    OwnedMaterial.Contents contents;
+    byte[] queuedFrame;
+    Task send;
+    int phase; // 0 fresh, 1 staging or unknown, 2 complete with no retained payload, 3 resume attempted.
+    internal int InputBytes {get;private set;}
+    internal int FrameBytes {get;private set;}
+    internal int PreparationCalls {get;private set;}
+    internal int PreparationReadRequests {get;private set;}
+    internal int PreparationWriteRequests {get;private set;}
+    internal bool PayloadReleased=>contents==null&&queuedFrame==null&&send==null&&arm==null;
+    internal FileStream OriginalMaster=>arm?.SettledOriginal??originalMaster;
+    FileStream originalMaster;
+
+    // The two-lane factory retains the actual server half from the same birth's inheritance
+    // list. Both the birth reference and that particular server endpoint remain with its caller.
+    internal CC02OuterBootWindowV2(CC02OuterSupervisorCreationV1.Created birth,CC02OuterMasterTransferV4.Target target,
+        CC02ArmedSourceEnvelopeV4.FreshMaster fresh,NamedPipeServerStream originalStdoutServer,long deadline)
+    {
+        Need(birth!=null&&target!=null&&ReferenceEquals(birth.Process,target.OriginalProcess)&&birth.Pid==(uint)target.Pid&&
+            fresh!=null&&originalStdoutServer!=null&&originalStdoutServer.IsConnected&&originalStdoutServer.CanWrite,
+            "OUTER_BOOT_ORIGINAL_ENDPOINTS");
+        this.birth=birth;this.target=target;this.fresh=fresh;this.originalStdoutServer=originalStdoutServer;this.deadline=deadline;
+    }
+
+    internal static async Task ConfirmWriteAsync(Task operation,CancellationToken observerDeadline,long deadline)
+    {
+        Need(operation!=null,"OUTER_BOOT_WRITE_MISSING");
+        try{
+            await operation.WaitAsync(observerDeadline).ConfigureAwait(false);
+        }catch(OperationCanceledException error) when(observerDeadline.IsCancellationRequested){
+            throw new TimeoutException("OUTER_BOOT_WRITE_PENDING",error);
+        }
+        WaitMillis(deadline);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal async Task StageAsync(OwnedMaterial material)
+    {
+        Need(Interlocked.CompareExchange(ref phase,1,0)==0,"OUTER_BOOT_STAGE_REUSED");
+        WaitMillis(deadline);
+        Need(material!=null,"OUTER_BOOT_MATERIAL_REQUIRED");
+        contents=material.Take();
+        InputBytes=contents.InputBytes;
+        CC02FourPhaseEntryV32.CheckStartupMembers(contents.Bootstrap,contents.Binder);
+        Need(CryptographicOperations.FixedTimeEquals(SHA256.HashData(contents.Proof),contents.ProofSha),
+            "OUTER_BOOT_PROOF_SHA");
+
+        arm=CC02OuterArmCustodyV4.BeginFresh(fresh,contents.Members,contents.Hashes,contents.ProofSha,target,deadline);
+        PreparationCalls++; // First bounded observation. Arm itself reports actual requested operations.
+        armed=arm.ObserveOnce();
+        PreparationCalls+=armed.ArmCalls??0;
+        PreparationReadRequests+=armed.ArmReadRequests??0;
+        PreparationWriteRequests+=armed.ArmWriteRequests??0;
+        Need(armed.Confirmed,armed.Issue??"OUTER_BOOT_ARM_UNKNOWN");
+        originalMaster=arm.SettledOriginal;
+        Need(originalMaster!=null,"OUTER_BOOT_ORIGINAL_MASTER_UNKNOWN");
+
+        var offer=new CC02ArmedSourceEnvelopeV4.Meter(deadline);
+        byte[] frame;
+        try {frame=armed.Offer(target,offer,contents.Hashes[0]);}
+        finally {
+            PreparationCalls+=offer.Operations;
+            PreparationReadRequests+=offer.ReadRequests;
+            PreparationWriteRequests+=offer.WriteRequests;
+        }
+        queuedFrame=CC02OuterAdmissionWireV4.Pack(armed.CopyFileId(),armed.CopyCatalog(),contents.Hashes[0],
+            contents.ProofSha,frame,contents.Members[0],contents.Proof,contents.Bootstrap,contents.Binder);
+        FrameBytes=queuedFrame.Length;
+        using var cancel=new CancellationTokenSource(WaitMillis(deadline));
+        PreparationCalls++;
+        PreparationWriteRequests+=FrameBytes;
+        // The timer limits observation only. The original task retains the exact write and
+        // payload whenever completion cannot be proved, including after timer expiry.
+        send=originalStdoutServer.WriteAsync(queuedFrame,0,FrameBytes,CancellationToken.None);
+        await ConfirmWriteAsync(send,cancel.Token,deadline).ConfigureAwait(false);
+
+        // No late success can move phase to 2. An unresolved task keeps the original frame.
+        send=null;queuedFrame=null;contents=null;arm=null;
+        Volatile.Write(ref phase,2);
+    }
+
+    internal CC02OuterTerminalWitnessV6 TerminalWitness(CC02OuterTerminalWitnessV6.OuterEpoch outer,byte[] scope,byte[] proof){
+        Need(Volatile.Read(ref phase)==2&&PayloadReleased,"OUTER_BOOT_RELEASE_BEFORE_WITNESS");
+        return armed.BindTerminal(target,scope,proof,outer);
+    }
+
+    internal void Resume(CC02ArmedSourceEnvelopeV4.Meter meter){
+        Need(Volatile.Read(ref phase)==2&&PayloadReleased&&birth.Thread!=null&&!birth.Thread.IsClosed&&
+            !birth.Thread.IsInvalid,"OUTER_BOOT_RELEASE_BEFORE_RESUME");
+        Need(Interlocked.CompareExchange(ref phase,3,2)==2,"OUTER_BOOT_RESUME_REUSED");
+        WaitMillis(deadline);
+        meter.Operation();
+        uint previous=ResumeThread(birth.Thread);
+        if(previous==uint.MaxValue)throw new Win32Exception(Marshal.GetLastWin32Error());
+        Need(previous==1,"OUTER_BOOT_ORIGINAL_SUSPEND_COUNT");
+    }
+}

@@ -1,0 +1,139 @@
+"""Read-only source/raw audit; preserves the single primitive result as UNKNOWN."""
+import ctypes
+from ctypes import wintypes as W
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+
+B=Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+P=Path(r"D:\毕业设计\auth-lifecycle")
+S=P/"native/g2_native_supervisor_v22.c"
+R=P/"native/g2_native_outer_entry_v19.c"
+A=P/"native/g2_native_formal_authority_v7.cs"
+def ref(p):
+    raw=p.read_bytes()
+    return dict(path=str(p),bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+def need(v,c):
+    if not v: raise RuntimeError(c)
+def lines(text,needle):
+    return [i for i,l in enumerate(text.splitlines(),1) if needle in l]
+def fresh(p,value):
+    raw=(json.dumps(value,ensure_ascii=False,indent=2)+"\n").encode()
+    with p.open("xb") as f:
+        need(f.write(raw)==len(raw),"SHORT_WRITE")
+        f.flush()
+        os.fsync(f.fileno())
+    return ref(p)
+
+sources={name:ref(path) for name,path in (("S22",S),("Root19",R),("Authority7",A))}
+st,rt,at=(x.read_text(encoding="utf-8-sig") for x in (S,R,A))
+need(sources["Authority7"]["sha256"]=="c6e30651c41861d29ec3a2945b78e296e40077435cf3890decde887771043469","AUTHORITY_SOURCE")
+checks={
+ "S22_guard_full_handle_create_new":"s->guard=open_file(path,GENERIC_READ|GENERIC_WRITE|READ_CONTROL" in st,
+ "S22_lock_one_byte_at_cap":"s->lock.Offset=cap;" in st and "LockFileEx(s->guard,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&s->lock)" in st,
+ "S22_writer_append_without_write_data":"s->writer=open_file(path,FILE_APPEND_DATA|SYNCHRONIZE|READ_CONTROL|FILE_READ_ATTRIBUTES" in st,
+ "S22_only_writer_std_handles_to_P":"inherited[1]=C.sinks[0].writer;inherited[2]=C.sinks[1].writer;" in st,
+ "S22_normal_finalize_after_group_inactive":"C.guardian_active!=0||C.guardian_total!=(component?1u:4u)||C.child.exit!=0" in st,
+ "S22_failure_finalize_requires_safe":"if(!safe||!sink_finalize(&C.sinks[i],TRUE))C.uncertain=TRUE;" in st,
+ "S22_safe_requires_inactive_and_original_terminal":"safe=account_known&&!C.guardian_active&&(!C.process||C.child.terminal);" in st,
+ "Root19_stop_can_terminate_S_before_S_terminal":"root_created&&C.process&&!C.child.terminal&&!root_stop" in rt and "TerminateProcess(C.process,1128476724)" in rt,
+ "Root19_checks_Y_after_stop":rt.index("TerminateProcess(C.process,1128476724)") < rt.index("root_safe=accounting_known"),
+ "Authority7_outer_whole_Y_stop":"TerminateJobObject(Y,1128476724)" in at,
+ "Authority7_no_S_raw_lock_lease":"outer_stderr.raw" not in at and "outer_stdout.raw" not in at,
+}
+need(all(checks.values()),"SOURCE_AUDIT_ASSUMPTION")
+actual=json.loads((B/"G2_APPEND_CAP_PRIMITIVE_ACTUAL_V1.json").read_bytes())
+need(actual["state"]=="UNKNOWN" and actual["helper_starts"]==1,"PRESERVE_SINGLE_ATTEMPT")
+need(actual["issue"]=="RuntimeError:PROCESS_IMAGE:WIN32_31","PRESERVE_RAW_STOP")
+
+# A single same-handle READONLY observation; it cannot recover discarded child rows.
+k=ctypes.WinDLL("kernel32",use_last_error=True)
+k.CreateFileW.argtypes=[W.LPCWSTR,W.DWORD,W.DWORD,W.LPVOID,W.DWORD,W.DWORD,W.HANDLE];k.CreateFileW.restype=W.HANDLE
+k.GetFileInformationByHandleEx.argtypes=[W.HANDLE,ctypes.c_int,W.LPVOID,W.DWORD];k.GetFileInformationByHandleEx.restype=W.BOOL
+k.GetFileSizeEx.argtypes=[W.HANDLE,ctypes.POINTER(ctypes.c_int64)];k.GetFileSizeEx.restype=W.BOOL
+k.ReadFile.argtypes=[W.HANDLE,W.LPVOID,W.DWORD,ctypes.POINTER(W.DWORD),W.LPVOID];k.ReadFile.restype=W.BOOL
+k.CloseHandle.argtypes=[W.HANDLE];k.CloseHandle.restype=W.BOOL
+raw_path=B/"G2_APPEND_CAP_PRIMITIVE_V1/append.raw"
+h=k.CreateFileW(str(raw_path),0x120089,1,None,3,0x200000,None)
+need(h and h!=ctypes.c_void_p(-1).value,"READONLY_OPEN")
+try:
+    first=ctypes.create_string_buffer(24);last=ctypes.create_string_buffer(24);size=ctypes.c_int64()
+    need(k.GetFileInformationByHandleEx(h,18,first,24) and k.GetFileSizeEx(h,ctypes.byref(size)),"RAW_INITIAL")
+    need(0<=size.value<=256,"RAW_READ_BOUND")
+    raw=ctypes.create_string_buffer(257);got=W.DWORD()
+    need(k.ReadFile(h,raw,257,ctypes.byref(got),None),"RAW_READ")
+    need(k.GetFileInformationByHandleEx(h,18,last,24) and first.raw==last.raw,"RAW_FINAL_ID")
+    payload=raw.raw[:got.value]
+finally:
+    closed=bool(k.CloseHandle(h))
+need(closed,"RAW_READER_CLOSE")
+observation={
+ "path":str(raw_path),"bytes":len(payload),"sha256":hashlib.sha256(payload).hexdigest(),
+ "raw_hex":payload.hex(),"volume_and_file_id_hex":first.raw.hex(),
+ "matches_original_created_file":first.raw.hex()==actual["initial"]["volume_and_file_id_hex"],
+ "expected_QR_and_fill":payload==b"QR"+b"F"*62,
+ "reader_close_returned":closed,"access":"READONLY","content_writes":0,
+ "operation_rows_recovered":False,"exit_code_recovered":False,
+ "whole_primitive_result":"UNKNOWN",
+}
+need(observation["matches_original_created_file"],"RAW_ORIGINAL_ID")
+doc=[
+ {"url":"https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntwritefile",
+  "retrieved":"2026-11-29","claim":"With append-only write access the write starts at EOF, and the supplied offset is ignored.","web_ref":"turn193view0"},
+ {"url":"https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex",
+  "retrieved":"2026-11-29","claim":"Exclusive range locks exclude other file handles; mapped views require separate exclusion. Locks are released when their holder terminates or closes the file.","web_ref":"turn193view1"},
+ {"url":"https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setendoffile",
+  "retrieved":"2026-11-29","claim":"Resize via SetEndOfFile requires GENERIC_WRITE.","web_ref":"turn193view2"},
+ {"url":"https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-createfilemappingw",
+  "retrieved":"2026-11-29","claim":"PAGE_READWRITE file mapping requires GENERIC_READ and GENERIC_WRITE.","web_ref":"turn193view3"},
+ {"url":"https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-terminateprocess",
+  "retrieved":"2026-11-29","claim":"A remote TerminateProcess request is asynchronous; original-handle wait is needed to confirm termination.","web_ref":"turn194view0"},
+]
+out={
+ "schema":"g2-existing-raw-cap-source-continuity-audit/1",
+ "at":datetime.datetime.now(datetime.timezone.utc).isoformat(),
+ "state":"STATIC_PREMISE_GAP_IDENTIFIED; CONTROLLED_PRIMITIVE_UNKNOWN",
+ "source_refs":sources,"source_checks":checks,
+ "function_lines":{
+  "S22_sink_create":lines(st,"static BOOL sink_create"),
+  "S22_sink_finalize":lines(st,"static BOOL sink_finalize"),
+  "S22_run_subject":lines(st,"static BOOL run_subject"),
+  "S22_cleanup_subject":lines(st,"static BOOL cleanup_subject"),
+  "Root19_parent_stop":lines(rt,"TerminateProcess(C.process,1128476724)"),
+  "Authority7_Y_stop":lines(at,"TerminateJobObject(Y,1128476724)"),
+ },
+ "primitive_receipt":ref(B/"G2_APPEND_CAP_PRIMITIVE_ACTUAL_V1.json"),
+ "readonly_raw":observation,"authoritative_documentation":doc,
+ "conditional_invariant":{
+  "state":"REUSED_CONDITIONALLY_PROVED",
+  "reference":ref(B/"R62_APPEND_SINK_ACCEPTANCE_CEILING.md"),
+  "premises":["empty same NTFS object","only append write capability","no other growth/truncate/mapping path",
+              "same-object lock remains held until every writer and in-flight I/O terminal"],
+  "conclusion":"During that interval cumulative accepted file bytes equal monotone EOF and are at most cap.",
+ },
+ "stop_path_gap":{
+  "Root19":"Root can stop S while S is not terminal; S owns the P-stream locks. Its own post-stop group observation occurs later.",
+  "Authority7":"Whole-Y stop covers the nested lock holders and their writers together. No independent pre-stop all-writer-terminal proof is present.",
+  "missing":"An ordering/ownership witness showing each raw lock survives through the terminal state of all corresponding writers and in-flight I/O on every admitted stop path.",
+  "proved_actual_excess":"UNKNOWN","counterexample_execution":False,
+  "full_R6_proved":False,"full_R8_proved":False,
+ },
+ "minimal_engineering_review_scope":{
+  "new_implementation_written":False,
+  "target_functions":["Root19:wmain finish/stop","Authority7:Run stop/catch","S22:sink_create/sink_finalize/custody"],
+  "required_postcondition":"Preserve the existing cap lock until leaf-writer terminal evidence, then finalize raw and terminate its keeper; otherwise retain UNKNOWN and evidence without automatic restart.",
+  "costs_to_charge":["stop coordination","original process/Job query-wait rights","lock keeper lifetime",
+                     "late/failed native returns","source, memory, output and final recovery"],
+  "new_research_mechanism":False,
+ },
+ "formal_Native_starts":0,"formal_quota_consumed":0,"formal_remaining":1,
+ "automatic_retries":0,"new_helper_starts_this_audit":0,
+ "source_or_ACL_changes":0,"global_evidence":2097152,"global_source":33554432,
+ "full_G4":False,"full_B_H":False,"full_R1_R8":False,"G2_GOAL_COMPLETED":False,
+}
+target=B/"G2_RAW_CAP_CONTINUITY_AUDIT_ACTUAL_V1.json"
+result=fresh(target,out)
+print(json.dumps(dict(state=out["state"],raw_bytes=len(payload),expected_raw=observation["expected_QR_and_fill"],
+                     receipt=result,formal_Native_starts=0,formal_remaining=1),ensure_ascii=False))

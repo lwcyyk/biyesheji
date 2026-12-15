@@ -1,0 +1,94 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$encoding=[Text.UTF8Encoding]::new($false,$true)
+$baseline=Join-Path $root 'CC02_FOUR_PHASE_OUTER_REAP_TERMINAL_REUSE_EXECUTED.ps1.txt'
+$sha='dd8004180eb6514e09f557121c2a069eb9e20b05d03b9ab04e7e4e0a3dd7ec33'
+if((Get-FileHash -LiteralPath $baseline).Hash.ToLowerInvariant() -cne $sha){throw 'Public fixture baseline binding'}
+$previous=[IO.File]::ReadAllText($baseline,$encoding)
+$cut=$previous.IndexOf('$old=Measure-ReapFixture')
+if($cut -le 0){throw 'Public fixture measurement boundary'}
+$setup=$previous.Substring(0,$cut)
+$setup=$setup.Replace("'CC02_FOUR_PHASE_OUTER_INHERITED_LANES_V6.cs.txt'","'CC02_FOUR_PHASE_OUTER_INHERITED_LANES_V7.cs.txt'").
+    Replace("'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V13.cs.txt')","'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V14.cs.txt')."+[char]10+
+    "        Replace('CC02_FOUR_PHASE_OUTER_RAW_CAPTURE_V3.cs.txt','CC02_FOUR_PHASE_OUTER_RAW_CAPTURE_V4.cs.txt')."+[char]10+
+    "        Replace('CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V4.cs.txt','CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V5.cs.txt')").
+    Replace('CC02FourPhaseOuterR2CandidateV5','CC02FourPhaseOuterSettlementCandidateV6')
+. ([ScriptBlock]::Create($setup))
+if($names.Count -ne $prior.linkedSources.Count -or
+    @($names|Where-Object {$_ -in @('CC02_FOUR_PHASE_OUTER_INHERITED_LANES_V7.cs.txt',
+        'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V14.cs.txt','CC02_FOUR_PHASE_OUTER_RAW_CAPTURE_V4.cs.txt',
+        'CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_V5.cs.txt')}).Count -ne 4){throw 'Revised inputs boundary'}
+
+$fixtureCode=Replace-One $fixtureCode 'bool terminalBeforeCapture=false)' 'bool terminalBeforeCapture=false,bool expireSettlement=false)'
+$fixtureCode=Replace-One $fixtureCode '            int earlyReapCalls=0,lateReapCalls=0,duplicateReapCalls=0;' @'
+            int earlyReapCalls=0,lateReapCalls=0,duplicateReapCalls=0,timedCalls=-1;
+            bool keptOriginalWhilePending=false,sameReadReservations=false;
+            string settlementIssue=null;
+'@
+$old=@'
+                release.Set();
+                Need(SpinWait.SpinUntil(()=>!lanes.OutputReadsPending,5000),"FINISH_LATE_PIPE_NOT_SETTLED");
+                var reaped=lanes.ReapPending(finished);
+'@
+$new=@'
+                string expectedLimit="OUTER_LANES_SETTLEMENT_DEADLINE";
+                long settleUntil=Stopwatch.GetTimestamp()+
+                    (expireSettlement?Stopwatch.Frequency/4:3*Stopwatch.Frequency);
+                var invalidFence=false;
+                try{_ = await lanes.ReapBeforeAsync(finished,window.Tail).ConfigureAwait(false);}
+                catch(InvalidOperationException error) when(error.Message=="OUTER_LANES_SETTLEMENT_WINDOW"){invalidFence=true;}
+                Need(invalidFence,"FIXTURE_BAD_OBSERVATION_FENCE");
+                var recovering=lanes.ReapBeforeAsync(finished,settleUntil);
+                keptOriginalWhilePending=!recovering.IsCompleted&&lanes.OutputReadsPending&&
+                    !created.Process.IsClosed&&!original.SafeFileHandle.IsClosed;
+                Need(keptOriginalWhilePending,"FIXTURE_ORIGINALS_DURING_OBSERVATION");
+                CC02OuterInheritedLanesV1.ReapResult reaped;
+                if(expireSettlement){
+                    var atDeadline=await recovering.ConfigureAwait(false);
+                    timedCalls=atDeadline.Calls;
+                    settlementIssue=atDeadline.Issue;
+                    Need(timedCalls==0&&!atDeadline.Released&&settlementIssue==expectedLimit&&
+                        lanes.OutputReadsPending&&WaitForSingleObject(created.Process,0)==258,
+                        "FIXTURE_SETTLEMENT_DEADLINE_CUSTODY");
+                    var reused=await lanes.ReapBeforeAsync(finished,Stopwatch.GetTimestamp()+Stopwatch.Frequency).ConfigureAwait(false);
+                    Need(!reused.Released&&reused.Calls==0&&reused.Issue=="OUTER_LANES_SETTLEMENT_REUSED",
+                        "FIXTURE_SETTLEMENT_TIMEOUT_REUSED");
+                    // Outside the candidate path, the public fixture releases its own child to remove its files.
+                    release.Set();
+                    Need(SpinWait.SpinUntil(()=>!lanes.OutputReadsPending,5000),"FINISH_LATE_PIPE_NOT_SETTLED");
+                    reaped=lanes.ReapPending(finished);
+                }else{
+                    await Task.Delay(200).ConfigureAwait(false);
+                    release.Set();
+                    reaped=await recovering.ConfigureAwait(false);
+                }
+                sameReadReservations=reserve.Snapshot().Equals(raw.ReservedAtObservation);
+                Need(sameReadReservations,"FIXTURE_SETTLEMENT_DUPLICATE_READ");
+'@
+$fixtureCode=Replace-One $fixtureCode ($old.Replace([string][char]13+[char]10,[string][char]10)) ($new.Replace([string][char]13+[char]10,[string][char]10))
+$fixtureCode=Replace-One $fixtureCode '                var recovered=lanes.ReapPending(finished);' @'
+                var recovered=await lanes.ReapBeforeAsync(finished,Stopwatch.GetTimestamp()+Stopwatch.Frequency).ConfigureAwait(false);
+'@
+$fixtureCode=Replace-One $fixtureCode 'pendingOwnership,lateSettled,unchanged,earlyReapCalls,lateReapCalls,duplicateReapCalls,actualExit=code,businessPass=false' 'pendingOwnership,lateSettled,unchanged,earlyReapCalls,lateReapCalls,duplicateReapCalls,timedCalls,keptOriginalWhilePending,sameReadReservations,settlementIssue,actualExit=code,businessPass=false'
+$fixtureCode=Replace-One $fixtureCode '        byte[] evidence=JsonSerializer.SerializeToUtf8Bytes(new{row,late,elevated=false,parentPid' @'
+        var unsettled=await Exercise(dll,args[1],args[2],true,false,true).ConfigureAwait(false);
+        byte[] evidence=JsonSerializer.SerializeToUtf8Bytes(new{row,late,unsettled,elevated=false,parentPid
+'@
+$comparison=Build-Comparison 'CC02BoundedSettlementComparison' $names 2
+$row=Measure-ReapFixture 'V6' $comparison
+if($row.row.lateReapCalls -ne 2 -or $row.late.lateReapCalls -ne 5 -or
+    $row.unsettled.timedCalls -ne 0 -or !$row.late.sameReadReservations -or
+    !$row.unsettled.sameReadReservations -or !$row.publicTemporaryRemoved -or !$row.parentBothEof){
+    throw 'Bounded settlement matrix'
+}
+$name='CC02_FOUR_PHASE_OUTER_FORMAL_ENTRY_CANDIDATE_V6.dll'
+Write-New (Join-Path $root $name) $candidate
+$result=[ordered]@{schema='cc02-outer-bounded-late-settlement-v1';recordedAt=(Get-Date).ToString('o');cases=$row;
+    candidate=$name;candidateBytes=$candidate.Length;candidateSha256=(Sha $candidate);
+    candidateMvid=$assembly.ManifestModule.ModuleVersionId.ToString('D');linkedSources=$names;
+    baselineEarlyInFlightCalls=0;newExplicitObservationCalls=0;newExplicitObservationReadBytes=0;
+    timeoutCleanupCallsInPublicFixtureOnly=$row.unsettled.lateReapCalls;
+    formalStarts=0;protectedWrites=0;credentialReads=0;formalAdmission='INCOMPLETE'}
+Write-New (Join-Path $root 'CC02_FOUR_PHASE_BOUNDED_LATE_SETTLEMENT_ACTUAL_V1.json') (
+    $utf8.GetBytes(($result|ConvertTo-Json -Depth 13 -Compress)+[char]10))
+$result|ConvertTo-Json -Depth 13 -Compress

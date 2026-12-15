@@ -1,0 +1,113 @@
+"""Read-only PE/header audit and one new build receipt. Never load the DLL."""
+from pathlib import Path
+import json
+import re
+import struct
+from _sha2 import sha256
+
+BASE = Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+PROJECT = Path(r"D:\毕业设计\auth-lifecycle")
+BUILD = BASE / "G2_PLATFORM_ABI_BUILD_V1"
+TARGET = BUILD / "g2_platform_abi.cp312-win_amd64.pyd"
+data = TARGET.read_bytes()
+
+
+def need(value, code):
+    if not value:
+        raise RuntimeError(code)
+
+
+def item(path):
+    raw = path.read_bytes()
+    return {"path": str(path), "bytes": len(raw), "sha256": sha256(raw).hexdigest()}
+
+
+need(data[:2] == b"MZ", "DOS_HEADER")
+pe = struct.unpack_from("<I", data, 0x3c)[0]
+need(data[pe:pe + 4] == b"PE\0\0", "PE_SIGNATURE")
+machine, count, _, _, _, size, _ = struct.unpack_from("<HHIIIHH", data, pe + 4)
+optional = pe + 24
+need(machine == 0x8664 and struct.unpack_from("<H", data, optional)[0] == 0x20b, "AMD64_PE32PLUS")
+sections = []
+for index in range(count):
+    position = optional + size + index * 40
+    name = data[position:position + 8].rstrip(b"\0").decode("ascii")
+    virtual_size, virtual, raw_size, raw = struct.unpack_from("<IIII", data, position + 8)
+    sections.append((name, virtual_size, virtual, raw_size, raw))
+
+
+def offset(rva):
+    for _, virtual_size, virtual, raw_size, raw in sections:
+        if virtual <= rva < virtual + max(virtual_size, raw_size):
+            relative = rva - virtual
+            need(relative < raw_size, "RAW_BACKED_RVA")
+            return raw + relative
+    raise RuntimeError("UNMAPPED_RVA")
+
+
+def string(rva):
+    start = offset(rva)
+    return data[start:data.index(0, start)].decode("ascii")
+
+
+export_rva, _ = struct.unpack_from("<II", data, optional + 112)
+directory = offset(export_rva)
+names_count = struct.unpack_from("<I", data, directory + 24)[0]
+name_table = offset(struct.unpack_from("<I", data, directory + 32)[0])
+exports = [string(struct.unpack_from("<I", data, name_table + 4*i)[0]) for i in range(names_count)]
+need(exports == ["PyInit_g2_platform_abi"], "MODULE_EXPORT")
+import_rva, _ = struct.unpack_from("<II", data, optional + 120)
+position = offset(import_rva)
+imports = []
+while True:
+    original, _, _, name, first = struct.unpack_from("<IIIII", data, position)
+    if not any((original, name, first)):
+        break
+    symbols, slot = [], offset(original or first)
+    while True:
+        value = struct.unpack_from("<Q", data, slot)[0]
+        if value == 0:
+            break
+        symbols.append("ordinal:" + str(value & 0xffff) if value >> 63 else string(value + 2))
+        slot += 8
+    imports.append({"dll": string(name), "symbols": symbols})
+    position += 20
+scope = json.loads((BASE / "G2_PLATFORM_ABI_EXTENSION_SCOPE_V1.json").read_bytes())
+all_symbols = {symbol for row in imports for symbol in row["symbols"]}
+need(set(scope["original_API_order_preserved"] + scope["additional_API_order"]) <= all_symbols,
+     "ALL_FIXED_APIS_IN_IMPORTS")
+need({row["dll"].lower() for row in imports} == {"kernel32.dll", "advapi32.dll", "python312.dll",
+     "vcruntime140.dll", "api-ms-win-crt-runtime-l1-1-0.dll"}, "DIRECT_IMPORT_SURFACE")
+log_raw = (BUILD / "compiler.stdout.txt").read_bytes()
+try:
+    log = log_raw.decode("utf-8-sig")
+except UnicodeDecodeError:
+    log = log_raw.decode("gb18030")
+need(not re.search(r"warning C\d|warning LNK|警告 C\d|警告 LNK", log, re.IGNORECASE), "NO_WARNINGS")
+headers = []
+for line in log.splitlines():
+    match = re.match(r"\s*(?:Note:\s*including file:|注意:\s*包含文件:)\s*(.+)", line)
+    if match:
+        path = Path(match.group(1).strip())
+        need(path.is_file(), "INCLUDED_HEADER_EXISTS")
+        if str(path) not in {r["path"] for r in headers}:
+            headers.append(item(path))
+source = item(PROJECT / "native/g2_platform_abi.c")
+old = item(PROJECT / "native/r62_direct_abi.c")
+need(old["sha256"] == "f667fc738f5db3d23a9b9cfba98e05905e0ca7dba2ed6f099ba427b174cf464a", "OLD_C_PRESERVED")
+report = {"schema": "g2-platform-abi-build-and-pe-audit/1", "state": "BUILT_NOT_LOADED",
+    "source": source, "recipe": item(PROJECT / "scripts/build_g2_platform_abi.ps1"),
+    "binary": item(TARGET), "old_source_preserved": old,
+    "old_recipe": item(PROJECT / "scripts/build_r62_direct_abi.ps1"),
+    "exports": exports, "imports": imports, "image_virtual_bytes": struct.unpack_from("<I", data, optional + 56)[0],
+    "flags_W4_WX": True, "compiler_stderr_bytes": (BUILD / "compiler.stderr.txt").stat().st_size,
+    "headers_after_build": headers, "header_count": len(headers),
+    "header_provenance_scope": "actual showIncludes paths and after-build bytes; no claim of immutable header custody during compilation",
+    "files": [item(path) for path in sorted(BUILD.iterdir()) if path.is_file()],
+    "loads": 0, "formal_Native_runs": 0, "formal_R56_runs": 0,
+    "complete_G4_qualified": False, "complete_resource_qualified": False}
+output = BASE / "G2_PLATFORM_ABI_BUILD_AND_PE_V1.json"
+with output.open("xb") as file:
+    file.write(json.dumps(report, ensure_ascii=False, indent=2).encode() + b"\n")
+print(json.dumps({"record": str(output), "binary": report["binary"], "direct_imports": len(imports),
+    "headers": len(headers), "compiled_API_count": 41, "loads": 0}, ensure_ascii=False))

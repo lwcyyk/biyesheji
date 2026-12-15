@@ -1,0 +1,292 @@
+import sys
+
+boot_code_opens=[]
+boot_dll_requests=[]
+boot_audit_active=True
+boot_code_suffixes=('.py','.pyc','.pyd','.dll','.exe')
+
+
+def collect_bootstrap_source(event,args):
+    if not boot_audit_active or not args or not isinstance(args[0],str):
+        return
+    path=args[0]
+    if event=='ctypes.dlopen':
+        destination=boot_dll_requests
+    elif event=='open' and path.casefold().endswith(boot_code_suffixes):
+        destination=boot_code_opens
+    else:
+        return
+    if len(path)>1023 or len(destination)>=256:
+        raise ValueError('BOOT_RECIPE_SOURCE_AUDIT_CAP')
+    destination.append(path)
+
+
+sys.addaudithook(collect_bootstrap_source)
+
+
+import ctypes
+import json
+import msvcrt
+import os
+import sys
+from _sha2 import sha256
+from contextlib import ExitStack
+
+
+def require_boot(condition,label):
+    if not condition:
+        raise ValueError(label)
+
+
+_boot_kernel=None
+_boot_file_info=None
+
+
+def boot_kernel_library():
+    global _boot_kernel
+    if _boot_kernel is None:
+        _boot_kernel=ctypes.WinDLL(r'C:\Windows\System32\kernel32.dll',use_last_error=True)
+    return _boot_kernel
+
+
+def boot_file_id_function():
+    global _boot_file_info
+    if _boot_file_info is None:
+        _boot_file_info=boot_kernel_library().GetFileInformationByHandleEx
+        _boot_file_info.argtypes=[ctypes.c_void_p,ctypes.c_int,ctypes.c_void_p,ctypes.c_uint32]
+        _boot_file_info.restype=ctypes.c_int
+    return _boot_file_info
+
+
+def source_file_id(stream):
+    query=boot_file_id_function()
+    data=(ctypes.c_ubyte*24)()
+    h=msvcrt.get_osfhandle(stream.fileno())
+    require_boot(query(h,18,ctypes.byref(data),24),'BOOT_RECIPE_FILE_ID_QUERY')
+    raw=bytes(data)
+    return f'{int.from_bytes(raw[:8],"little"):016x}'+raw[8:].hex()
+
+
+def original_bytes(stream,record):
+    before=source_file_id(stream)
+    require_boot(before==record['identity'],'BOOT_RECIPE_ORIGINAL_FILE_ID')
+    size=record['bytes']
+    require_boot(type(size) is int and 0<size<=131072,'BOOT_RECIPE_SOURCE_WIDTH')
+    raw=stream.read(size+1)
+    require_boot(len(raw)==size and sha256(raw).hexdigest()==record['sha256'],'BOOT_RECIPE_SOURCE_DIGEST')
+    require_boot(source_file_id(stream)==before,'BOOT_RECIPE_SOURCE_ID_CHANGED')
+    return raw
+
+
+def identify_bootstrap_dll(path,approved_paths,mapped_leaf_counts):
+    normalized=os.path.normcase(os.path.normpath(path))
+    if os.path.isabs(path):
+        return normalized in approved_paths
+    if not path or os.path.basename(normalized)!=normalized:
+        return False
+    if not os.path.splitext(normalized)[1]:
+        normalized+='.dll'
+    return mapped_leaf_counts.get(normalized)==1
+
+
+def bind_boot_image_backings(module_handles,images,plan,ntdll):
+    library=boot_kernel_library()
+    HANDLE=ctypes.c_void_p
+    DWORD=ctypes.c_uint32
+    pointer=ctypes.c_void_p
+
+    def function(module,name,result,*arguments):
+        value=getattr(module,name)
+        value.restype,value.argtypes=result,arguments
+        return value
+
+    open_file=function(library,'CreateFileW',HANDLE,ctypes.c_wchar_p,DWORD,DWORD,pointer,DWORD,DWORD,HANDLE)
+    make_map=function(library,'CreateFileMappingW',HANDLE,HANDLE,pointer,DWORD,DWORD,DWORD,ctypes.c_wchar_p)
+    view_file=function(library,'MapViewOfFile',pointer,HANDLE,DWORD,DWORD,DWORD,ctypes.c_size_t)
+    compare=function(ntdll,'NtAreMappedFilesTheSame',ctypes.c_long,pointer,pointer)
+    unmap=function(library,'UnmapViewOfFile',ctypes.c_int,pointer)
+    close=function(library,'CloseHandle',ctypes.c_int,HANDLE)
+    query=boot_file_id_function()
+    counts={}
+    requests=0
+    peak_objects=0
+
+    def call(api,*args,read=0):
+        nonlocal requests
+        counts[api.__name__]=counts.get(api.__name__,0)+1
+        requests+=read
+        return api(*args)
+
+    def facts(handle):
+        file_info,std=(ctypes.c_ubyte*24)(),(ctypes.c_ubyte*24)()
+        require_boot(call(query,handle,18,ctypes.byref(file_info),24,read=24),'BOOT_MAPPED_FILE_ID')
+        require_boot(call(query,handle,1,ctypes.byref(std),24,read=24),'BOOT_MAPPED_FILE_STANDARD')
+        identity=bytes(file_info)
+        shape=bytes(std)
+        links=int.from_bytes(shape[16:20],'little')
+        require_boot(links>0 and not any(shape[20:22]),'BOOT_MAPPED_FILE_SHAPE')
+        return (f'{int.from_bytes(identity[:8],"little"):016x}'+identity[8:].hex(),
+                int.from_bytes(shape[8:16],'little',signed=True))
+
+    catalogue={os.path.normcase(os.path.normpath(row['path'])):row for row in plan['runtime_sources']}
+    rows=[]
+    for base,path in zip(module_handles,images,strict=True):
+        known=catalogue[os.path.normcase(os.path.normpath(path))]
+        original=call(open_file,path,0x80020080,1,None,3,0x00200000,None)
+        require_boot(original and original!=ctypes.c_void_p(-1).value,'BOOT_MAPPED_ORIGINAL_OPEN:'+path)
+        peak_objects=max(peak_objects,1)
+        try:
+            before=facts(original)
+            require_boot(before==(known['identity'],known['bytes']) and before[1]>0,
+                         'BOOT_MAPPED_CATALOGUE_FILE_ID_OR_LENGTH:'+path)
+            section=call(make_map,original,None,2,0,0,None)
+            require_boot(section,'BOOT_MAPPED_SECTION:'+path)
+            peak_objects=max(peak_objects,2)
+            try:
+                width=min(4096,before[1])
+                window=call(view_file,section,4,0,0,width)
+                require_boot(window,'BOOT_MAPPED_READ_WINDOW:'+path)
+                try:
+                    status=call(compare,base,window)
+                    require_boot(status==0,'BOOT_MAPPED_BACKING_UNCONFIRMED:'+path+':'+str(status))
+                finally:
+                    require_boot(call(unmap,window),'BOOT_MAPPED_UNMAP_UNCONFIRMED:'+path)
+            finally:
+                require_boot(call(close,section),'BOOT_MAPPED_SECTION_CLOSE_UNCONFIRMED:'+path)
+            require_boot(facts(original)==before,'BOOT_MAPPED_ORIGINAL_CHANGED:'+path)
+        finally:
+            require_boot(call(close,original),'BOOT_MAPPED_FILE_CLOSE_UNCONFIRMED:'+path)
+        rows.append({'path':path,'identity':before[0],'bytes':before[1],'same_ntstatus':status,
+                     'mapped_window_bytes':width,'file_and_section_closed':True})
+    return {'objects':rows,'selected_native_calls':sum(counts.values()),'api_calls':counts,
+            'metadata_requested_bytes':requests,'peak_query_and_section_handles':peak_objects,
+            'scope':'Live image and checked data view refer to the same observed backing object.'}
+
+
+def verify_bootstrap_sources(plan):
+    global boot_audit_active
+    stack=boot_kernel_library()
+    ntdll=ctypes.WinDLL(r'C:\Windows\System32\ntdll.dll',use_last_error=True)
+    DWORD=ctypes.c_uint32
+    HANDLE=ctypes.c_void_p
+    current=stack.GetCurrentProcess
+    current.argtypes=[]
+    current.restype=HANDLE
+    enum=stack.K32EnumProcessModulesEx
+    enum.argtypes=[HANDLE,ctypes.POINTER(HANDLE),DWORD,ctypes.POINTER(DWORD),DWORD]
+    enum.restype=ctypes.c_int
+    get_name=stack.K32GetModuleFileNameExW
+    get_name.argtypes=[HANDLE,HANDLE,ctypes.POINTER(ctypes.c_wchar),DWORD]
+    get_name.restype=DWORD
+    process=current()
+    modules=(HANDLE*256)()
+    size=ctypes.c_uint32()
+    require_boot(enum(process,modules,ctypes.sizeof(modules),ctypes.byref(size),3),'BOOT_RECIPE_MAPPED_ENUM')
+    require_boot(0<size.value<=ctypes.sizeof(modules) and size.value%ctypes.sizeof(HANDLE)==0,
+                 'BOOT_RECIPE_MAPPED_COUNT')
+    num=size.value//ctypes.sizeof(HANDLE)
+    images=[]
+    for offset in range(num):
+        buffer=ctypes.create_unicode_buffer(1024)
+        width=get_name(process,modules[offset],buffer,len(buffer))
+        require_boot(0<width<len(buffer),'BOOT_RECIPE_MAPPED_PATH_WIDTH')
+        images.append(buffer.value)
+    boot_audit_active=False
+
+    def key(path):
+        return os.path.normcase(os.path.normpath(path))
+
+    allowed={key(row['path']) for row in plan['runtime_sources']}
+    require_boot(len(allowed)==167,'BOOT_RECIPE_SOURCE_PATH_SET')
+    for path in boot_code_opens:
+        require_boot(os.path.isabs(path) and key(path) in allowed,'BOOT_RECIPE_UNLISTED_CODE_OPEN:'+path)
+    for path in images:
+        require_boot(os.path.isabs(path) and key(path) in allowed,'BOOT_RECIPE_UNLISTED_MAPPED_IMAGE:'+path)
+    names={}
+    for path in images:
+        leaf=os.path.basename(key(path))
+        names[leaf]=names.get(leaf,0)+1
+    for path in boot_dll_requests:
+        require_boot(identify_bootstrap_dll(path,allowed,names),'BOOT_RECIPE_DLL_REQUEST_UNRESOLVED:'+path)
+    bindings=bind_boot_image_backings(modules[:num],images,plan,ntdll)
+    return {'code_opens':boot_code_opens,'dll_request_labels':boot_dll_requests,'named_mapped_images':images,
+            'physical_backing_bindings':bindings,
+            'selected_native_calls':2+num,
+            'scope':'Observed code opens and named images after entry. Parent must hold approved sources before create.'}
+
+
+def require(value, issue):
+    if not value:
+        raise ValueError(issue)
+
+def positive_hex(value, width):
+    return type(value) is str and len(value) == width and all(c in "0123456789abcdef" for c in value)
+
+def positive_capsule(plan, dynamic):
+    names = ("directory", "private_sddl", "contract_ref", "ack_read_handle", "shared_deadline")
+    policy = ("schema", "observer_limits", "authority_birth", "authority_limits", "terminal_timeout_ms")
+    handoff = ("authority_pipe_handle", "authority_process_handle", "control_directory_reference")
+    require(type(dynamic) is dict and set(dynamic) == set(names) | {"positive_handoff"},
+            "POSITIVE_RECIPE_DYNAMIC_SHAPE")
+    formal = plan.get("native_positive")
+    require(type(formal) is dict and set(formal) == set(policy)
+            and formal["schema"] == "g2-native-positive-observer-capsule/1",
+            "POSITIVE_RECIPE_PINNED_POLICY_REQUIRED")
+    live = dynamic["positive_handoff"]
+    require(type(live) is dict and set(live) == set(handoff), "POSITIVE_RECIPE_HANDOFF_SHAPE")
+    handles = (dynamic["ack_read_handle"], live["authority_pipe_handle"], live["authority_process_handle"])
+    require(all(type(handle) is int and 0 < handle < 2**64 for handle in handles)
+            and len(set(handles)) == 3, "POSITIVE_RECIPE_HANDOFF_HANDLES")
+    directory_reference = live["control_directory_reference"]
+    require(type(directory_reference) is dict and directory_reference.get("path") == dynamic["directory"]
+            and positive_hex(directory_reference.get("identity"), 48)
+            and positive_hex(directory_reference.get("descriptor_sha256"), 64)
+            and type(directory_reference.get("ordinary_maximum")) is int
+            and 0 <= directory_reference["ordinary_maximum"] <= 0xffffffff
+            and not directory_reference["ordinary_maximum"] & 0xD0156,
+            "POSITIVE_RECIPE_CONTROL_DIRECTORY")
+    native_positive = {key: formal[key] for key in policy}
+    native_positive.update({key: live[key] for key in handoff})
+    return {
+        "directory": dynamic["directory"], "private_sddl": dynamic["private_sddl"],
+        "source_records": plan["observer_source_records"], "runtime_sources": plan["runtime_sources"],
+        "contract_ref": dynamic["contract_ref"], "ack_read_handle": dynamic["ack_read_handle"],
+        "shared_deadline": dynamic["shared_deadline"], "native_positive": native_positive,
+    }
+
+def read_bootstrap_recipe():
+    require_boot(len(sys.argv)==5,'BOOT_RECIPE_ARGUMENTS')
+    width,checksum=int(sys.argv[1]),sys.argv[2]
+    require_boot(0<width<=4096,'BOOT_RECIPE_WIDTH')
+    with ExitStack() as inputs:
+        originals=[]
+        for value in sys.argv[3:]:
+            handle=int(value)
+            descriptor=msvcrt.open_osfhandle(handle,os.O_RDONLY|os.O_BINARY)
+            try:
+                stream=os.fdopen(descriptor,'rb',buffering=0)
+            except BaseException:
+                os.close(descriptor)
+                raise
+            originals.append(inputs.enter_context(stream))
+        raw=sys.stdin.buffer.read(width+1)
+        require_boot(len(raw)==width and sha256(raw).hexdigest()==checksum,'BOOT_RECIPE_WIRE_DIGEST')
+        recipe=json.loads(raw)
+        require_boot(recipe['schema']=='g2-v650-observer-positive-bootstrap-recipe/1','BOOT_RECIPE_SCHEMA')
+        plan_bytes=original_bytes(originals[0],recipe['plan'])
+        driver=original_bytes(originals[1],recipe['driver'])
+    plan=json.loads(plan_bytes)
+    dynamic=recipe['dynamic']
+    require_boot(plan['runtime_source_count']==167 and len(plan['runtime_sources'])==167,'BOOT_RECIPE_SOURCE_COUNT')
+    capsule=positive_capsule(plan,dynamic)
+    prefix=('CAPSULE = '+repr(capsule)+'\n').encode('utf-8')
+    digest=sha256(prefix)
+    digest.update(driver)
+    size=len(prefix)+len(driver)
+    require_boot(size<=262144 and {'bytes':size,'sha256':digest.hexdigest()}==recipe['expanded'],
+                 'BOOT_RECIPE_EXPANDED_DIGEST')
+    return capsule,driver,verify_bootstrap_sources(plan)
+
+
+capsule,driver,footprint=read_bootstrap_recipe()
+exec(compile(driver,'<v650-positive-bound-bootstrap>','exec'),{'__name__':'__main__','CAPSULE':capsule,'BOOTSTRAP_FOOTPRINT':footprint})

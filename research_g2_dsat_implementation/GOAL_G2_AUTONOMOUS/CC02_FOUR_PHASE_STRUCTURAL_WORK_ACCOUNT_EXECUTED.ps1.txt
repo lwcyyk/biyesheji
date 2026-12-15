@@ -1,0 +1,105 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$enc=[Text.UTF8Encoding]::new($false,$true)
+function Read-Text([string]$name){[IO.File]::ReadAllText((Join-Path $root $name),$enc)}
+function Sha([byte[]]$b){[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant()}
+function Sum($values){[int](($values | Measure-Object -Sum).Sum)}
+$oldBuild=Read-Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$i=$oldBuild.IndexOf('$runtime=')
+$j=$oldBuild.IndexOf('$test=Build ')
+if($i -lt 0 -or $j -le $i){throw 'Baseline compiler definition'}
+$compiler=$oldBuild.Substring($i,$j-$i)
+. ([ScriptBlock]::Create($compiler))
+$native='CC02_RUNNER_V24_NATIVE.dll'
+$nativeSource='CC02_RUNNER_V24_NATIVE.cs.txt'
+$nativeBytes=Build 'CC02RunnerNativeV24DirectorySync' @((Read-Text $nativeSource))
+$nativeOriginal=[IO.File]::ReadAllBytes((Join-Path $root $native))
+if(![Linq.Enumerable]::SequenceEqual[byte]($nativeBytes,$nativeOriginal)){throw 'Runner native code mismatch'}
+$nativeDigest=Sha $nativeBytes
+$runner='CC02_SYNTHETIC_SLOT_RUNNER_V28.ps1'
+$runnerText=Read-Text $runner
+$runnerDigest=Sha ([IO.File]::ReadAllBytes((Join-Path $root $runner)))
+if(!$runnerText.Contains($nativeDigest)){throw 'Runner native binding'}
+[System.Management.Automation.Language.Token[]]$tokens=$null
+[System.Management.Automation.Language.ParseError[]]$errors=$null
+$null=[System.Management.Automation.Language.Parser]::ParseInput($runnerText,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw 'Runner static parser rejection'}
+
+$sourceBuild=Read-Text 'CC02_FOUR_PHASE_SUPERVISOR_EMBEDDED_TPA_BUILD_V1.json' | ConvertFrom-Json -AsHashtable
+if($runnerDigest -cne $sourceBuild.binding.sha256){throw 'Supervisor Runner binding'}
+$supervisorOriginal=[IO.File]::ReadAllBytes((Join-Path $root $sourceBuild.build))
+$receiverName='CC02_SYNTHETIC_SLOT_SUPERVISOR_V22.ps1'
+$receiver=[regex]::Match((Read-Text $receiverName),'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$receiver){throw 'Receiver source boundary'}
+$supervisorCompiler=$compiler.Replace('.WithOptimizationLevel(','.WithAllowUnsafe($true).WithOptimizationLevel(').
+    Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([ScriptBlock]::Create($supervisorCompiler))
+$parts=@($receiver)+@(foreach($name in $sourceBuild.linkedSources){if($name -cne $receiverName){Read-Text $name}})
+$supervisorBytes=Build 'CC02SupervisorEmbeddedTpaCandidateV43' $parts
+if(![Linq.Enumerable]::SequenceEqual[byte]($supervisorBytes,$supervisorOriginal) -or
+   (Sha $supervisorBytes) -cne $sourceBuild.buildSha){throw 'V43 Receiver binary mismatch'}
+
+$startup=[ordered]@{
+    evidencePayloadPeer=1;recipient=3;recipientToken=5;localIdentityAndImpersonate=4;service=1;desktop=8;
+    folderPins=(5+7*4);powershellPin=(4+8);probePin=(4+4);missingLeaves=8;
+    sharedJournal=5;admissionRecord=2;credentialReadPrecharged=1;initialRecord=4
+}
+# Explicit work precharges; the grouping preserves the physical operations in each branch.
+$ordinary=[ordered]@{
+    pipes=2;creation=5;birthAndJob=3;roleToken=4;offer=3;readScheduling=2;
+    resume=1;threadRelease=1;terminalAndReadJoin=4;twoPipeConnectAndPeerChecks=4;stdoutReads=4;stderrReads=5;remainingReleases=3
+}
+$writer=[ordered]@{
+    pipes=6;creation=1;birth=2;parentEndsRelease=4;roleToken=4;offer=3;readScheduling=2;
+    resume=1;threadRelease=1;terminalAndReadJoin=4;stdoutReads=4;stderrReads=5;remainingReleases=2
+}
+$o=Sum $ordinary.Values
+$w=Sum $writer.Values
+$r=$w+1
+$structured=[ordered]@{
+    startup=Sum $startup.Values
+    beforePass=$o-4+3
+    beforeSeal=4
+    writerPass=$w-4+2
+    writerSealTransitionAndRestart=(4+20+2+6+4+1)
+    recoveryPass=$r-4+3
+    recoveryCredential=1
+    afterPass=$o-4+3
+    afterFailedPrefix=$o
+}
+$prefix=$structured.startup+$structured.beforePass+$structured.beforeSeal+$structured.writerPass+
+    $structured.writerSealTransitionAndRestart+$structured.recoveryPass+$structured.recoveryCredential
+$runnerPass=$prefix+$structured.afterPass
+$runnerMaximum=$prefix+[Math]::Max($structured.afterPass,$structured.afterFailedPrefix)
+$receiverWork=[ordered]@{preparedAuthAndCreatedPair=0;workerEpochImageAndToken=9;pipeCreationAndResume=4;
+    channelConnection=3;workerBootstrapSend=2;firstJournal=3;firstOffer=5;threeNextOffers=(3*10);finalOrRejectedRead=1}
+$receiverMaximum=Sum $receiverWork.Values
+if($structured.startup -ne 95 -or $o -ne 41 -or $w -ne 39 -or $r -ne 40 -or
+    $runnerPass -ne 293 -or $runnerMaximum -ne 294 -or $receiverMaximum -ne 57){throw 'Structural sums'}
+$supervisorAdded=[ordered]@{authorityRead=7;inheritedMessage=3;hostOwnerTokenAndJob=6;adoptMaster=3;createWorkerAndJob=2}
+$runnerBootstrapAdded=[ordered]@{pipeConnectAndMessageRead=4;sourceBinder=8;sourceBorrowRelease=1}
+$prev=Read-Text 'CC02_FOUR_PHASE_OUTER_PIN_FILE_ALL_ACTUAL_V1.json' | ConvertFrom-Json -AsHashtable
+$base=(432+310+78+32+6+5+$prev.conditionalPreDispatchCalls)
+$reconciled=$base-(310-$runnerMaximum)-(78-$receiverMaximum)
+$withRecovered=$reconciled+(Sum $supervisorAdded.Values)+(Sum $runnerBootstrapAdded.Values)
+if($base -ne 932 -or $reconciled -ne 895 -or $withRecovered -ne 929){throw 'Qualified interpretation sums'}
+$out=[ordered]@{schema='cc02-runner-receiver-structural-work-account-v1';recordedAt=(Get-Date).ToString('o');
+    nativeByteRebuildMatches=$true;nativeBytes=$nativeBytes.Length;nativeSha256=$nativeDigest;
+    supervisorByteRebuildMatches=$true;supervisorBytes=$supervisorBytes.Length;supervisorSha256=Sha $supervisorBytes;
+    runnerPowerShellStaticParsed=$true;runnerSha256=$runnerDigest;
+    runnerStartup=$startup;ordinaryNativeWork=$ordinary;writerNativeWork=$writer;runnerPath=$structured;
+    runnerSuccessWork=$runnerPass;runnerStructuralWorkMaximum=$runnerMaximum;previousRunnerWorkGate=310;
+    receiverWork=$receiverWork;receiverStructuralWorkMaximum=$receiverMaximum;previousReceiverWorkGate=78;
+    supervisorNewlyAttributedWork=$supervisorAdded;bootstrapNewlyAttributedWork=$runnerBootstrapAdded;
+    formerConditionalSubtotal=$base;sameScopeRefinedSubtotal=$reconciled;
+    trackedSubtotalIncludingNewAttribution=$withRecovered;remainingRelativeToWorkCap=$withRecovered-896;
+    excludesOuterLaneReadsAndOtherUnpricedWork=$true;isRuntimeLowerBound=$false;isJointUpperBound=$false;
+    formalRuntimeTests=0;formalStarts=0;credentialReads=0;protectedWrites=0}
+$file=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_STRUCTURAL_WORK_ACCOUNT_ACTUAL_V1.json'),
+    [IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try {
+    $json=$out|ConvertTo-Json -Depth 15 -Compress
+    $file.Write($enc.GetBytes($json+[char]10))
+    $file.Flush($true)
+}finally{$file.Dispose()}
+$out|ConvertTo-Json -Depth 15 -Compress

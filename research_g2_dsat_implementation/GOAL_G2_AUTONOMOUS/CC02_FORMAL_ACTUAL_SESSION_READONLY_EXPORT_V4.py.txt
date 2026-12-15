@@ -1,0 +1,65 @@
+"""Read only the completed frozen session; no seed, credential or runtime action."""
+from pathlib import Path
+import base64,hashlib,importlib.util,json,struct,sys,traceback
+R=Path(r"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS")
+P=json.loads((R/"CC02_FORMAL_FINAL_DISPATCH_PACKAGE_V2.json").read_bytes())
+source=Path(r"D:\毕业设计\auth-lifecycle\scripts\cc02_windows_host.py");blob=source.read_bytes()
+if hashlib.sha256(blob).hexdigest()!=P["host_sha256"]:raise RuntimeError("EXPORT_SOURCE_CHANGED")
+spec=importlib.util.spec_from_loader("_cc02_post_run_reader",None,origin=str(source));m=importlib.util.module_from_spec(spec);m.__file__=str(source);sys.modules[spec.name]=m;exec(compile(blob,str(source),"exec"),m.__dict__)
+api=m.Win32(m.new_budget());out={"schema":"cc02-actual-formal-session-readonly-export-v1","state":"UNKNOWN","reader_starts_formal_processes":0,"reader_reads_seed_or_approval":0,"credentials_read":0,"files":[]}
+def read(path,maximum,expected=None,exclusive=False):
+ path=Path(path);m.need(path.is_relative_to(m.ARCHIVE) or path.is_relative_to(m.CODE_ROOT),"EXPORT_ROOT")
+ if exclusive:
+  with api.open(path,0x80020080,share=0) as h:
+   before=api.identity(h,path);m.need(before["bytes"]<=maximum,"EXPORT_BOUND");pieces=[];left=before["bytes"]
+   while left:
+    part=api.read(h,min(left,65536));m.need(part,"EXPORT_SHORT");pieces.append(part);left-=len(part)
+   m.need(api.read(h,1)==b"" and api.identity(h,path)==before,"EXPORT_SAME_CLOSED_OBJECT")
+   desc=api.descriptor(h);m.need(desc["owner"]=="S-1-5-32-544" and desc["protected"],"EXPORT_PROTECTED_RECEIPT")
+  raw=b"".join(pieces);facts=before
+ else:facts,raw=api.file_bytes(path,maximum)
+ digest=m.digest(raw)
+ if expected:m.need(digest==expected["sha256"] and facts["identity"]==expected["identity"] and len(raw)==expected["bytes"],"EXPORT_ARTIFACT_EXACT")
+ out["files"].append({"path":str(path),"identity":facts["identity"],"bytes":len(raw),"sha256":digest,"exclusive_reopen":exclusive,"base64":base64.b64encode(raw).decode()})
+ return raw
+try:
+ out["reader"]=m.verified_admin(api,job_free=False)
+ manifest_raw=read(P["manifest"],16384)
+ m.need(m.digest(manifest_raw)==P["manifest_sha256"],"EXPORT_EXACT_MANIFEST")
+ out["manifest"]=json.loads(manifest_raw)
+ out["durable_epochs"]={}
+ for epoch in ("observer.consumed","session.consumed"):
+  out["durable_epochs"][epoch]=json.loads(read(Path(P["receipt"]).parent/epoch,4096))
+ raw=read(P["receipt"],8736,exclusive=True)
+ m.need(raw[:16]==b"CC02-CONSOLE-V1\0" and len(raw)>=544,"CONSOLE_SEAL_PREFIX")
+ m.need(hashlib.sha256(raw[:-32]).digest()==raw[-32:],"CONSOLE_SEAL_SHA")
+ stdout_n,stderr_n=struct.unpack_from("<II",raw,72)
+ m.need(stdout_n<=4096 and stderr_n<=4096 and len(raw)==512+stdout_n+stderr_n+32,"CONSOLE_SEAL_WIDTH")
+ con={"version":struct.unpack_from("<I",raw,16)[0],"state":struct.unpack_from("<I",raw,20)[0],"pid":struct.unpack_from("<I",raw,24)[0],"created":str(struct.unpack_from("<Q",raw,32)[0]),"exited":str(struct.unpack_from("<Q",raw,40)[0]),"exit":struct.unpack_from("<I",raw,48)[0],"flags":struct.unpack_from("<I",raw,52)[0],"working_set":struct.unpack_from("<Q",raw,56)[0],"private_commit":struct.unpack_from("<Q",raw,64)[0],"calls":struct.unpack_from("<I",raw,80)[0],"tail_calls":struct.unpack_from("<I",raw,84)[0],"read_requests":struct.unpack_from("<Q",raw,88)[0],"tail_read_requests":struct.unpack_from("<Q",raw,96)[0],"write_requests":struct.unpack_from("<Q",raw,104)[0],"tail_write_requests":struct.unpack_from("<Q",raw,112)[0],"console_pid":struct.unpack_from("<I",raw,232)[0],"console_created":str(struct.unpack_from("<Q",raw,240)[0]),"stdout_eof":bool(struct.unpack_from("<I",raw,52)[0]&2),"stderr_eof":bool(struct.unpack_from("<I",raw,52)[0]&4),"originals_closed":bool(struct.unpack_from("<I",raw,52)[0]&8)}
+ embedded_id=f"{int.from_bytes(raw[136:144],'little'):016x}"+raw[144:160].hex()
+ m.need(embedded_id==next(v["identity"] for v in out["files"] if v["path"]==P["receipt"]) and raw[160:192].hex()==P["host_sha256"] and raw[192:224].hex()==P["manifest_sha256"] and con["console_pid"]==P["console"]["pid"] and con["console_created"]==P["console"]["created_filetime"],"CONSOLE_SEAL_BINDINGS")
+ out["console_receipt"]=con;out["observer_stdout"]=raw[512:512+stdout_n].decode("utf-8");out["observer_stderr"]=raw[512+stdout_n:-32].decode("utf-8")
+ if stdout_n:
+  report=json.loads(out["observer_stdout"]);out["observer_result"]=report
+  observer=json.loads(read(report["evidence"]["path"],16384,report["evidence"]));out["observer"]=observer
+  for a in observer.get("manager_streams",[]):read(a["path"],4096,a)
+  ms=observer.get("manager_summary")
+  if ms is not None and ms.get("evidence"):
+   manager=json.loads(read(ms["evidence"]["path"],131072,ms["evidence"]));out["manager"]=manager
+   out["durable_case_records"]={}
+   for c in manager.get("cases",[]):
+    for a in c["result"]["artifacts"]:read(a["path"],16384,a)
+    records={}
+    for name in ("source_bindings","grant","manifest","commit","launch_approval","launch_handoff","launch_ack","bootstrap","read_ack_wire","allow_parse"):
+     records[name]=base64.b64encode(read(m.ARCHIVE/"authority"/c["attempt_id"]/name,4096)).decode()
+    out["durable_case_records"][c["case"]]=records
+ api.budget.charge("open_same_final_console")
+ with m.OwnedHandle(api,api.OpenProcess(0x1410,False,P["console"]["pid"]),"final_console") as ph:
+  f=api.fingerprint(ph,expected_pid=P["console"]["pid"])
+  m.need(str(f["created"])==P["console"]["created_filetime"],"FINAL_CONSOLE_BIRTH")
+  out["final_console"]={"process":f,"peak":api.peak(ph)}
+ out["archive_after"]=m.archive_inventory(api)
+ out["state"]="EXPORT_COMPLETE" if con["exit"]==0 and con["flags"]==31 else "EXPORTED_NONZERO_OR_UNKNOWN"
+except BaseException:out["issue"]=traceback.format_exc()
+out["offline_reader_counter"]=api.budget.snapshot();out["accounting_boundary"]="This is post-experiment offline verification; every reader request is separately recorded, never claimed as an experiment role's runtime usage."
+with (R/"CC02_FORMAL_ACTUAL_SESSION_EXPORT_V4.json").open("xb") as f:f.write((json.dumps(out,ensure_ascii=False,separators=(",",":"))+"\n").encode())

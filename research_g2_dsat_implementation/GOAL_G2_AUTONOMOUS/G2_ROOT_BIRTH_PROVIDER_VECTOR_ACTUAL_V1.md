@@ -1,0 +1,9 @@
+# Synthetic Root birth with 35 inherited handles
+
+A separate ordinary-account Windows fixture created one synthetic Job and launched one fixed Root stand-in with the Entry candidate's 35-handle birth helper. The child validated all 20 added provider-handle values, rights and mappings, read the fixed stdin, wrote the six seven-byte lanes and exited 0. The Job reached its recorded empty terminal state, the holder released known handles, and all six lanes independently read back with their expected bytes and SHA-256 values.
+
+The existing and new provider-vector alias cases were rejected before creation. An early resume request was rejected, and a second request made after the older launch handles were closed but before the new provider duplicates were closed was also rejected. The fixture then closed those copies and resumed the child. This test used 20 distinct handles over one synthetic executable; it does not validate ten distinct system files or invoke the production `g2_entry_close_launch` wrapper.
+
+The holder recorded 343 work calls, 140 tail calls, a peak of 67 handles and 210,993 requested source bytes. Against the separate earlier 15-handle fixture, the differences were +174 work, +20 tail, +40 peak handles and +3,584 source bytes; the source difference equals the larger fixture executable. These are fixture observations, not a formal-run budget. The Entry allocation self-test's sample of 64 handles is smaller than this 67-handle fixture peak. The actual formal peak remains UNKNOWN, and the unqualified V8 plan and V15 capacity draft currently contain no `entry_limits` fields.
+
+The first strict compile stopped on printf type warning C4477 caused by the widened size expression; a cast fixed the fixture and both records are retained. Protected binaries and formal code remain unchanged. Earliest issuer, protected handoff and full B-H/R1-R8 remain open. Formal Native starts 0, quota 1.

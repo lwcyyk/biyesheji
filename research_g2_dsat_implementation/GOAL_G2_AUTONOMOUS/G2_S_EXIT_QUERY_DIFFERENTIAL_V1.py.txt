@@ -1,0 +1,97 @@
+"""Original C wait/caller-loop differential with memory CALL results only."""
+from pathlib import Path
+from hashlib import sha256
+import ast
+import json
+import subprocess
+import ctypes as c
+from ctypes import wintypes as w
+
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+P=Path(r'D:\毕业设计\auth-lifecycle\native')
+B=R/'G2_S_EXIT_QUERY_DIFFERENTIAL_V1';assert not B.exists();B.mkdir()
+builder=ast.parse((R/'G2_S_REPORT_WIDTH_BUILD_V1.py.txt').read_bytes())
+f=next(n for n in builder.body if isinstance(n,ast.FunctionDef)and n.name=='function')
+namespace={'re':__import__('re')};exec(compile(ast.Module(body=[f],type_ignores=[]),'<existing lexical extractor>','exec'),namespace)
+old=(P/'g2_native_supervisor_v5.c').read_text(encoding='utf-8')
+new=(P/'g2_native_supervisor_v6.c').read_text(encoding='utf-8')
+namespace['s']=old;wait_old=namespace['function']('wait_terminal');fail=namespace['function']('fail')
+namespace['s']=new;wait_new=namespace['function']('wait_terminal')
+prefix=new[:new.index('static const uint32_t sha_k')]
+before='until=C.epoch+115;while(!C.child.terminal&&now()<until){if(wait_terminal(1000))break;if(C.issue[0])return FALSE;}\n if(!C.child.terminal)return fail("OUTER_COLLECTION_CUTOFF",WAIT_TIMEOUT);'
+assert before in old and before in new
+program=prefix+'\n'+fail+r'''
+enum {MODE_QUERY_FALSE,MODE_STILL_ACTIVE,MODE_NORMAL,MODE_TIMEOUT};
+static unsigned mode,issued,attempted,exit_queries,wait_queries,cap;
+static double mock_time;
+static double now(void){return mock_time;}
+static uint64_t fake_call(Op op){
+ attempted++;if(issued>=cap){fail("ADMISSION_RESOURCE_LIMIT",1816);return 0;}issued++;
+ if(op==O_WAIT){wait_queries++;if(mode==MODE_TIMEOUT){mock_time+=1;return WAIT_TIMEOUT;}return WAIT_OBJECT_0;}
+ if(op==O_EXIT){exit_queries++;if(mode==MODE_QUERY_FALSE){C.last_error=5;return 0;}C.child.exit=mode==MODE_STILL_ACTIVE?STILL_ACTIVE:0;return 1;}
+ return 1;
+}
+#define CALL(OP,RD,WR,EXPR) fake_call(OP)
+static BOOL process_identity(HANDLE h,ProcessIdentity*id,BOOL final){
+ (void)h;(void)final;if(!fake_call(O_PID)||!fake_call(O_TIMES))return fail("MOCK_IDENTITY_FAILURE",5);id->terminal=TRUE;id->exited=123;return TRUE;
+}
+'''
+program+=wait_old.replace('wait_terminal(','wait_terminal_v5(',1)+'\n'+wait_new.replace('wait_terminal(','wait_terminal_v6(',1)+'\n'
+for version in (5,6):
+ program+='static BOOL loop_v%d(void){double until;'%version+before.replace('wait_terminal(','wait_terminal_v%d('%version)+'return TRUE;}\n'
+program+=r'''
+static int evaluate(const char*name,unsigned version,unsigned selected_mode,unsigned limit,int cleanup){
+ BOOL result;unsigned work;ZeroMemory(&C,sizeof(C));mode=selected_mode;issued=attempted=exit_queries=wait_queries=0;mock_time=0;cap=limit;
+ result=version==5?loop_v5():loop_v6();work=issued;
+ if(cleanup){mode=MODE_NORMAL;cap=400;C.tail=TRUE;if(!wait_terminal_v6(5000))return 2;}
+ printf("{\"case\":\"%s\",\"version\":%u,\"loop_result\":%s,\"work_issued\":%u,\"total_issued\":%u,\"attempted\":%u,\"query_calls\":%u,\"wait_calls\":%u,\"terminal\":%s,\"issue\":\"%s\",\"issue_error\":%lu}\n",name,version,result?"true":"false",work,issued,attempted,exit_queries,wait_queries,C.child.terminal?"true":"false",C.issue,C.issue_error);
+ return 0;
+}
+int main(void){
+ if(evaluate("query_false",5,MODE_QUERY_FALSE,12,0)||evaluate("query_false",6,MODE_QUERY_FALSE,12,0))return 2;
+ if(evaluate("still_active",5,MODE_STILL_ACTIVE,12,0)||evaluate("still_active",6,MODE_STILL_ACTIVE,12,0))return 2;
+ if(evaluate("normal",5,MODE_NORMAL,400,0)||evaluate("normal",6,MODE_NORMAL,400,0))return 2;
+ if(evaluate("timeout",5,MODE_TIMEOUT,400,0)||evaluate("timeout",6,MODE_TIMEOUT,400,0))return 2;
+ if(evaluate("query_false_then_independent_cleanup",6,MODE_QUERY_FALSE,12,1))return 2;
+ return 0;
+}
+'''
+source=B/'source.c';source.write_bytes(program.encode())
+vc=Path(r'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207');sdk=Path(r'C:\Program Files (x86)\Windows Kits\10')
+args=[str(vc/'bin/Hostx64/x64/cl.exe'),'/nologo','/TC','/std:c11','/O2','/W4','/MT','/utf-8',
+ '/I'+str(vc/'include'),'/I'+str(sdk/'Include/10.0.26100.0/ucrt'),'/I'+str(sdk/'Include/10.0.26100.0/shared'),'/I'+str(sdk/'Include/10.0.26100.0/um'),
+ '/Fo'+str(B/'fixture.obj'),str(source),'/link','/NOLOGO','/MACHINE:X64','/INCREMENTAL:NO','/NXCOMPAT','/DYNAMICBASE','/OUT:'+str(B/'fixture.exe'),
+ '/LIBPATH:'+str(vc/'lib/x64'),'/LIBPATH:'+str(sdk/'Lib/10.0.26100.0/um/x64'),'/LIBPATH:'+str(sdk/'Lib/10.0.26100.0/ucrt/x64'),'kernel32.lib']
+with(B/'compile.stdout.raw').open('xb')as out,(B/'compile.stderr.raw').open('xb')as err:
+ compiled=subprocess.run(args,cwd=B,stdin=subprocess.DEVNULL,stdout=out,stderr=err,timeout=60)
+assert compiled.returncode==0
+kernel=c.WinDLL('kernel32',use_last_error=True)
+query=kernel.GetProcessTimes;query.restype=w.BOOL;query.argtypes=[w.HANDLE]+[c.POINTER(c.c_ulonglong)]*4
+def born(h):
+ a,b,x,y=[c.c_ulonglong()for _ in range(4)];assert query(h,c.byref(a),c.byref(b),c.byref(x),c.byref(y));return str(a.value),str(b.value)
+with(B/'stdout.raw').open('xb',buffering=0)as out,(B/'stderr.raw').open('xb',buffering=0)as err:
+ process=subprocess.Popen([str(B/'fixture.exe')],stdin=subprocess.DEVNULL,stdout=out,stderr=err,cwd=B)
+ handle=w.HANDLE(int(process._handle));first=born(handle);exit_code=process.wait(timeout=10);last=born(handle)
+ assert exit_code==0 and first[0]==last[0]and int(last[1])>=int(last[0])>0;process._handle.Close()
+rows=[json.loads(line)for line in (B/'stdout.raw').read_bytes().splitlines()];assert len(rows)==9 and not(B/'stderr.raw').read_bytes()
+lookup={(x['case'],x['version']):x for x in rows}
+for label in ('query_false','still_active'):
+ assert lookup[label,5]['work_issued']==12 and lookup[label,5]['query_calls']==6
+ assert lookup[label,6]['work_issued']==2 and lookup[label,6]['query_calls']==1
+assert lookup['normal',5]['work_issued']==lookup['normal',6]['work_issued']==5
+assert lookup['normal',5]['terminal']and lookup['normal',6]['terminal']
+assert lookup['timeout',5]['work_issued']==lookup['timeout',6]['work_issued']==115
+assert rows[-1]['issue']=='ORIGINAL_EXIT_QUERY_UNKNOWN'and rows[-1]['terminal']and rows[-1]['total_issued']==7
+def ref(p):
+ b=p.read_bytes();return {'path':str(p),'bytes':len(b),'sha256':sha256(b).hexdigest()}
+result={'schema':'g2-original-wait-loop-query-error-differential/1','state':'PASS_9_MEMORY_CASES',
+ 'scope':'original wait functions and original work loop; CALL/clock/identity are fixed memory stubs; no actual native subject execution',
+ 'old_source':ref(P/'g2_native_supervisor_v5.c'),'new_source':ref(P/'g2_native_supervisor_v6.c'),
+ 'wait_old_sha256':sha256(wait_old.encode()).hexdigest(),'wait_new_sha256':sha256(wait_new.encode()).hexdigest(),
+ 'caller_loop_same_source':True,'rows':rows,'raw_stdout':ref(B/'stdout.raw'),'raw_stderr':ref(B/'stderr.raw'),
+ 'fixture_source':ref(source),'fixture_binary':ref(B/'fixture.exe'),
+ 'original_fixture_process':{'pid':process.pid,'created':first[0],'exited':last[1],'exit':exit_code,'same_original_handle':True},
+ 'query_error_stops_work_after_one_query':True,'cleanup_preserves_original_unknown':True,
+ 'compiled_actual_S_v6_executed':False,'formal_Native_runs':0,'jobs':0,'full_R1_R8':False,'new_research_mechanisms':0}
+with(R/'G2_S_EXIT_QUERY_DIFFERENTIAL_ACTUAL_V1.json').open('xb')as f:f.write(json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps({'state':result['state'],'old_failed_query_count':6,'new_failed_query_count':1,'cleanup_total_calls':7,'actual_S_v6_runs':0}))

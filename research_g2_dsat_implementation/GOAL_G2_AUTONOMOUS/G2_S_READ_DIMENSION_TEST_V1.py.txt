@@ -1,0 +1,84 @@
+"""Original start_call guards with an in-memory clock and no native dispatch."""
+from pathlib import Path
+from hashlib import sha256
+import ast
+import json
+import subprocess
+import ctypes as c
+from ctypes import wintypes as w
+
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+P=Path(r'D:\毕业设计\auth-lifecycle\native');B=R/'G2_S_READ_DIMENSION_TEST_V1'
+assert not B.exists();B.mkdir()
+tree=ast.parse((R/'G2_S_REPORT_WIDTH_BUILD_V1.py.txt').read_bytes())
+extract=next(n for n in tree.body if isinstance(n,ast.FunctionDef)and n.name=='function')
+ns={'re':__import__('re')};exec(compile(ast.Module(body=[extract],type_ignores=[]),'<existing lexical extraction>','exec'),ns)
+old=(P/'g2_native_supervisor_v6.c').read_text(encoding='utf-8');new=(P/'g2_native_supervisor_v7.c').read_text(encoding='utf-8')
+ns['s']=old;old_start=ns['function']('start_call')
+ns['s']=new;new_start=ns['function']('start_call');fail=ns['function']('fail')
+prefix=new[:new.index('static const uint32_t sha_k')]
+program=prefix+'\n'+fail+r'''
+static BOOL room=TRUE;
+static BOOL native_room(uint64_t n){(void)n;return room;}
+static double now(void){return 0;}
+static BOOL tick(LARGE_INTEGER*q){q->QuadPart=100;C.clocks++;return TRUE;}
+'''+old_start.replace('start_call(','old_start(',1)+'\n'+new_start.replace('start_call(','new_start(',1)+r'''
+static void reset(void){ZeroMemory(&C,sizeof(C));C.work_cap=C.tail_cap=32;C.clock_cap=8192;C.deadline=120;C.read_cap=C.work_read_cap=C.tail_read_cap=16;C.write_cap=1024;room=TRUE;}
+static void row(const char*name,BOOL accepted){
+ printf("{\"case\":\"%s\",\"accepted\":%s,\"calls\":%llu,\"tail_calls\":%llu,\"legacy_read\":%llu,\"source_read\":%llu,\"source_work\":%llu,\"source_tail\":%llu,\"metadata_buffer\":%llu,\"write_requests\":%llu,\"issue\":\"%s\",\"context_bytes\":%llu}\n",name,accepted?"true":"false",(unsigned long long)C.work_calls,(unsigned long long)C.tail_calls,(unsigned long long)C.read_requests,(unsigned long long)C.source_read_requests,(unsigned long long)C.source_work_read,(unsigned long long)C.source_tail_read,(unsigned long long)(C.read_requests-C.source_read_requests),(unsigned long long)C.write_requests,C.issue,(unsigned long long)NATIVE_STORAGE_BYTES);
+}
+int main(void){BOOL ok;
+ reset();ok=old_start(O_ID,24,0)!=NULL;row("old_metadata_24_with_source_cap16",ok);
+ reset();ok=new_start(O_ID,24,0)!=NULL;row("new_metadata_24_with_source_cap16",ok);
+ ok=new_start(O_READ,16,0)!=NULL;row("new_file_exact16",ok);
+ ok=new_start(O_READ,1,0)!=NULL;row("new_file17_refused",ok);
+ reset();C.read_cap=8;C.work_read_cap=C.tail_read_cap=4;
+ ok=new_start(O_READ,4,0)!=NULL;row("new_work_exact4",ok);
+ C.tail=TRUE;ok=new_start(O_READ,4,0)!=NULL;row("new_tail_exact4",ok);
+ ok=new_start(O_READ,1,0)!=NULL;row("new_joint9_refused",ok);
+ reset();C.work_cap=1;ok=new_start(O_ID,24,0)!=NULL;row("metadata_call_cap_first",ok);
+ ok=new_start(O_ID,24,0)!=NULL;row("metadata_call_cap_second_refused",ok);
+ reset();C.write_cap=8;C.raw_reservation=4;ok=new_start(O_WRITE,0,5)!=NULL;row("write_reservation_still_refused",ok);
+ reset();C.clock_cap=2;ok=new_start(O_ID,24,0)!=NULL;row("clock_reserve_still_refused",ok);
+ reset();room=FALSE;ok=new_start(O_ID,24,0)!=NULL;row("native_reserve_still_refused",ok);
+ return 0;
+}
+'''
+source=B/'source.c';source.write_bytes(program.encode())
+vc=Path(r'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207');sdk=Path(r'C:\Program Files (x86)\Windows Kits\10')
+args=[str(vc/'bin/Hostx64/x64/cl.exe'),'/nologo','/TC','/std:c11','/O2','/W4','/MT','/utf-8',
+ '/I'+str(vc/'include'),'/I'+str(sdk/'Include/10.0.26100.0/ucrt'),'/I'+str(sdk/'Include/10.0.26100.0/shared'),'/I'+str(sdk/'Include/10.0.26100.0/um'),
+ '/Fo'+str(B/'fixture.obj'),str(source),'/link','/NOLOGO','/MACHINE:X64','/INCREMENTAL:NO','/NXCOMPAT','/DYNAMICBASE','/OUT:'+str(B/'fixture.exe'),
+ '/LIBPATH:'+str(vc/'lib/x64'),'/LIBPATH:'+str(sdk/'Lib/10.0.26100.0/um/x64'),'/LIBPATH:'+str(sdk/'Lib/10.0.26100.0/ucrt/x64'),'kernel32.lib']
+with(B/'compile.stdout.raw').open('xb')as out,(B/'compile.stderr.raw').open('xb')as err:
+ built=subprocess.run(args,cwd=B,stdin=subprocess.DEVNULL,stdout=out,stderr=err,timeout=60)
+assert built.returncode==0
+kernel=c.WinDLL('kernel32',use_last_error=True);query=kernel.GetProcessTimes
+query.restype=w.BOOL;query.argtypes=[w.HANDLE]+[c.POINTER(c.c_ulonglong)]*4
+def born(h):
+ a,b,x,y=[c.c_ulonglong()for _ in range(4)];assert query(h,c.byref(a),c.byref(b),c.byref(x),c.byref(y));return str(a.value),str(b.value)
+with(B/'stdout.raw').open('xb',buffering=0)as out,(B/'stderr.raw').open('xb',buffering=0)as err:
+ proc=subprocess.Popen([str(B/'fixture.exe')],stdin=subprocess.DEVNULL,stdout=out,stderr=err,cwd=B)
+ h=w.HANDLE(int(proc._handle));first=born(h);code=proc.wait(timeout=10);last=born(h)
+ assert code==0 and first[0]==last[0]and int(last[1])>0;proc._handle.Close()
+rows=[json.loads(line)for line in (B/'stdout.raw').read_bytes().splitlines()];assert len(rows)==12 and not(B/'stderr.raw').read_bytes()
+v={x['case']:x for x in rows}
+assert not v['old_metadata_24_with_source_cap16']['accepted']
+assert v['new_metadata_24_with_source_cap16']['accepted']and v['new_metadata_24_with_source_cap16']['source_read']==0
+assert v['new_file_exact16']['accepted']and v['new_file_exact16']['source_read']==16 and v['new_file_exact16']['legacy_read']==40
+assert not v['new_file17_refused']['accepted']and v['new_file17_refused']['calls']==2
+assert v['new_tail_exact4']['accepted']and v['new_tail_exact4']['source_work']==v['new_tail_exact4']['source_tail']==4
+assert not v['new_joint9_refused']['accepted']and v['new_joint9_refused']['source_read']==8
+assert v['metadata_call_cap_first']['accepted']and not v['metadata_call_cap_second_refused']['accepted']
+for name in ('write_reservation_still_refused','clock_reserve_still_refused','native_reserve_still_refused'):assert not v[name]['accepted']and v[name]['calls']==0
+assert rows[0]['context_bytes']==1139688
+def ref(p):
+ b=p.read_bytes();return {'path':str(p),'bytes':len(b),'sha256':sha256(b).hexdigest()}
+result={'schema':'g2-S-original-read-dimension-guard-memory-tests/1','state':'PASS_12_MEMORY_CASES','old_source':ref(P/'g2_native_supervisor_v6.c'),'new_source':ref(P/'g2_native_supervisor_v7.c'),
+ 'rows':rows,'original_fixture_process':{'pid':proc.pid,'created':first[0],'exited':last[1],'exit':code,'same_original_handle':True},
+ 'fixture_source':ref(source),'fixture_binary':ref(B/'fixture.exe'),'raw_stdout':ref(B/'stdout.raw'),'raw_stderr':ref(B/'stderr.raw'),
+ 'clock_and_native_room_are_memory_stubs':True,'actual_S_v7_executed':False,'formal_Native_runs':0,'new_native_API_dispatches':0,
+ 'source_bytes_cap':33554432,'evidence_cap':2097152,'context_increment_bytes':24,'old_trace_legacy_read_preserved':True,
+ 'full_G4':False,'full_R1_R8':False,'new_research_mechanisms':0}
+with(R/'G2_S_READ_DIMENSION_TEST_ACTUAL_V1.json').open('xb')as f:f.write(json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps({'state':result['state'],'context_bytes':1139688,'context_delta':24,'file_read_over_cap_stops_before_dispatch':True,'meta_calls_still_capped':True,'actual_S_v7_runs':0}))

@@ -1,0 +1,519 @@
+$ErrorActionPreference='Stop'
+$OutputEncoding=[System.Text.UTF8Encoding]::new($false)
+$python='C:\Users\a1887\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe'
+$ident=[Security.Principal.WindowsIdentity]::GetCurrent()
+if(([Security.Principal.WindowsPrincipal]::new($ident)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Current token elevated'}
+$env:G2_CC02_APPROVED_RUNTIME_OWNER=$ident.User.Value
+if((Get-FileHash -LiteralPath $python).Hash -ne '50f885251e42eb8cd1fbf5d4fbcc01efdbe8b9f4d4379e16664d4d0f3d4a9869'){throw 'Interpreter pin drift'}
+@'
+import ctypes as c
+from ctypes import wintypes as w
+from datetime import datetime
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+
+def digest(raw):
+    return sha256(raw).hexdigest()
+
+def pin(path, raw):
+    return {"path":str(path),"bytes":len(raw),"sha256":digest(raw)}
+
+def require(ok, label):
+    if not ok:
+        raise RuntimeError(label)
+
+def win(ok,label):
+    if not ok:
+        raise OSError(c.get_last_error(),label)
+
+def when():
+    return datetime.now().astimezone().isoformat()
+
+def record(path, x):
+    raw=(json.dumps(x,ensure_ascii=False,indent=2)+"\n").encode("utf-8")
+    with path.open("xb") as f:
+        require(f.write(raw)==len(raw),"short evidence write")
+        f.flush()
+        os.fsync(f.fileno())
+    require(path.read_bytes()==raw,"evidence readback changed")
+    return pin(path,raw)
+
+root=Path.cwd()
+lock_file=root/"SOURCE_LOCK.json"
+lock_raw=lock_file.read_bytes()
+require(digest(lock_raw)=="f438c52eba53d31362ebace8451e58cc20c1dfa24163e87534869f1f231e1b53","source lock drift")
+lock=json.loads(lock_raw)
+bpath=root/"HUMAN_APPROVAL_BUNDLE.json"
+braw=bpath.read_bytes()
+require(pin(bpath,braw) in lock["report_pins"],"approval bundle drift")
+bundle=json.loads(braw)
+issues={item["id"]:item for item in bundle["issues"]}
+issue=issues["CC02_EARLY_RUNTIME_PROFILE_QUALIFICATION"]
+scope=issue["target"]
+scope_bytes=(json.dumps(scope,ensure_ascii=True,sort_keys=True,separators=(",",":"))+"\n").encode("ascii")
+approved="48f341864809d5486076e97cc6f941a723bd4cd37bcc73bc04a4b448d0e7124e"
+require(digest(scope_bytes)==approved==issue["scope_canonical_sha256"],"approval scope drift")
+require(issue["decision"]=="UNDECIDED" and issue["execution_status"]=="NOT_RUN"
+        and issues["CC02_BOOTSTRAP_GRANT"]["decision"]=="UNDECIDED","operation already decided or started")
+profile=scope["profile"]
+require(profile["current_user_sid"]==os.environ["G2_CC02_APPROVED_RUNTIME_OWNER"],"owner token drift")
+prepared=Path(scope["prepared_root"])
+require(prepared==root/"CC02_EARLY_PRE_WRITER_V1","prepared root drift")
+result_path=root/scope["output"].split(" (",1)[0]
+decision_path=root/"CC02_EARLY_RUNTIME_PROFILE_DECISION.json"
+require(not os.path.lexists(result_path) and not os.path.lexists(decision_path),"qualification decision/result present")
+prep_pin=scope["prep_result"]
+prep_path=Path(prep_pin["path"])
+raw=prep_path.read_bytes()
+require(pin(prep_path,raw)==prep_pin and prep_pin in lock["report_pins"],"preparation result drift")
+prepared_result=json.loads(raw)
+require(prepared_result["status"]=="CC02_EARLY_PREPARATION_VERIFIED" and
+        prepared_result["prepared_root_identity"]==scope["prepared_identity"],"preparation proof state")
+files={Path(row["identity"]["returned_final_path"]):row for row in prepared_result["ledger"]["created_files"]}
+dirs={Path(row["identity"]["returned_final_path"]):row for row in prepared_result["ledger"]["created_directories"]}
+runtime=prepared/"runtime"
+runtime_files=[(p,row) for p,row in files.items() if p.is_relative_to(runtime)]
+require(len(runtime_files)==184 and sum(row["identity"]["bytes"] for _,row in runtime_files)==10234157,
+        "prepared runtime catalogue size")
+image=Path(scope["runtime_image"]["path"])
+require(image==runtime/"python.exe" and files[image]["sha256"]==scope["runtime_image"]["sha256"],"runtime image drift")
+checks=scope["access_checks"]["requests"]
+require(len(checks)==107 and {x["expected_winerror"] for x in checks}=={0,5},"permission matrix drift")
+require({Path(x["path"]) for x in checks} <= set(files)|set(dirs)|set(prepared.parents),"permission request outside scope")
+
+qualifier=root/"QUALIFY_CC02_ISOLATION.py"
+qraw=qualifier.read_bytes()
+qualifier_source=pin(qualifier,qraw)
+require(qualifier_source in lock["report_pins"],"prior helper source drift")
+ns={"__file__":str(qualifier),"__name__":"cc02_earlier_abi_helpers_only"}
+exec(compile(qraw,str(qualifier),"exec"),ns)
+k,a=ns["k32"],ns["advapi"]
+ue=c.WinDLL("userenv.dll",use_last_error=True,winmode=0x800)
+H,D,B,V=w.HANDLE,w.DWORD,w.BOOL,c.c_void_p
+bind=ns["bind"]
+win_open=ns["open_file"]
+close=ns["close"]
+wait=ns["wait"]
+read=ns["read_file"]
+terminate=ns["terminate"]
+get_exit=ns["exit_code"]
+resume=ns["resume_thread"]
+process_token=ns["open_token"]
+token_buffer=ns["token_buffer"]
+sid_text=ns["sid_text"]
+SA=ns["SecurityAttributes"]
+SI=ns["StartupInfoEx"]
+PI=ns["ProcessInformation"]
+Caps=ns["SecurityCapabilities"]
+FileId=ns["FileIdInfo"]
+info=ns["get_file_info"]
+BAD=c.c_void_p(-1).value
+profile_new=bind(ue,"CreateAppContainerProfile",c.c_long,w.LPCWSTR,w.LPCWSTR,w.LPCWSTR,V,D,c.POINTER(V))
+profile_remove=bind(ue,"DeleteAppContainerProfile",c.c_long,w.LPCWSTR)
+free_sid=bind(a,"FreeSid",V,V)
+create=bind(k,"CreateProcessW",B,w.LPCWSTR,w.LPWSTR,V,V,B,D,V,w.LPCWSTR,c.POINTER(SI),c.POINTER(PI))
+init_attrs=bind(k,"InitializeProcThreadAttributeList",B,V,D,D,c.POINTER(c.c_size_t))
+attr=bind(k,"UpdateProcThreadAttribute",B,V,D,c.c_size_t,V,c.c_size_t,V,V)
+del_attrs=bind(k,"DeleteProcThreadAttributeList",None,V)
+make_pipe=bind(k,"CreatePipe",B,c.POINTER(H),c.POINTER(H),c.POINTER(SA),D)
+handle_flags=bind(k,"SetHandleInformation",B,H,D,D)
+peek=bind(k,"PeekNamedPipe",B,H,V,D,c.POINTER(D),c.POINTER(D),c.POINTER(D))
+final_name=bind(k,"GetFinalPathNameByHandleW",D,H,w.LPWSTR,D,D)
+process_image=bind(k,"QueryFullProcessImageNameW",B,H,D,w.LPWSTR,c.POINTER(D))
+process_times=bind(k,"GetProcessTimes",B,H,*([c.POINTER(w.FILETIME)]*4))
+sec=bind(a,"GetSecurityInfo",D,H,D,D,c.POINTER(V),c.POINTER(V),c.POINTER(V),c.POINTER(V),c.POINTER(V))
+sdctl=bind(a,"GetSecurityDescriptorControl",B,V,c.POINTER(w.WORD),c.POINTER(D))
+aclinfo=bind(a,"GetAclInformation",B,V,V,D,D)
+getace=bind(a,"GetAce",B,V,D,c.POINTER(V))
+
+class Standard(c.Structure):
+    _fields_=[("alloc",c.c_int64),("eof",c.c_int64),("links",D),
+              ("delete_pending",c.c_ubyte),("directory",c.c_ubyte)]
+require(c.sizeof(Standard)==24 and c.sizeof(SI)==112 and c.sizeof(PI)==24,"ABI drift")
+def metadata(h,p,isdir):
+    fid,st,tags=FileId(),Standard(),(D*2)()
+    win(info(h,18,c.byref(fid),c.sizeof(fid)),"FileIdInfo")
+    win(info(h,1,c.byref(st),c.sizeof(st)),"FileStandardInfo")
+    win(info(h,9,c.byref(tags),c.sizeof(tags)),"FileAttributeTagInfo")
+    require(not tags[0]&0x400 and not st.delete_pending and bool(st.directory)==isdir,"unexpected type / reparse: "+str(p))
+    buf=c.create_unicode_buffer(512)
+    got=final_name(h,buf,len(buf),0)
+    require(0<got<len(buf) and Path(buf.value.removeprefix("\\\\?\\"))==p,"physical path drift: "+str(p))
+    return {"volume_serial":f"{fid.volume:016x}","file_id":bytes(fid.id).hex(),
+            "bytes":st.eof,"links":int(st.links)}
+
+def check_acl(h,expected):
+    owner,acl,sd=V(),V(),V()
+    error=sec(h,1,5,c.byref(owner),None,c.byref(acl),None,c.byref(sd))
+    if error:
+        raise OSError(error,"GetSecurityInfo")
+    try:
+        bits,rev=w.WORD(),D()
+        win(sdctl(sd,c.byref(bits),c.byref(rev)),"GetSecurityDescriptorControl")
+        require(bits.value&0x1000 and sid_text(owner)==expected["owner_sid"],"prepared owner or protected bit drift")
+        summary=(D*3)()
+        win(aclinfo(acl,c.byref(summary),c.sizeof(summary),2),"GetAclInformation")
+        require(summary[0]==expected["ace_count"],"prepared ACE count drift")
+        raw=[]
+        for index in range(summary[0]):
+            ace=V()
+            win(getace(acl,index,c.byref(ace)),"GetAce")
+            width=int.from_bytes(c.string_at(ace.value+2,2),"little")
+            require(8<=width<=summary[1],"ACE width")
+            raw.append(c.string_at(ace,width))
+        require(digest(b"".join(raw))==expected["aces_sha256"],"protected DACL bytes drift")
+    finally:
+        ns["free"](sd)
+
+def open_known(path,info_row,isdir,content=False):
+    require(not any(n.lstat().st_file_attributes&0x400 for n in (path,*path.parents)),"reparse component")
+    acc=0x00020080|(0x80000000 if content else 0)
+    h=win_open(str(path),acc,1 if content else 7,None,3,0x02200000 if isdir else 0x00200000,None)
+    win(h not in (None,BAD),"open known object")
+    try:
+        seen=metadata(h,path,isdir)
+        expected=info_row["identity"]
+        require(all(seen[k]==expected[k] for k in ("volume_serial","file_id")),"object identity drift: "+str(path))
+        if not isdir:
+            require(seen["bytes"]==expected["bytes"] and seen["links"]==1,"file size or link drift")
+        check_acl(h,info_row["final_acl"])
+        return h
+    except BaseException:
+        win(close(h),"close rejected source")
+        raise
+
+# The exact bounded child body is finalized before creating the profile.
+program=r'''
+import sys
+import argparse, hashlib, json, os, stat, struct, subprocess
+import time, traceback, threading, queue
+from pathlib import Path
+import ctypes as c
+from ctypes import wintypes as w
+
+def win32(name, result, *args):
+    f=getattr(kernel,name)
+    f.restype,f.argtypes=result,args
+    return f
+
+root=Path(sys.executable).parent
+require_flags=bool(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode and sys.flags.utf8_mode)
+path_bound=[Path(p) for p in sys.path]==[root/"Lib",root/"DLLs"]
+hash_ok=hashlib.sha256(b"abc").hexdigest()=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+try:
+    json.loads("?")
+except json.JSONDecodeError:
+    formatter_ok="JSONDecodeError" in traceback.format_exc()
+else:
+    formatter_ok=False
+kernel=c.WinDLL("kernel32.dll",use_last_error=True,winmode=0x800)
+open_file=win32("CreateFileW",w.HANDLE,w.LPCWSTR,w.DWORD,w.DWORD,w.LPVOID,w.DWORD,w.DWORD,w.HANDLE)
+close=win32("CloseHandle",w.BOOL,w.HANDLE)
+bad=c.c_void_p(-1).value
+res=[]
+for path,isdir,mask,expected in TABLE:
+    c.set_last_error(0)
+    h=open_file(path,mask,7,None,3,0x02200000 if isdir else 0x00200000,None)
+    error=c.get_last_error()
+    if h not in (None,bad):
+        c.set_last_error(0)
+        ok=bool(close(h))
+        res.append([0,ok,0 if ok else c.get_last_error()])
+    else:
+        res.append([error,False,0])
+flags={"runtime_path":Path(sys.executable)==Path(IMAGE),"isolated_flags":require_flags,
+       "python_search_path":path_bound,"sha256":hash_ok,"formatter":formatter_ok}
+print(json.dumps({"pid":os.getpid(),"flags":flags,"outcomes":res},separators=(",",":")),flush=True)
+result_ok=all(o[0]==x[3] and (o[1]==(x[3]==0) if o[0]==0 else True) and o[2]==0
+              for x,o in zip(TABLE,res))
+raise SystemExit(37 if result_ok and all(flags.values()) else 38)
+'''
+table=[(row["path"],row["directory"],row["access_mask"],row["expected_winerror"]) for row in checks]
+program="TABLE="+repr(table)+"\nIMAGE="+repr(str(image))+"\n"+program
+compile(program,"<bounded CC02 prepared runtime inline diagnostic>","exec")
+argv=scope["inline_diagnostic"]["argv_prefix"]+[program]
+require(argv[:7]==[str(image),"-I","-S","-B","-X","utf8","-c"],"launch argv drift")
+cmd_text=subprocess.list2cmdline(argv)
+require(len(cmd_text.encode("utf-16le"))//2+1<=32767,"cmd too large")
+decision={
+    "event_id":"G2-CC02-EARLY-RUNTIME-PROFILE-USER-APPROVE-20261118-01",
+    "issue_id":issue["id"],"decision":"APPROVE","answer_exact":"批准该范围",
+    "message_item_id":'["request_user_input_async","call_a4373b5c18924dbca144a2e0f6d4c654",0]',
+    "scope_canonical_sha256":approved,"recorded_at":when(),"owner_sid":profile["current_user_sid"],
+    "actual_diagnostic_argv_sha256":digest((json.dumps(argv,ensure_ascii=True,separators=(",",":"))+"\n").encode("ascii")),
+    "actual_diagnostic_source_sha256":digest(program.encode("utf-8")),
+    "preparation_evidence":prep_pin,
+}
+decision_pin=record(decision_path,decision)
+result={
+    "schema":"cc02-early-runtime-profile-result/1","approved_decision":decision_pin,
+    "scope_canonical_sha256":approved,"status":"STARTED","started_at":when(),
+    "helper_source":qualifier_source,"actual_argv":argv,"profile_name":profile["name"],
+    "profile_created":0,"profile_retained":False,"child_launch_calls":0,"children_started":0,
+    "runtime_files_read":0,"runtime_content_bytes":0,"runtime_read_requests":0,"capture_read_requests":0,
+    "formal_target_runs":0,"seed_and_policy_content_reads":0,"Approval_content_reads":0,
+    "acl_changes":0,"prepared_files_changed":0,"Job_creations":0,"grants_issued":0,
+    "exit_confirmed":False,"all_owned_handles_closed":False,
+}
+handles={}
+sid=V()
+pi=PI()
+initialized=False
+pipe_captures={"stdout":bytearray(),"stderr":bytearray()}
+eof=set()
+success=False
+step="runtime catalogue"
+deadline=None
+
+def own(name,h):
+    require(h not in (None,BAD,0) and name not in handles,f"invalid owned handle: {name}")
+    handles[name]=h
+    return h
+
+def give_up(name):
+    if name in handles:
+        h=handles.pop(name)
+        if not close(h):
+            # Track an UNKNOWN handle result without a second close.
+            result.setdefault("handle_close_unknown",[]).append(name)
+            raise OSError(c.get_last_error(),"CloseHandle "+name)
+
+def pipe(name,incoming):
+    r,w0=H(),H()
+    sa=SA(c.sizeof(SA),None,True)
+    win(make_pipe(c.byref(r),c.byref(w0),c.byref(sa),16384),"CreatePipe "+name)
+    own(name+"_r",r.value)
+    own(name+"_w",w0.value)
+    win(handle_flags(w0 if incoming else r,1,0),"SetHandleInformation "+name)
+    return r.value,w0.value
+
+def drain(name):
+    h=handles[name+"_r"]
+    data=pipe_captures[name]
+    pending=D()
+    c.set_last_error(0)
+    if not peek(h,None,0,None,c.byref(pending),None):
+        err=c.get_last_error()
+        if err==109:
+            eof.add(name)
+            give_up(name+"_r")
+            return
+        raise OSError(err,"PeekNamedPipe "+name)
+    if pending.value==0:
+        return
+    limit=16385-len(data)
+    require(limit>0,"stream cap already reached")
+    count=min(int(pending.value),limit,4096)
+    buf,n=c.create_string_buffer(count),D()
+    result["capture_read_requests"]+=count
+    require(result["capture_read_requests"]<=32770,"pipe read request cap exceeded")
+    win(read(h,buf,count,c.byref(n),None),"ReadFile "+name)
+    require(0<n.value<=count,"pipe read did not provide a valid result")
+    data.extend(buf.raw[:n.value])
+    require(len(data)<=16384,"diagnostic stream cap exceeded")
+
+try:
+    for p,row in runtime_files:
+        size=row["identity"]["bytes"]
+        h=open_known(p,row,False,True)
+        try:
+            buffer,n=c.create_string_buffer(size+1),D()
+            result["runtime_read_requests"]+=size+1
+            require(result["runtime_read_requests"]<=10234341,"runtime prelaunch read cap exceeded")
+            win(read(h,buffer,size+1,c.byref(n),None),"ReadFile runtime: "+str(p))
+            result["runtime_files_read"]+=1
+            result["runtime_content_bytes"]+=n.value
+            require(n.value==size and digest(buffer.raw[:size])==row["sha256"],"runtime contents differ: "+str(p))
+        finally:
+            win(close(h),"close runtime check")
+    require(result["runtime_files_read"]==184 and result["runtime_content_bytes"]==10234157 and
+            result["runtime_read_requests"]==10234341,"runtime total mismatch")
+    step="bound protected metadata"
+    check_paths={Path(x["path"]) for x in checks}
+    for p in sorted(check_paths,key=str):
+        row=files.get(p) or dirs.get(p)
+        if row is None:
+            require(p in tuple(prepared.parents) and p.is_dir() and
+                    all(not n.lstat().st_file_attributes&0x400 for n in (p,*p.parents)),"unsafe ancestor")
+        else:
+            h=open_known(p,row,p in dirs)
+            win(close(h),"close prelaunch metadata check")
+    # Keep the verified executable immediately available, with write/delete sharing refused.
+    own("image_guard",open_known(image,files[image],False,True))
+
+    step="register exactly one new user profile"
+    clock_start=time.monotonic()
+    deadline=clock_start+30.0
+    hr=profile_new(profile["name"],profile["name"],"G2 prepared runtime identity qualification",None,0,c.byref(sid))
+    result["profile_create_hresult"]=f"0x{hr&0xffffffff:08x}"
+    require(hr==0 and sid.value,"new profile was not created")
+    result["profile_created"]=1
+    require(sid_text(sid)==profile["derived_sid"],"new profile SID drift")
+    step="fixed three-pipe launch setup"
+    i_r,i_w=pipe("stdin",True)
+    o_r,o_w=pipe("stdout",False)
+    e_r,e_w=pipe("stderr",False)
+    inherited=(H*3)(i_r,o_w,e_w)
+    caps=Caps(sid,None,0,0)
+    need=c.c_size_t()
+    c.set_last_error(0)
+    require(not init_attrs(None,2,0,c.byref(need)) and c.get_last_error()==122 and 0<need.value<=65536,
+            "unknown process attribute list size")
+    buffer=c.create_string_buffer(need.value)
+    win(init_attrs(buffer,2,0,c.byref(need)),"InitializeProcThreadAttributeList")
+    initialized=True
+    win(attr(buffer,0,0x20009,c.byref(caps),c.sizeof(caps),None,None),"SecurityCapabilities")
+    win(attr(buffer,0,0x20002,inherited,c.sizeof(inherited),None,None),"HandleList")
+    si=SI()
+    si.base.cb=c.sizeof(si)
+    si.base.flags=0x100
+    si.base.stdin,si.base.stdout,si.base.stderr=i_r,o_w,e_w
+    si.attribute_list=c.cast(buffer,V)
+    command_line=c.create_unicode_buffer(cmd_text)
+    env=c.create_unicode_buffer("SystemRoot=C:\\Windows\0WINDIR=C:\\Windows\0\0")
+    require(time.monotonic()<deadline,"deadline before launch")
+    step="one controlled child launch"
+    result["child_launch_calls"]=1
+    created=create(str(image),command_line,None,None,True,0x08080404,
+                   c.cast(env,V),str(runtime),c.byref(si),c.byref(pi))
+    win(created,"CreateProcessW diagnostic")
+    own("process",pi.process)
+    own("thread",pi.thread)
+    result["children_started"]=1
+    result["child_pid"]=int(pi.pid)
+    for name in ("stdin_r","stdin_w","stdout_w","stderr_w"):
+        give_up(name)
+    step="suspended actual token and process identity"
+    token=H()
+    win(process_token(pi.process,8,c.byref(token)),"OpenProcessToken")
+    own("actual_token",token.value)
+    app_flag=D.from_buffer_copy(token_buffer(token,29)).value
+    sid_buf=token_buffer(token,31)
+    app_sid=c.cast(sid_buf,c.POINTER(V)).contents.value
+    actual_sid=sid_text(app_sid) if app_sid else None
+    cap_count=D.from_buffer_copy(token_buffer(token,30)).value
+    actual_owner=ns["user_sid"](token)
+    process_path=c.create_unicode_buffer(512)
+    path_width=D(len(process_path))
+    win(process_image(pi.process,0,process_path,c.byref(path_width)),"QueryFullProcessImageNameW")
+    times=[w.FILETIME() for _ in range(4)]
+    win(process_times(pi.process,*(c.byref(t) for t in times)),"GetProcessTimes")
+    create_time=times[0].dwLowDateTime|(times[0].dwHighDateTime<<32)
+    result["actual_token"]={"is_appcontainer":bool(app_flag),"sid":actual_sid,
+                            "user_sid":actual_owner,"capability_count":cap_count}
+    result["actual_child_image"]={"path":process_path.value,"pid":int(pi.pid),"creation_ticks":create_time}
+    require(app_flag==1 and actual_sid==profile["derived_sid"] and cap_count==0 and
+            actual_owner==profile["current_user_sid"] and Path(process_path.value)==image,
+            "actual isolated token or image differs")
+    give_up("actual_token")
+    step="resume and bounded dual stream capture"
+    require(time.monotonic()<deadline and resume(pi.thread)==1,"ResumeThread not confirmed")
+    give_up("thread")
+    while not (result["exit_confirmed"] and len(eof)==2):
+        require(time.monotonic()<deadline,"diagnostic capture deadline")
+        for stream in ("stdout","stderr"):
+            if stream not in eof:
+                drain(stream)
+        if not result["exit_confirmed"]:
+            status=wait(pi.process,0)
+            require(status in (0,258),"unexpected WaitForSingleObject")
+            if status==0:
+                code=D()
+                win(get_exit(pi.process,c.byref(code)),"GetExitCodeProcess")
+                result["exit_code"]=int(code.value)
+                result["exit_confirmed"]=True
+        if len(eof)<2 or not result["exit_confirmed"]:
+            time.sleep(0.01)
+    step="verify exact child report"
+    require(not pipe_captures["stderr"],"unexpected diagnostic stderr")
+    child=json.loads(bytes(pipe_captures["stdout"]))
+    require(set(child)=={"pid","flags","outcomes"} and child["pid"]==result["child_pid"] and
+            child["flags"]==dict.fromkeys(("runtime_path","isolated_flags","python_search_path","sha256","formatter"),True),
+            "unexpected diagnostic identity or flags")
+    require(len(child["outcomes"])==len(checks),"permission check count mismatch")
+    result["actual_access_checks"]=[]
+    for x,values in zip(checks,child["outcomes"]):
+        require(type(values) is list and len(values)==3,"malformed access receipt")
+        err,closed,close_error=values
+        require(type(err) is int and type(closed) is bool and type(close_error) is int,"malformed native fields")
+        result["actual_access_checks"].append({**x,"observed_winerror":err,"closed_if_open":closed,
+                                             "close_winerror":close_error})
+    require(result["exit_code"]==37,"diagnostic exit code differs")
+    require(all(x["observed_winerror"]==x["expected_winerror"] and
+                (x["closed_if_open"] if x["observed_winerror"]==0 else not x["closed_if_open"])
+                and x["close_winerror"]==0 for x in result["actual_access_checks"]),
+            "actual path permission differs")
+    step="same prepared object and protection metadata after exit"
+    for p in sorted(check_paths,key=str):
+        row=files.get(p) or dirs.get(p)
+        if row is not None:
+            h=open_known(p,row,p in dirs)
+            win(close(h),"close postlaunch metadata check")
+    success=True
+except BaseException as error:
+    result.update(failed_step=step,error_type=type(error).__name__,error=str(error),
+                  traceback=traceback.format_exc())
+finally:
+    if "process" in handles and not result["exit_confirmed"]:
+        h=handles["process"]
+        try:
+            observed=wait(h,0)
+            if observed==258:
+                result["termination_requested"]=True
+                win(terminate(h,254),"TerminateProcess owned diagnostic")
+                observed=wait(h,10000)
+            require(observed==0,"owned diagnostic exit remains UNKNOWN")
+            code=D()
+            win(get_exit(h,c.byref(code)),"GetExitCodeProcess cleanup")
+            result["exit_code"]=int(code.value)
+            result["exit_confirmed"]=True
+        except BaseException as error:
+            result.setdefault("cleanup_errors",[]).append(str(error))
+    for label in tuple(handles):
+        try:
+            give_up(label)
+        except BaseException as error:
+            result.setdefault("cleanup_errors",[]).append(str(error))
+    if initialized:
+        del_attrs(buffer)
+    if sid:
+        if free_sid(sid):
+            result.setdefault("cleanup_errors",[]).append("FreeSid result not confirmed")
+    result["all_owned_handles_closed"]=not handles and not result.get("handle_close_unknown")
+    result["capture_EOF_confirmed"]=sorted(eof)
+    result["stdout_hex"]=bytes(pipe_captures["stdout"]).hex()
+    result["stderr_hex"]=bytes(pipe_captures["stderr"]).hex()
+    result["elapsed_observation_seconds"]=time.monotonic()-clock_start if deadline else None
+    success=success and not result.get("cleanup_errors") and result["all_owned_handles_closed"]
+    if success:
+        result["profile_retained"]=True
+        result["status"]="CC02_PREPARED_RUNTIME_PROFILE_VERIFIED"
+    else:
+        if result["profile_created"] and (not result["children_started"] or result["exit_confirmed"]):
+            removal=profile_remove(profile["name"])
+            result["profile_delete_hresult"]=f"0x{removal&0xffffffff:08x}"
+            result["owned_profile_removed"]=removal==0
+            result["profile_retained"]=removal!=0
+        elif result["profile_created"]:
+            result["profile_retention_unknown"]=True
+        result["status"]="CC02_PREPARED_RUNTIME_PROFILE_STOPPED"
+
+result["finished_at"]=when()
+receipt=record(result_path,result)
+print(json.dumps({"status":result["status"],"receipt":receipt,"decision":decision_pin,
+                  "profile_created":result["profile_created"],"profile_retained":result["profile_retained"],
+                  "child_launch_calls":result["child_launch_calls"],"exit_code":result.get("exit_code"),
+                  "access_rows":len(result.get("actual_access_checks",[])),
+                  "runtime_content_reads":result["runtime_read_requests"],
+                  "failed_step":result.get("failed_step"),"error":result.get("error"),
+                  "profile_delete_hresult":result.get("profile_delete_hresult")}))
+if not success:
+    sys.exit(1)
+'@ | & $python -I -S -B -X utf8 -
+exit $LASTEXITCODE

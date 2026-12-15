@@ -1,0 +1,76 @@
+import ctypes
+import json
+import msvcrt
+import os
+import sys
+from _sha2 import sha256
+from contextlib import ExitStack
+
+
+def require_boot(condition,label):
+    if not condition:
+        raise ValueError(label)
+
+
+def source_file_id(stream):
+    kernel=ctypes.WinDLL(r'C:\Windows\System32\kernel32.dll',use_last_error=True)
+    query=kernel.GetFileInformationByHandleEx
+    query.argtypes=[ctypes.c_void_p,ctypes.c_int,ctypes.c_void_p,ctypes.c_uint32]
+    query.restype=ctypes.c_int
+    data=(ctypes.c_ubyte*24)()
+    h=msvcrt.get_osfhandle(stream.fileno())
+    require_boot(query(h,18,ctypes.byref(data),24),'BOOT_RECIPE_FILE_ID_QUERY')
+    raw=bytes(data)
+    return f'{int.from_bytes(raw[:8],"little"):016x}'+raw[8:].hex()
+
+
+def original_bytes(stream,record):
+    before=source_file_id(stream)
+    require_boot(before==record['identity'],'BOOT_RECIPE_ORIGINAL_FILE_ID')
+    size=record['bytes']
+    require_boot(type(size) is int and 0<size<=131072,'BOOT_RECIPE_SOURCE_WIDTH')
+    raw=stream.read(size+1)
+    require_boot(len(raw)==size and sha256(raw).hexdigest()==record['sha256'],'BOOT_RECIPE_SOURCE_DIGEST')
+    require_boot(source_file_id(stream)==before,'BOOT_RECIPE_SOURCE_ID_CHANGED')
+    return raw
+
+
+def read_bootstrap_recipe():
+    require_boot(len(sys.argv)==5,'BOOT_RECIPE_ARGUMENTS')
+    width,checksum=int(sys.argv[1]),sys.argv[2]
+    require_boot(0<width<=4096,'BOOT_RECIPE_WIDTH')
+    with ExitStack() as inputs:
+        originals=[]
+        for value in sys.argv[3:]:
+            handle=int(value)
+            descriptor=msvcrt.open_osfhandle(handle,os.O_RDONLY|os.O_BINARY)
+            try:
+                stream=os.fdopen(descriptor,'rb',buffering=0)
+            except BaseException:
+                os.close(descriptor)
+                raise
+            originals.append(inputs.enter_context(stream))
+        raw=sys.stdin.buffer.read(width+1)
+        require_boot(len(raw)==width and sha256(raw).hexdigest()==checksum,'BOOT_RECIPE_WIRE_DIGEST')
+        recipe=json.loads(raw)
+        require_boot(recipe['schema']=='g2-v625-observer-bootstrap-source-recipe/1','BOOT_RECIPE_SCHEMA')
+        plan_bytes=original_bytes(originals[0],recipe['plan'])
+        driver=original_bytes(originals[1],recipe['driver'])
+    plan=json.loads(plan_bytes)
+    dynamic=recipe['dynamic']
+    require_boot(plan['runtime_source_count']==167 and len(plan['runtime_sources'])==167,'BOOT_RECIPE_SOURCE_COUNT')
+    capsule={'directory':dynamic['directory'],'private_sddl':dynamic['private_sddl'],
+             'source_records':plan['observer_source_records'],'runtime_sources':plan['runtime_sources'],
+             'contract_ref':dynamic['contract_ref'],'ack_read_handle':dynamic['ack_read_handle'],
+             'shared_deadline':dynamic['shared_deadline']}
+    prefix=('CAPSULE = '+repr(capsule)+'\n').encode('utf-8')
+    digest=sha256(prefix)
+    digest.update(driver)
+    size=len(prefix)+len(driver)
+    require_boot(size<=262144 and {'bytes':size,'sha256':digest.hexdigest()}==recipe['expanded'],
+                 'BOOT_RECIPE_EXPANDED_DIGEST')
+    return capsule,driver
+
+
+capsule,driver=read_bootstrap_recipe()
+exec(compile(driver,'<v577-bound-bootstrap>','exec'),{'__name__':'__main__','CAPSULE':capsule})

@@ -1,0 +1,9 @@
+V4后继使用management_host.frozen.v4.py、observer_driver.frozen.v4.py、inputs.frozen.v4.json和run_from_existing_console_v2.ps1，先前版本原样保留，实际私有角色尚未发起。
+
+正常发出明确拒绝以及任何异常清理前，两个Python主体切换budget.cleanup=True，覆盖后续来源复核、API/ExitStack关闭、原流归档、最终记录和最后目录guard关闭。驱动复用冻结start_birth.__wrapped__原函数体，异常边界由候选宿主负责，在工作期限失败时先切收尾再清理。未知创建/归属/关闭继续保留。
+
+两个Python共享管理SDK起点60秒工作／90秒结束。原生发行者自身合同60/90起点独立；控制帧仍限原生128×25ms轮询窗口。候选中的进程等待和EOF等待按共享结束剩余时间减5秒最终封存预留裁剪。外层原柄观察扩大到最多600次200ms等待与120秒观察，覆盖Python90秒尾窗及启动/封存余量，短读总请求仍限3MiB。
+
+R5读取复用SDK K32GetProcessMemoryInfo，分别作用于原生发行者完整原柄和管理方观察者完整原柄；记录PeakWorkingSetSize及PeakPagefileUsage这两个实际内核数量。此采集不声称硬R5执行，也不把后者扩展为独立测得的所有private-allocation峰值；读取失败保留该项UNKNOWN。Entry的管理查询柄只含query/wait，不尝试在缺权限时读取其内存。
+
+SDK内部导入/定义兼容性和原始管道单位控制的范围继续独立，均未实际调用私有角色。代码对象消费、动态生成代码、既存可写映射、全R1–R8及正式G4仍待真实证据。候选仅Entry创建与拒绝，恢复/Commit/ROOT/S/P均0；正式Native0/余1，旧UNKNOWN和Keeper/V3余额0保持。

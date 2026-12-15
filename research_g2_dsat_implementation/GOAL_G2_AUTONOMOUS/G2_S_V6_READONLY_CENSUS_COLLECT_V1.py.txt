@@ -1,0 +1,60 @@
+"""One existing --census entry, original handle and two unmodified streams."""
+from pathlib import Path
+from hashlib import sha256
+import ctypes as c
+from ctypes import wintypes as w
+import json
+import subprocess
+
+R=Path(r'D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS')
+EXE=Path(r'D:\G2-CC02-FormalHostCode-V1\g2_native_supervisor_v6.exe')
+REPORT=R/'G2_S_V6_READONLY_CENSUS_ACTUAL_V1.json'
+OUT=R/'G2_S_V6_READONLY_CENSUS.stdout.raw';ERR=R/'G2_S_V6_READONLY_CENSUS.stderr.raw'
+assert sha256(EXE.read_bytes()).hexdigest()=='49ad025c86f7867b3529a374bd4844d019cab6bc6a5c05ae80f2ef0435f3a76c'
+assert not any(p.exists()for p in (REPORT,OUT,ERR))
+k=c.WinDLL('kernel32',use_last_error=True)
+def bind(name,t,args):
+ f=getattr(k,name);f.restype=t;f.argtypes=args;return f
+pid=bind('GetProcessId',w.DWORD,[w.HANDLE])
+times=bind('GetProcessTimes',w.BOOL,[w.HANDLE]+[c.POINTER(c.c_ulonglong)]*4)
+exitcode=bind('GetExitCodeProcess',w.BOOL,[w.HANDLE,c.POINTER(w.DWORD)])
+image=bind('QueryFullProcessImageNameW',w.BOOL,[w.HANDLE,w.DWORD,w.LPWSTR,c.POINTER(w.DWORD)])
+wait=bind('WaitForSingleObject',w.DWORD,[w.HANDLE,w.DWORD])
+class Memory(c.Structure):
+ _fields_=[('cb',w.DWORD),('faults',w.DWORD)]+[(n,c.c_size_t)for n in ('peak_working','working','peak_paged','paged','peak_nonpaged','nonpaged','commit','peak_commit','private')]
+memory=bind('K32GetProcessMemoryInfo',w.BOOL,[w.HANDLE,c.POINTER(Memory),w.DWORD])
+def snap(h):
+ a,b,x,y=[c.c_ulonglong()for _ in range(4)];code=w.DWORD()
+ assert times(h,c.byref(a),c.byref(b),c.byref(x),c.byref(y))and exitcode(h,c.byref(code))
+ m=Memory();m.cb=c.sizeof(m);ok=bool(memory(h,c.byref(m),c.sizeof(m)))
+ return {'pid':pid(h),'created':str(a.value),'exited':str(b.value),'exit':code.value,'memory_ok':ok,'peak_working':m.peak_working if ok else None,'peak_commit':m.peak_commit if ok else None}
+with OUT.open('xb',buffering=0)as out,ERR.open('xb',buffering=0)as err:
+ process=subprocess.Popen([str(EXE),'--census',str(REPORT)],stdin=subprocess.DEVNULL,stdout=out,stderr=err,cwd=R)
+ h=w.HANDLE(int(process._handle));first=snap(h)
+ text=c.create_unicode_buffer(512);length=w.DWORD(512);image_ok=bool(image(h,0,text,c.byref(length)))
+ status=wait(h,10000)
+ if status!=0:
+  with(R/'G2_S_V6_READONLY_CENSUS_UNKNOWN_V1.json').open('xb')as f:f.write(json.dumps({'first':first,'wait_status':status,'state':'UNKNOWN_NO_RESTART'}).encode())
+  # Retain this original handle for another bounded observation; no second launch.
+  while status!=0:status=wait(h,10000)
+ last=snap(h)
+ assert first['pid']==last['pid']==process.pid and first['created']==last['created']and int(last['exited'])>0
+ assert last['exit']==0
+ if image_ok:assert text.value.casefold()==str(EXE).casefold()
+ process.wait();process._handle.Close()
+def ref(p):
+ b=p.read_bytes();return {'path':str(p),'bytes':len(b),'sha256':sha256(b).hexdigest()}
+report=json.loads(REPORT.read_bytes());pub=json.loads((R/'G2_S_V6_PROTECTED_COPY_ACTUAL_V1.json').read_bytes())
+self_rows=[r for r in report['mapped_images']if r['path'].casefold()==str(EXE).casefold()]
+assert len(self_rows)==1 and self_rows[0]['identity']==pub['copy']['identity']and self_rows[0]['bytes']==253440
+assert report['formal_P_create_issued']is False and report['credentials_read']==0
+assert OUT.stat().st_size==ERR.stat().st_size==0
+result={'schema':'g2-S-v6-actual-readonly-cold-image-and-original-terminal-collection/1','state':'PASS_COLD_CODE_AND_ORIGINAL_TERMINAL',
+ 'first':first,'last':last,'same_original_handle':True,'image_observed':text.value if image_ok else None,
+ 'raw_stdout':ref(OUT),'raw_stderr':ref(ERR),'stdout_eof':True,'stderr_eof':True,'EOF_basis':'regular files after original writer exit',
+ 'census':ref(REPORT),'mapped_image_count':len(report['mapped_images']),'published_self_identity_match':True,
+ 'native_context_bytes':report['native_context_bytes'],'source_body_hashes_in_census':False,
+ 'S_v6_readonly_census_starts':1,'S_v6_formal_mode_starts':0,'P_starts':0,'formal_Native_runs':0,
+ 'C5_warm_state_reused_separately':True,'full_G4':False,'full_R1_R8':False,'original_P_main_controller_calls':0}
+with(R/'G2_S_V6_READONLY_CENSUS_OUTER_ACTUAL_V1.json').open('xb')as f:f.write(json.dumps(result,ensure_ascii=False,indent=2).encode()+b'\n')
+print(json.dumps({'state':result['state'],'mapped_images':len(report['mapped_images']),'first':first,'last':last,'formal_Native_runs':0}))

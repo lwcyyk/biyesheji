@@ -1,0 +1,82 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$encoding=[Text.UTF8Encoding]::new($false,$true)
+function Text([string]$leaf){[IO.File]::ReadAllText((Join-Path $root $leaf),$encoding)}
+function Json([string]$leaf){Text $leaf|ConvertFrom-Json -AsHashtable}
+function Sha([byte[]]$v){[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($v))}
+function Write-New([string]$leaf,[byte[]]$v){$f=[IO.FileStream]::new((Join-Path $root $leaf),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read);try{$f.Write($v);$f.Flush($true)}finally{$f.Dispose()}}
+function Once([string]$text,[string]$before,[string]$after){
+    $at=$text.IndexOf($before,[StringComparison]::Ordinal)
+    if($at -lt 0 -or $at -ne $text.LastIndexOf($before,[StringComparison]::Ordinal)){throw ('Source anchor '+$before)}
+    $text.Remove($at,$before.Length).Insert($at,$after)
+}
+$old=Json 'CC02_FOUR_PHASE_R2_EXIT_PIN_HOST_CHAIN_BUILD_V1.json'
+$chain=Json 'CC02_FOUR_PHASE_FIXED_COMMAND_HOST_CHAIN_BUILD_V1.json'
+$epoch=Json 'CC02_FOUR_PHASE_RUNTIME_REBOOT_REBASE_ACTUAL_V2.json'
+if([datetimeoffset](Get-CimInstance Win32_OperatingSystem).LastBootUpTime -ne [datetimeoffset]$epoch.bootTime){throw 'Current runtime epoch'}
+$assemblyPaths=(Text $epoch.tpaLeaf).Split([IO.Path]::PathSeparator)
+$base=Text 'CC02_FOUR_PHASE_OUTER_SEAL_CUSTODY_EXECUTED.ps1.txt'
+$start=$base.IndexOf('$runtime=');$end=$base.IndexOf('$test=Build ')
+$compiler=$base.Substring($start,$end-$start).Replace('[IO.Directory]::EnumerateFiles($runtime,''*.dll'')','$assemblyPaths').Replace('::DynamicallyLinkedLibrary','::ConsoleApplication')
+. ([ScriptBlock]::Create($compiler))
+$publicCs='CC02_FOUR_PHASE_V26_R5_PUBLIC_HOSTED_V1.cs.txt'
+$publicDll='CC02_FOUR_PHASE_V26_R5_PUBLIC_HOSTED_V1.dll'
+$publicCpp='CC02_FOUR_PHASE_V26_R5_PUBLIC_HOSTED_V1.cpp'
+$publicExe='CC02_FOUR_PHASE_V26_R5_PUBLIC_HOSTED_V1.exe'
+$source=Text 'CC02_FOUR_PHASE_V25_R5_PUBLIC_HOSTED_V1.cs.txt'
+$source=Once $source ($old.host.dll+'",'+$old.host.dllBytes+',"'+$old.host.dllSha+'"') ($chain.host.dll+'",'+$chain.host.dllBytes+',"'+$chain.host.dllSha+'"')
+$source=Once $source '        var state=InitialSessionState.CreateDefault2();' @'
+        var factory=fixedAssembly.GetType("CC02HostedRunnerFixedEntryV1",true).GetMethod("CreateCommandState",
+            BindingFlags.NonPublic|BindingFlags.Static);
+        Need(factory!=null,"PUBLIC_FIXED_STATE_FACTORY");
+        var state=(InitialSessionState)factory.Invoke(null,null);
+        Need(state.Commands.Count==5&&state.Providers.Count==0,"PUBLIC_FIXED_COMMAND_SET");
+'@
+$source=Once $source '        string result,serviceState;' @'
+        var serviceEntries=state.Commands["Get-Service"];
+        Need(serviceEntries.Count==1&&serviceEntries[0] is SessionStateCmdletEntry,"PUBLIC_SERVICE_ENTRY");
+        string result=((SessionStateCmdletEntry)serviceEntries[0]).ImplementingType.Assembly.GetName().Name;
+        string serviceState;
+'@
+$from=$source.IndexOf('            shell.Commands.Clear();'+[char]10+'            shell.AddCommand("Get-Command")')
+$to=$source.IndexOf('            shell.Commands.Clear();'+[char]10+'            shell.AddCommand("ConvertFrom-Json")',$from)
+if($from -lt 0 -or $to -le $from){throw 'Public diagnostic Get-Command block'}
+$source=$source.Remove($from,$to-$from)
+$source=Once $source ('            Need(service.Count==1&&service[0].Properties["Name"].Value as string=="seclogon","HOSTED_SERVICE_IDENTITY");'+[char]10+
+    '            serviceState=service[0].Properties["Status"].Value.ToString();') @'
+            Need(service.Count==1,"HOSTED_SERVICE_COUNT");
+            var actualService=service[0].BaseObject as System.ServiceProcess.ServiceController;
+            Need(actualService!=null&&actualService.ServiceName=="seclogon","HOSTED_SERVICE_IDENTITY");
+            serviceState=actualService.Status.ToString();
+'@
+$source=Once $source '            publicOnly=true,runnerInvocations=0}));' '            publicOnly=true,runnerInvocations=0,commands=state.Commands.Count,providers=state.Providers.Count}));'
+$managed=Build 'CC02PublicRunnerV37R5FixedStateFixture' @($source)
+$cpp=Once (Text $chain.host.sources[1]) $chain.host.dll $publicDll
+$cpp=Once $cpp ($chain.host.dllBytes.ToString()+',"'+$chain.host.dllSha+'"') ($managed.Length.ToString()+',"'+(Sha $managed)+'"')
+Write-New $publicCs ($encoding.GetBytes($source));Write-New $publicDll $managed;Write-New $publicCpp ($encoding.GetBytes($cpp))
+if(Test-Path -LiteralPath $publicExe){throw 'Public native fixture exists'}
+& 'C:\Strawberry\c\bin\g++.exe' '-std=c++17' '-Wall' '-Wextra' '-Wno-cast-function-type' '-Os' '-municode' '-DNTDDI_VERSION=0x0A000000' '-D_WIN32_WINNT=0x0A00' '-static-libgcc' '-static-libstdc++' '-o' $publicExe $publicCpp '-lbcrypt'
+if($LASTEXITCODE -ne 0){throw 'Public native compile'}
+$native=[IO.File]::ReadAllBytes((Join-Path $root $publicExe))
+$loader=Text 'CC02_FOUR_PHASE_V25_R5_PUBLIC_DOTNET_LOADER_V1.cs.txt'
+$loader=$loader.Replace($old.outer.build+'",'+$old.outer.bytes,$chain.outer.build+'",'+$chain.outer.bytes).
+    Replace($old.outer.sha256,$chain.outer.sha256).Replace($old.supervisor.build+'",'+$old.supervisor.bytes,$chain.supervisor.build+'",'+$chain.supervisor.bytes).
+    Replace($old.supervisor.sha256,$chain.supervisor.sha256).Replace($old.host.exe,$chain.host.exe).
+    Replace($old.host.exeSha,$chain.host.exeSha).Replace($old.host.exeBytes.ToString()+','+$old.host.exeBytes,$chain.host.exeBytes.ToString()+','+$chain.host.exeBytes)
+$loaderLeaf='CC02_FOUR_PHASE_V26_R5_PUBLIC_DOTNET_LOADER_V1.cs.txt'
+Write-New $loaderLeaf ($encoding.GetBytes($loader))
+$fixture=Text 'CC02_FOUR_PHASE_V25_R5_PUBLIC_OVERLAP_EXECUTED_V1.ps1.txt'
+$fixture=Once $fixture 'CC02_FOUR_PHASE_V25_R5_PUBLIC_DOTNET_LOADER_V1.cs.txt' $loaderLeaf
+$fixture=Once $fixture 'CC02_FOUR_PHASE_V25_R5_PUBLIC_HOSTED_V1.exe' $publicExe
+$fixture=Once $fixture 'CC02_FOUR_PHASE_V25_R5_PUBLIC_HOSTED_V1.dll' $publicDll
+$oldExe=(Get-Item -LiteralPath CC02_FOUR_PHASE_V25_R5_PUBLIC_HOSTED_V1.exe).Length
+$oldDll=(Get-Item -LiteralPath CC02_FOUR_PHASE_V25_R5_PUBLIC_HOSTED_V1.dll).Length
+$oldExeSha=(Get-FileHash -LiteralPath CC02_FOUR_PHASE_V25_R5_PUBLIC_HOSTED_V1.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+$oldDllSha=(Get-FileHash -LiteralPath CC02_FOUR_PHASE_V25_R5_PUBLIC_HOSTED_V1.dll -Algorithm SHA256).Hash.ToLowerInvariant()
+$fixture=$fixture.Replace('bytes='+$oldExe+';sha256=''', 'bytes='+$native.Length+';sha256=''').Replace($oldExeSha,(Sha $native)).
+    Replace('bytes='+$oldDll+';sha256=''', 'bytes='+$managed.Length+';sha256=''').Replace($oldDllSha,(Sha $managed)).
+    Replace($old.outer.sha256,$chain.outer.sha256).
+    Replace('V25 outer and V55 source pins; public Runner V37 and Native V31 source residency; exact Probe V16 preamble',
+        'V26 outer and V56 pins, exact production five-command state, Runner V37, Native V31, Probe V16 preamble').
+    Replace('CC02_FOUR_PHASE_V25_R5_PUBLIC_OVERLAP_ACTUAL_V1.json','CC02_FOUR_PHASE_V26_R5_PUBLIC_OVERLAP_ACTUAL_V1.json')
+Write-New 'CC02_FOUR_PHASE_V26_R5_PUBLIC_OVERLAP_EXECUTED_V1.ps1.txt' ($encoding.GetBytes($fixture))

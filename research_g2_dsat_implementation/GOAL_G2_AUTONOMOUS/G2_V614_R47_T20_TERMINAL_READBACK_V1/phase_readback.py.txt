@@ -1,0 +1,136 @@
+T20_TERMINAL_PHASES = ('SETUP','PRIMARY','RECOVERY','CLEANUP')
+T20_TERMINAL_TAGS = {'V01':'failed_result_then_terminal','V02':'unknown_result_terminal_refused'}
+T20_TERMINAL_COLUMNS = ['owner','realm','phase','op','outcome']
+T20_TERMINAL_STATE_CAP = 131072
+
+
+class T20ReadbackBudget:
+    def __init__(self, io, admit, maximum):
+        self.io = io
+        self.admit = admit
+        self.maximum = maximum
+        self.calls = self.requested = 0
+        self.live = False
+
+    def call(self, site, operation, action, *args, requested=0, direction=None, result_bytes=None):
+        closing = operation == 'close'
+        if not closing:
+            self.admit()
+        reserve = int(not closing and (self.live or operation == 'open'))
+        require(self.calls+1+reserve <= self.maximum['calls'], 'T20_READBACK_CALL_CAP')
+        require(self.requested+requested <= self.maximum['read_requested_bytes'], 'T20_READBACK_BYTE_CAP')
+        self.calls += 1
+        self.requested += requested
+        result = self.io.call('t20.'+site,operation,action,*args,requested=requested,
+                              direction=direction,result_bytes=result_bytes)
+        if operation == 'open':
+            self.live = True
+        if closing:
+            self.live = False
+        return result
+
+
+def t20_readback_file(path, cap, meter):
+    path = checked_path(path,audit=meter)
+    first = meter.call('leaf.lstat','metadata',path.lstat)
+    require(stat.S_ISREG(first.st_mode) and first.st_nlink==1 and
+            not getattr(first,'st_file_attributes',0)&0x400 and 0<first.st_size<=cap,
+            'T20_READBACK_FILE_SHAPE')
+    identity = (first.st_dev,first.st_ino,first.st_size,first.st_mtime_ns,first.st_nlink)
+    stream = meter.call('file.open','open',lambda:path.open('rb',buffering=0))
+    try:
+        before = meter.call('file.fstat.before','metadata',os.fstat,stream.fileno())
+        require((before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_nlink)==identity,
+                'T20_READBACK_ORIGINAL_CHANGED')
+        data = meter.call('file.body','read',stream.read,first.st_size,requested=first.st_size,direction='read')
+        eof = meter.call('file.eof','read',stream.read,1,requested=1,direction='read')
+        after = meter.call('file.fstat.after','metadata',os.fstat,stream.fileno())
+        require(len(data)==first.st_size and not eof and
+                (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_nlink)==identity,
+                'T20_READBACK_RETURN_OR_EOF')
+    finally:
+        meter.call('file.close','close',stream.close)
+    meter.admit()
+    return data, identity[:2]
+
+
+def t20_phase_cap(variant, phase):
+    if phase == 'RECOVERY':
+        return 49152 if variant == 'V01' else 24576
+    return {'SETUP':3072,'PRIMARY':6144,'CLEANUP':2048}[phase]
+
+
+def t20_check_phase(row, variant, phase, preceding, previous_end):
+    tag=T20_TERMINAL_TAGS[variant]
+    require(row['schema']=='r431-t20-phase/1' and row['variant_id']==f'R40-PC-T20/{variant}'
+            and row['phase']==phase and row['model_variant_tag']==tag and row['observer_complete'] is True
+            and row['previous_phase_file_sha256']==preceding,'T20_RESULT_PHASE_CHAIN')
+    start,finish,count=row['event_index_before'],row['event_index_after'],row['admitted']
+    maximum=512 if phase=='RECOVERY' else 64
+    require(type(start) is int and type(finish) is int and previous_end<=start<=finish and
+            finish-start==count==len(row['event_rows'])==row['adapter_entries'] and
+            0<=count<=maximum and row['entries_without_event']==0,'T20_RESULT_EVENT_COVERAGE')
+    kinds=row['event_kinds']
+    require(row['event_kind_columns']==T20_TERMINAL_COLUMNS and
+            all(type(item) is list and len(item)==len(T20_TERMINAL_COLUMNS) and
+                all(type(value) is str for value in item) for item in kinds),'T20_RESULT_EVENT_KINDS')
+    for ordinal,(kind,requested,accepted,extra) in enumerate(row['event_rows'],start+1):
+        require(type(kind) is int and 0<=kind<len(kinds) and type(requested) is int and requested>=0 and
+                (accepted is None or type(accepted) is int) and type(extra) is dict and
+                set(extra)<={'returned','parent_event_index'},'T20_RESULT_EVENT_ROW')
+        if 'parent_event_index' in extra:
+            parent=extra['parent_event_index']
+            require(type(parent) is int and start<parent<ordinal,'T20_RESULT_NESTED_PARENT_EVENT')
+    facts=row['facts']
+    if phase=='PRIMARY':
+        require(facts['recorded_model_writes']==0 and facts['original_result']['RESULT_DURABLE'] is not True,
+                'T20_RESULT_ORIGINAL_ACK')
+    if phase=='RECOVERY':
+        require(facts['finalize_full_acceptance'] is False and facts['original_result_durable'] is not True,
+                'T20_RESULT_RECOVERY_ACK')
+    if phase=='CLEANUP':
+        require(facts['fixture_cleanup_returned'] is True,'T20_RESULT_CLEANUP')
+    return finish,count
+
+
+def read_t20_terminal_evidence(directory, meter):
+    root=Path(directory)
+    require(root.is_absolute(),'T20_RESULT_ROOT')
+    state_bytes,state_identity=t20_readback_file(root/'STATE_WITNESS.json',T20_TERMINAL_STATE_CAP,meter)
+    witness=json.loads(state_bytes)
+    rows=witness['variants']
+    require(type(rows) is list and len(rows)==54 and len({(row['test_id'],row['variant']) for row in rows})==54
+            and {row['test_id'] for row in rows}=={f'R40-PC-T{i:02d}' for i in range(1,29)}
+            and {row['variant'] for row in rows if row['test_id']=='R40-PC-T20'}==set(T20_TERMINAL_TAGS.values()),
+            'T20_RESULT_SAME_28_54_INDEX')
+    seal=witness['T20_phase_seals']
+    files=seal['files']
+    require(seal['state']=='ALL_EIGHT_PHASE_SEALS' and
+            set(files)=={f'T20_{variant}_{phase}.json' for variant in T20_TERMINAL_TAGS for phase in T20_TERMINAL_PHASES},
+            'T20_RESULT_INDEX_INCOMPLETE')
+    for variant in T20_TERMINAL_TAGS:
+        for phase in T20_TERMINAL_PHASES:
+            row=files[f'T20_{variant}_{phase}.json']
+            require(type(row['bytes']) is int and 0<row['bytes']<=t20_phase_cap(variant,phase)
+                    and row['observer_complete'] is True,'T20_RESULT_INDEX_WIDTH_OR_OBSERVATION')
+    require(len(state_bytes)+sum(row['bytes'] for row in files.values())<=T20_TERMINAL_STATE_CAP,
+            'T20_RESULT_SHARED_ARTIFACT_CAP')
+    distinct={state_identity}
+    outcome={}
+    for variant in T20_TERMINAL_TAGS:
+        preceding,previous_end=None,0
+        for phase in T20_TERMINAL_PHASES:
+            leaf=f'T20_{variant}_{phase}.json'
+            row=files[leaf]
+            raw,key=t20_readback_file(root/leaf,row['bytes'],meter)
+            checksum=hashlib.sha256(raw).hexdigest()
+            require(key not in distinct and len(raw)==row['bytes'] and checksum==row['sha256'],
+                    'T20_RESULT_ALIAS_LENGTH_OR_SHA')
+            distinct.add(key)
+            previous_end,count=t20_check_phase(json.loads(raw),variant,phase,preceding,previous_end)
+            preceding=checksum
+            outcome[leaf]={'bytes':len(raw),'sha256':checksum,'file_index':str(key[1]),'events':count}
+    meter.admit()
+    return {'state':'ALL_EIGHT_T20_PHASE_FILES_READ_BACK','state_witness_sha256':hashlib.sha256(state_bytes).hexdigest(),
+            'state_witness_file_index':str(state_identity[1]),'files':outcome,
+            'file_io_calls':meter.calls,'read_requested_bytes':meter.requested}

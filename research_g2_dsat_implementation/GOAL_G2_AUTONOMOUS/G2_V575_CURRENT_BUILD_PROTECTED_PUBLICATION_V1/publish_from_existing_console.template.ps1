@@ -1,0 +1,145 @@
+param([Parameter(Mandatory=$true)][string]$ExpectedWrapperSha256)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version 3
+$cc02Base='D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS\G2_V575_CURRENT_BUILD_PROTECTED_PUBLICATION_V1'
+$cc02Python='C:\Program Files\Python314\python.exe'
+$cc02Source=Join-Path $cc02Base 'publish_frozen_v3.py'
+$cc02Interop=Join-Path $cc02Base 'PublicationInterop.dll'
+$cc02ProtectedExit='D:\G2-CC02-FormalHostCode-V1\g2_native_publication_v575.exit.json'
+$cc02Intent=Join-Path $cc02Base 'publisher.outer.intent.json'
+$cc02Out=Join-Path $cc02Base 'publisher.stdout.raw'
+$cc02Err=Join-Path $cc02Base 'publisher.stderr.raw'
+$cc02Facts=Join-Path $cc02Base 'publication.actual.json'
+if($PID -ne 30756 -or $PSVersionTable.PSEdition -cne 'Desktop' -or -not [Environment]::Is64BitProcess){throw 'V575_EXISTING_DESKTOP_CONSOLE_REQUIRED'}
+$cc02Host=[Diagnostics.Process]::GetCurrentProcess()
+try { if($cc02Host.StartTime.ToFileTimeUtc().ToString() -cne '134406621264898708'){throw 'V575_HOST_BIRTH'} } finally {$cc02Host.Dispose()}
+$cc02Identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    $cc02Principal=[Security.Principal.WindowsPrincipal]::new($cc02Identity)
+    if(-not $cc02Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'V575_ADMIN_REQUIRED'}
+    $cc02Sid=$cc02Identity.User.Value
+} finally {$cc02Identity.Dispose()}
+if([IO.File]::Exists($cc02Intent) -or [IO.File]::Exists($cc02ProtectedExit) -or [IO.File]::Exists($cc02Facts)){throw 'V575_ALREADY_ATTEMPTED'}
+
+function Read-CC02Exact([string]$Path,[int]$Length,[string]$Digest) {
+    $f=[IO.FileStream]::new($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    $b=[byte[]]::new($Length)
+    try {
+        if($f.Length -ne $Length){throw 'V575_SOURCE_LENGTH'}
+        $at=0
+        while($at -lt $Length){$n=$f.Read($b,$at,$Length-$at);if($n -le 0){throw 'V575_SOURCE_SHORT'};$at+=$n}
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try {$actual=([BitConverter]::ToString($sha.ComputeHash($b))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
+        if($actual -cne $Digest){throw 'V575_SOURCE_SHA'}
+        return ,$b
+    } finally {$f.Dispose()}
+}
+function Get-CC02Hash([byte[]]$Bytes) {
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
+}
+# Assembly bytes are hash-bound before loading. This helper only queries or
+# closes handles returned by this launch; it never opens a process by PID.
+$null=Read-CC02Exact $cc02Interop __DLL_BYTES__ '__DLL_SHA__'
+Add-Type -LiteralPath $cc02Interop
+$cc02Context=[pscustomobject]@{Process=$null;Original=[IntPtr]::Zero;OriginalClosed=$false;Capture=$null;Streams=@();Terminal=$false;Retained=$false;Issue=$null;WorkCalls=0;TailCalls=0;RawClosures=@()}
+$global:G2V575PublicationCustody=$cc02Context
+function Write-CC02New([string]$Path,[byte[]]$Bytes,[bool]$Protected) {
+    if($Bytes.Length -gt 32768){throw 'V575_RECORD_CAP'}
+    if($Protected) {
+        $security=[Security.AccessControl.FileSecurity]::new()
+        $security.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)(A;;FRFX;;;'+$cc02Sid+')')
+        $stream=[IO.FileStream]::new($Path,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,[IO.FileShare]::Read,4096,[IO.FileOptions]::WriteThrough,$security)
+    } else {$stream=[IO.FileStream]::new($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)}
+    $raw=[IntPtr]::Zero;$transferred=$false
+    try {
+        $stream.Write($Bytes,0,$Bytes.Length);$stream.Flush($true)
+        $raw=[G2PublicationInteropV575]::Take($stream.SafeFileHandle);$transferred=$true
+        if(-not [G2PublicationInteropV575]::CloseHandle($raw)){
+            $cc02Context.RawClosures+=,$raw;throw 'V575_RECORD_CLOSE_UNKNOWN'
+        }
+        $raw=[IntPtr]::Zero
+    } catch {
+        $cc02Context.Capture=$stream
+        if($transferred -and $raw -ne [IntPtr]::Zero -and $cc02Context.RawClosures -notcontains $raw){$cc02Context.RawClosures+=,$raw}
+        throw
+    } finally {if($raw -eq [IntPtr]::Zero){$stream.Dispose()}}
+}
+
+$cc02Loader=__LOADER_LITERAL__
+try {
+    $intent=[Text.Encoding]::ASCII.GetBytes((@{schema='g2-v575-publication-launch-intent/1';parent_pid=$PID;wrapper_sha256=$ExpectedWrapperSha256;publisher_sha256='__PUBLISHER_SHA__';input_sha256='__INPUT_SHA__';maximum_starts=1;automatic_retries=0}|ConvertTo-Json -Compress))
+    Write-CC02New $cc02Intent $intent $false
+    $psi=[Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName=$cc02Python
+    $psi.Arguments='-I -S -B -u -X utf8 -c "'+$cc02Loader+'" "'+$cc02Source+'"'
+    $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;$psi.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden
+    $psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true
+    $psi.WorkingDirectory=$cc02Base
+    $p=[Diagnostics.Process]::new();$p.StartInfo=$psi;$cc02Context.Process=$p
+    if(-not $p.Start()){throw 'V575_CREATE_RETURN_UNKNOWN'}
+    $cc02Context.Original=[G2PublicationInteropV575]::Take($p.SafeHandle)
+    $childPid=[G2PublicationInteropV575]::GetProcessId($cc02Context.Original)
+    $born=[G2PublicationInteropV575+FileTime]::new();$ended=$born;$kernelTime=$born;$userTime=$born
+    if(-not [G2PublicationInteropV575]::GetProcessTimes($cc02Context.Original,[ref]$born,[ref]$ended,[ref]$kernelTime,[ref]$userTime)){throw 'V575_BIRTH_TIMES'}
+    $childCreated=$born.Value.ToString()
+    $childImage=[G2PublicationInteropV575]::Image($cc02Context.Original)
+    $job=$true
+    if(-not [G2PublicationInteropV575]::IsProcessInJob($cc02Context.Original,[IntPtr]::Zero,[ref]$job) -or $job -or $childImage -ine $cc02Python){throw 'V575_CHILD_IMAGE_OR_JOB'}
+    foreach($item in @(@{Stream=$p.StandardOutput.BaseStream;Cap=16384},@{Stream=$p.StandardError.BaseStream;Cap=8192})) {
+        $state=[pscustomobject]@{Stream=$item.Stream;Cap=$item.Cap;Bytes=[IO.MemoryStream]::new();Buffer=[byte[]]::new(4096);Task=$null;Eof=$false;Reads=0;Requests=0;RawClosed=$false}
+        $state.Task=$state.Stream.ReadAsync($state.Buffer,0,$state.Buffer.Length);$state.Reads++;$state.Requests+=4096
+        $cc02Context.Streams+=,$state
+    }
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    for($poll=0;$poll -lt 384;$poll++) {
+        foreach($state in $cc02Context.Streams) {
+            if(-not $state.Eof -and $state.Task.IsCompleted) {
+                $n=$state.Task.GetAwaiter().GetResult()
+                if($n -eq 0){$state.Eof=$true} else {
+                    if($state.Bytes.Length+$n -gt $state.Cap){throw 'V575_OUTER_STREAM_CAP'}
+                    $state.Bytes.Write($state.Buffer,0,$n)
+                    $state.Task=$state.Stream.ReadAsync($state.Buffer,0,$state.Buffer.Length);$state.Reads++;$state.Requests+=4096
+                }
+            }
+        }
+        $wait=[G2PublicationInteropV575]::WaitForSingleObject($cc02Context.Original,200)
+        $cc02Context.WorkCalls++
+        if($wait -eq 0){$cc02Context.Terminal=$true}elseif($wait -ne 258){throw 'V575_WAIT_UNKNOWN'}
+        if($cc02Context.Terminal -and $cc02Context.Streams[0].Eof -and $cc02Context.Streams[1].Eof){break}
+        if($clock.ElapsedMilliseconds -gt 75000){throw 'V575_OUTER_TIMEOUT_RETAINED'}
+    }
+    if(-not $cc02Context.Terminal -or -not $cc02Context.Streams[0].Eof -or -not $cc02Context.Streams[1].Eof){throw 'V575_OUTER_TERMINAL_OR_EOF_UNKNOWN'}
+    $exitCode=[uint32]0
+    if(-not [G2PublicationInteropV575]::GetExitCodeProcess($cc02Context.Original,[ref]$exitCode)){throw 'V575_ORIGINAL_EXIT'}
+    if(-not [G2PublicationInteropV575]::GetProcessTimes($cc02Context.Original,[ref]$born,[ref]$ended,[ref]$kernelTime,[ref]$userTime) -or $born.Value.ToString() -cne $childCreated -or $ended.Value -eq 0){throw 'V575_ORIGINAL_TERMINAL_TIMES'}
+    $stdout=$cc02Context.Streams[0].Bytes.ToArray();$stderr=$cc02Context.Streams[1].Bytes.ToArray()
+    Write-CC02New $cc02Out $stdout $false;Write-CC02New $cc02Err $stderr $false
+    foreach($state in $cc02Context.Streams) {
+        $pipe=[G2PublicationInteropV575]::Take($state.Stream.SafeFileHandle)
+        if(-not [G2PublicationInteropV575]::CloseHandle($pipe)){$cc02Context.RawClosures+=,$pipe;throw 'V575_PIPE_CLOSE_UNKNOWN'}
+        $state.RawClosed=$true;$state.Stream.Dispose()
+    }
+    if(-not [G2PublicationInteropV575]::CloseHandle($cc02Context.Original)){throw 'V575_ORIGINAL_CLOSE_UNKNOWN'}
+    $cc02Context.OriginalClosed=$true;$p.Dispose()
+    if($exitCode -ne 0){throw ('V575_PUBLISHER_EXIT_'+$exitCode)}
+    $f=[IO.FileStream]::new($cc02Facts,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try {
+        if($f.Length -gt 16384 -or $f.Length -le 0){throw 'V575_FACTS_CAP'}
+        $facts=[byte[]]::new([int]$f.Length);$at=0
+        while($at -lt $facts.Length){$n=$f.Read($facts,$at,$facts.Length-$at);if($n -le 0){throw 'V575_FACTS_SHORT'};$at+=$n}
+    }finally{$f.Dispose()}
+    $value=[Text.UTF8Encoding]::new($false,$true).GetString($facts)|ConvertFrom-Json
+    if($value.state -cne 'PASS_PUBLICATION_CURRENT_FIVE_ONLY' -or $value.publisher_identity.pid -ne $childPid -or $value.publisher_identity.created.ToString() -cne $childCreated){throw 'V575_FACTS_ORIGINAL_JOIN'}
+    $witness=[ordered]@{schema='g2-v575-protected-original-exit/1';native_exit=$exitCode;parent_pid=$PID;parent_created='134406621264898708';publisher_source_sha256='__PUBLISHER_SHA__';input_sha256='__INPUT_SHA__';wrapper_source_sha256=$ExpectedWrapperSha256;child_pid=$childPid;child_created=$childCreated;child_exited=$ended.Value.ToString();child_image=$childImage;child_job=$job;original_terminal=$true;original_close_returned=$true;stdout_eof=$true;stderr_eof=$true;stdout_path=$cc02Out;stderr_path=$cc02Err;stdout_bytes=$stdout.Length;stderr_bytes=$stderr.Length;stdout_sha256=(Get-CC02Hash $stdout);stderr_sha256=(Get-CC02Hash $stderr);publication_path=$cc02Facts;publication_sha256=(Get-CC02Hash $facts);stdout_read_requests=$cc02Context.Streams[0].Requests;stderr_read_requests=$cc02Context.Streams[1].Requests;outer_wait_calls=$cc02Context.WorkCalls;record_scope='preceding observed facts; own close subsequently checked by actual CloseHandle return'}
+    $bytes=[Text.Encoding]::ASCII.GetBytes(($witness|ConvertTo-Json -Compress))
+    Write-CC02New $cc02ProtectedExit $bytes $true
+    $global:G2V575PublicationLastResult=[pscustomobject]@{State='PUBLICATION_TERMINAL_EVIDENCE_READY';NativeExit=$exitCode;OriginalClosed=$true;StdoutEof=$true;StderrEof=$true;Witness=$cc02ProtectedExit;WitnessCloseReturned=$true}
+    'V575_PUBLICATION_TERMINAL_EVIDENCE_READY'
+}catch {
+    $cc02Context.Retained=$true;$cc02Context.Issue=$_.Exception.GetType().FullName
+    $global:G2V575PublicationLastResult=[pscustomobject]@{State='UNKNOWN_NO_RETRY';Issue=$cc02Context.Issue;OriginalClosed=$cc02Context.OriginalClosed;OriginalTerminal=$cc02Context.Terminal;Retained=$true}
+    'V575_UNKNOWN_RETAINED_NO_RETRY'
+    # Global custody keeps the original, pending read tasks and failed-close
+    # streams alive in the existing console. No restart or process stop occurs.
+}

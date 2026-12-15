@@ -1,0 +1,191 @@
+
+using System;
+using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
+
+internal static class CC02OuterPhysicalPredispatchV1
+{
+    const string WorkRoot=@"D:\毕业设计\research_g2_dsat_implementation\GOAL_G2_AUTONOMOUS";
+    const string Dotnet=@"C:\Program Files\dotnet\dotnet.exe";
+    const string ConsolePath=@"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    const string DesktopPath=@"C:\Windows\explorer.exe";
+    const string Subject="S-1-5-21-3999791725-3004789629-844009965-1001";
+    const string ProbePath=@"C:\ProgramData\G2-CC02-SlotQualification-V1\tool\CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V12.ps1";
+    const string ProbeId="b15eeaec8deaec5ec7f0110000002b000000000000000000";
+    const string ProbeDacl="1bb4931a8c75733b4ac5bf2c1de6a2c62710e494bbe250af7443aa05356ec571";
+    const string ActualRecord="CC02_FOUR_PHASE_OUTER_PHYSICAL_PREDISPATCH_ACTUAL_V1.json";
+    const int AdministratorPid=10648,DesktopPid=15848;
+    const long AdministratorCreated=134400462822846825,DesktopCreated=134400276145689374;
+
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern SafeFileHandle OpenProcess(uint access,bool inherit,uint pid);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool IsProcessInJob(SafeFileHandle process,IntPtr job,out bool inJob);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetProcessTimes(SafeFileHandle process,out long born,out long ended,out long kernel,out long user);
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool QueryFullProcessImageNameW(SafeFileHandle process,uint flags,StringBuilder name,ref int size);
+    [DllImport("advapi32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool OpenProcessToken(SafeFileHandle process,uint access,out SafeFileHandle token);
+    [DllImport("advapi32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetTokenInformation(SafeFileHandle token,int kind,out int value,int length,out int actual);
+
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    internal static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr attributes,uint disposition,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,[Out]byte[] data,int length);
+    [DllImport("kernel32.dll",ExactSpelling=true,CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle file,StringBuilder name,uint length,uint flags);
+    [DllImport("advapi32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool GetKernelObjectSecurity(SafeFileHandle file,uint kind,[Out]byte[] data,int length,out int actual);
+
+    internal sealed class Meter
+    {
+        internal readonly long Deadline=Stopwatch.GetTimestamp()+20*Stopwatch.Frequency;
+        public int Calls,ReadRequests,Closes;
+        internal void Charge(int read=0,int calls=1){
+            Need(Stopwatch.GetTimestamp()<Deadline,"OUTER_PREFLIGHT_CUTOFF");
+            Need(Calls+calls<=256&&ReadRequests+read<=1048576,"OUTER_PREFLIGHT_BOUND");
+            Calls+=calls;ReadRequests+=read;
+        }
+        internal void Close(IDisposable resource){
+            if(resource==null)return;
+            Calls++;Closes++;resource.Dispose();
+        }
+    }
+
+    internal sealed record Person(int Pid,string Created,string Image,int TokenType,int Elevation,bool OwnerMatch,bool InJob);
+    internal sealed record Asset(string Name,int Bytes,string Sha,string FileId);
+    internal sealed record Verifier(int Reads,int Calls,bool ExistingLeafAbsent,int NarrowAccess);
+    internal sealed record Pin(string Name,string Path,int Bytes,string Sha,string Id=null,string Dacl=null);
+
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidOperationException(issue);}
+    static void Win(bool ok){if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static string Hex(ReadOnlySpan<byte> data)=>Convert.ToHexString(data).ToLowerInvariant();
+    static string Ft(long value)=>value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    internal static Person InspectPerson(Meter m,int pid,string expectedImage=null,long expectedBirth=0,int expectedElevation=-1)
+    {
+        m.Charge();
+        var process=OpenProcess(0x1000,false,(uint)pid);
+        Win(!process.IsInvalid);
+        SafeFileHandle token=null;
+        WindowsIdentity identity=null;
+        try{
+            m.Charge(32);
+            Win(GetProcessTimes(process,out long born,out long gone,out _,out _));
+            Need(born>0&&gone==0&&(expectedBirth==0||born==expectedBirth),"OUTER_PREFLIGHT_PROCESS_EPOCH");
+            var path=new StringBuilder(512);int chars=path.Capacity;
+            m.Charge(1024);
+            Win(QueryFullProcessImageNameW(process,0,path,ref chars));
+            string image=path.ToString();
+            Need(chars>0&&chars<512&&(expectedImage==null||String.Equals(image,expectedImage,StringComparison.OrdinalIgnoreCase)),
+                "OUTER_PREFLIGHT_PROCESS_IMAGE");
+            m.Charge(4);Win(IsProcessInJob(process,IntPtr.Zero,out bool job));
+            m.Charge();Win(OpenProcessToken(process,8,out token));
+            m.Charge(4);Win(GetTokenInformation(token,8,out int kind,4,out int kindWidth));
+            m.Charge(4);Win(GetTokenInformation(token,20,out int elevation,4,out int elevationWidth));
+            Need(kindWidth==4&&kind==1&&elevationWidth==4&&(expectedElevation<0||elevation==expectedElevation),
+                "OUTER_PREFLIGHT_PRIMARY_TOKEN");
+            m.Charge(512);
+            identity=new WindowsIdentity(token.DangerousGetHandle());
+            bool owner=identity.User?.Value==Subject;
+            Need(owner,"OUTER_PREFLIGHT_SUBJECT");
+            return new Person(pid,Ft(born),image,kind,elevation,owner,job);
+        }finally{
+            m.Close(identity);m.Close(token);m.Close(process);
+        }
+    }
+
+    internal static Verifier InspectProtectedDirectory(Meter m)
+    {
+        const int access=0x00120082;
+        m.Charge();
+        var directory=CreateFileW(CC02ProtectedMasterProviderV1.Verifier,access,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+        Win(!directory.IsInvalid);
+        try{
+            var facts=new CC02ProtectedMasterProviderV1.Meter(m.Deadline);
+            m.Charge(calls:0);
+            try {CC02ProtectedMasterProviderV1.CheckProtected(facts,directory);}
+            finally {m.Calls+=facts.Calls;m.ReadRequests+=facts.ReadRequests;}
+            m.Charge();
+            using var existing=CreateFileW(CC02ProtectedMasterProviderV1.Verifier+@"\after.json",0,7,IntPtr.Zero,3,0x00200000,IntPtr.Zero);
+            if(!existing.IsInvalid){
+                m.Charge();
+                existing.Dispose();
+                throw new InvalidOperationException("OUTER_PREFLIGHT_MASTER_ALREADY_EXISTS");
+            }
+            int error=Marshal.GetLastWin32Error();
+            Need(error==2,"OUTER_PREFLIGHT_MASTER_ABSENCE_UNKNOWN");
+            return new Verifier(facts.ReadRequests,facts.Calls,true,access);
+        }finally{m.Close(directory);}
+    }
+
+    internal static Asset InspectPinned(Meter m,Pin pin,FileStream file,byte[] copy=null)
+    {
+        Need(file!=null&&(copy==null||copy.Length==pin.Bytes),"OUTER_PREFLIGHT_COPY_SCOPE");
+        int offset=0;
+            var h=file.SafeFileHandle;
+            var attr=new byte[8];
+            m.Charge(attr.Length);
+            Win(GetFileInformationByHandleEx(h,9,attr,attr.Length));
+            Need((BinaryPrimitives.ReadUInt32LittleEndian(attr)&0x410)==0,"OUTER_PREFLIGHT_REGULAR_FILE");
+            var path=new StringBuilder(512);
+            m.Charge(1024);
+            uint chars=GetFinalPathNameByHandleW(h,path,512,0);
+            Need(chars>0&&chars<512&&String.Equals(path.ToString(),@"\\?\"+pin.Path,StringComparison.OrdinalIgnoreCase),
+                "OUTER_PREFLIGHT_FINAL_PATH");
+            var idBytes=new byte[24];
+            m.Charge(idBytes.Length);
+            Win(GetFileInformationByHandleEx(h,18,idBytes,idBytes.Length));
+            string id=Hex(idBytes);
+            Need(pin.Id==null||pin.Id==id,"OUTER_PREFLIGHT_FILE_ID");
+            var standard=new byte[24];
+            m.Charge(standard.Length);
+            Win(GetFileInformationByHandleEx(h,1,standard,standard.Length));
+            Need(BinaryPrimitives.ReadInt64LittleEndian(standard.AsSpan(8))==pin.Bytes&&standard[20]==0&&
+                BinaryPrimitives.ReadUInt32LittleEndian(standard.AsSpan(16))==1,"OUTER_PREFLIGHT_FILE_SHAPE");
+            var block=new byte[Math.Min(pin.Bytes+1,65536)];
+            using var sha=IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            for(int remaining=pin.Bytes;remaining>0;){
+                int want=Math.Min(remaining,block.Length);
+                int requested=want==remaining?checked(want+1):want;
+                m.Charge(requested);
+                Need(file.Read(block,0,requested)==want,"OUTER_PREFLIGHT_SHORT_OR_LONG");
+                if(copy!=null)Buffer.BlockCopy(block,0,copy,offset,want);
+                offset+=want;sha.AppendData(block,0,want);remaining-=want;
+            }
+            string digest=Hex(sha.GetHashAndReset());
+            Need(digest==pin.Sha,"OUTER_PREFLIGHT_SOURCE_DIGEST");
+            if(pin.Dacl!=null){
+                var security=new byte[512];
+                m.Charge(security.Length);
+                Win(GetKernelObjectSecurity(h,7,security,security.Length,out int len));
+                Need(len>=20&&len<=security.Length&&Hex(SHA256.HashData(security.AsSpan(0,len)))==pin.Dacl,"OUTER_PREFLIGHT_DACL");
+            }
+            return new Asset(pin.Name,pin.Bytes,digest,id);
+    }
+
+    static Pin InWorkspace(string name,string file,int bytes,string sha)=>new(name,Path.Combine(WorkRoot,file),bytes,sha);
+    internal static Pin[] ExactPins()=>new[]{
+        new Pin("dotnet",Dotnet,162104,"0755ae28d1e27351014a3531a80fb13ff03adc312a6fd294e14d07193dd132d2"),
+        InWorkspace("runtime","CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V2.runtimeconfig.json",124,"abd4d8c25d11ba9bb1b7eb4f4a38183db6171c9928579291485cd94eab3ad543"),
+        InWorkspace("supervisor","CC02_FOUR_PHASE_SUPERVISOR_HOSTED_RUNNER_CANDIDATE_V1.dll",121856,"82bcd3ab1ba82bc5a66aa42dbffae8a084d265c2ed8e3af314a3e873f5fd6966"),
+        InWorkspace("runner","CC02_SYNTHETIC_SLOT_RUNNER_V28.ps1",23871,"d73892a81bb2166228ca2669d690b1a25220235bc6f61553f86dbef9899131e5"),
+        InWorkspace("native","CC02_RUNNER_V24_NATIVE.dll",46592,"d792513aace6f3429e30566e2189ad3ece8f6986cf1843b48dc89b4d189913c5"),
+        InWorkspace("bootstrap","CC02_FOUR_PHASE_SHORT_SOURCE_BOOTSTRAP_V5.ps1.txt",2694,"0aac09d86526026036cb16ed62977a9a1a2f72d808fc5f862baa981b43c136f3"),
+        InWorkspace("binder","CC02_FOUR_PHASE_SHORT_SOURCE_BINDER_V3.dll",9216,"0103223ee4465b93803fbd6d233d8c523501b1ddc7e34ae5f22dd9d5b4fcde7b"),
+        InWorkspace("hostedDependency1","CC02_FOUR_PHASE_HOSTED_RUNNER_ENTRY_V1.dll",35328,"417c3e434adc6c6c76494ae1fe2445888beaefaf7f591fef1dda59b1dbd6b368"),
+        InWorkspace("hostedDependency2","CC02_FOUR_PHASE_R5_PUBLIC_CORECLR_TPA_V1.txt",46683,"f205d8d8704d17bba78a91003b8dcdf6e35fa5162d7c32eed3a1807086e46ee8"),
+        new Pin("probe",ProbePath,63310,"d7fd8e32ebb5ffa1854e3939fceebb544d86596dc46116193ab9315f42c0f4a9",ProbeId,ProbeDacl)
+    };
+
+}

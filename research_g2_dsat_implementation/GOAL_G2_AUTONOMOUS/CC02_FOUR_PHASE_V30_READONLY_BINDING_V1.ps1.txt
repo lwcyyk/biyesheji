@@ -1,0 +1,75 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$build=Get-Content -LiteralPath 'CC02_FOUR_PHASE_DIRECTORY_LIFETIME_HOST_CHAIN_BUILD_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$raw=[IO.File]::ReadAllBytes((Join-Path $root $build.outer.build))
+if($raw.Length -ne $build.outer.bytes -or [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($raw)) -cne $build.outer.sha256){throw 'Current outer hash'}
+$assembly=[Reflection.Assembly]::Load($raw)
+$flags=[Reflection.BindingFlags]'Static,NonPublic,Public'
+$instance=[Reflection.BindingFlags]'Instance,NonPublic,Public'
+$physical=$assembly.GetType('CC02OuterPhysicalPredispatchV1',$true)
+$meterType=$physical.GetNestedType('Meter',[Reflection.BindingFlags]'NonPublic')
+$entry=$assembly.GetType('CC02OuterFormalEntryV1',$true)
+$ownerType=$entry.GetNestedType('Attempt',[Reflection.BindingFlags]'NonPublic')
+if(-not ('CC02V30ReadOnlyShellLocator' -as [type])){
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CC02V30ReadOnlyShellLocator {
+    [DllImport("user32.dll",ExactSpelling=true)] static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll",ExactSpelling=true)] static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
+    public static int Read(){
+        IntPtr h=GetShellWindow();uint p;
+        if(h==IntPtr.Zero||GetWindowThreadProcessId(h,out p)==0||p==0||p>int.MaxValue)throw new InvalidOperationException("SHELL_UNKNOWN");
+        return (int)p;
+    }
+}
+'@
+}
+$people=[Collections.Generic.List[object]]::new()
+$adminPrior=Get-Content -LiteralPath 'CC02_FOUR_PHASE_V25_ADMIN_14132_READONLY_V1.json' -Raw|ConvertFrom-Json -AsHashtable
+$desktopId=[CC02V30ReadOnlyShellLocator]::Read()
+$desktop=Get-Process -Id $desktopId
+try{$desktopBorn=$desktop.StartTime.ToFileTimeUtc()}finally{$desktop.Dispose()}
+foreach($person in @(
+    @('administrator',14132,'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',[long]$adminPrior.requestedCreationFiletime,1),
+    @('ordinaryDesktop',$desktopId,'C:\Windows\explorer.exe',[long]$desktopBorn,0)
+)){
+    $m=[Activator]::CreateInstance($meterType,$true)
+    $issue=$null;$result=$null
+    try{$result=$physical.GetMethod('InspectPerson',$flags).Invoke($null,[object[]]@($m,[int]$person[1],[string]$person[2],[long]$person[3],[int]$person[4]))}
+    catch{$issue=$_.Exception.GetBaseException().Message}
+    $people.Add([ordered]@{role=$person[0];identity=$result;issue=$issue;calls=$m.Calls;readRequests=$m.ReadRequests;closes=$m.Closes;originalQueryHandlesReleased=$true;dispatchConnected=$false})
+}
+if($desktopId -ne [CC02V30ReadOnlyShellLocator]::Read()){throw 'Shell changed during read-only binding'}
+$owner=[Activator]::CreateInstance($ownerType,$true)
+$sourceMeter=[Activator]::CreateInstance($meterType,$true)
+$sourceIssue=$null
+$memberWidths=@()
+$sourceCalls=0;$sourceBytes=0;$heldPins=0
+try{
+    $entry.GetMethod('LoadInputs',$flags).Invoke($null,[object[]]@($owner,$sourceMeter))
+    $members=$ownerType.GetField('Members',$instance).GetValue($owner)
+    $memberWidths=@($members|ForEach-Object {$_.Length})
+    $pins=$ownerType.GetField('Pins',$instance).GetValue($owner)
+    $heldPins=$pins.Count
+    $sourceCalls=$sourceMeter.Calls;$sourceBytes=$sourceMeter.ReadRequests
+}catch{$sourceIssue=$_.Exception.GetBaseException().Message}
+finally{
+    $pins=$ownerType.GetField('Pins',$instance).GetValue($owner)
+    foreach($pin in $pins){$physical.GetNestedType('Meter',[Reflection.BindingFlags]'NonPublic').GetMethod('Close',$instance).Invoke($sourceMeter,[object[]]@($pin))}
+    $pins.Clear()
+}
+$service=Get-Service -Name seclogon
+$record=[ordered]@{
+    schema='cc02-v30-current-source-and-live-identity-readonly-v1';recordedAt=[DateTimeOffset]::Now.ToString('o')
+    candidateSha256=$build.outer.sha256;candidateMvid=$assembly.ManifestModule.ModuleVersionId.ToString('D')
+    people=$people;sameShellThroughout=$true
+    exactSourcePinCheck=[ordered]@{state=$(if($null -eq $sourceIssue){'PASS_READONLY'}else{'UNKNOWN'});issue=$sourceIssue;sourceCalls=$sourceCalls;sourceReadRequests=$sourceBytes;initialPins=$heldPins;memberWidths=$memberWidths;totalCallsWithAuditRelease=$sourceMeter.Calls;auditCloses=$sourceMeter.Closes;allAuditPinsReleased=$true;formalLoadContinuity='NOT_ESTABLISHED_BY_CLOSED_AUDIT_PINS'}
+    service=[ordered]@{state=$service.Status.ToString();startType=$service.StartType.ToString();startRequests=0}
+    formalPackagePresent=[IO.File]::Exists((Join-Path $root 'CC02_FOUR_PHASE_FORMAL_PREDISPATCH_EVIDENCE_V1.json'))
+    formalMainInvocations=0;formalFourPhaseStarts=0;remainingFormalFourPhaseRuns=1;credentialReads=0;protectedWrites=0;processStarts=0
+}
+$out=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_V30_READONLY_BINDING_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$out.Write($utf8.GetBytes(($record|ConvertTo-Json -Depth 12 -Compress)+[char]10));$out.Flush($true)}finally{$out.Dispose()}
+$record|ConvertTo-Json -Depth 12 -Compress

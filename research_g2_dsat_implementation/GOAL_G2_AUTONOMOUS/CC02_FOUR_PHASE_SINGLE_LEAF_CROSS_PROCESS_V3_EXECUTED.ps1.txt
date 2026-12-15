@@ -1,0 +1,206 @@
+$ErrorActionPreference='Stop'
+$evidencePath=[IO.Path]::GetFullPath('CC02_FOUR_PHASE_SINGLE_LEAF_CROSS_PROCESS_ACTUAL_V3.json')
+if([IO.File]::Exists($evidencePath)){throw 'CROSS_PROCESS_DIAGNOSTIC_ALREADY_RECORDED'}
+$temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+if([IO.Path]::GetPathRoot($temp) -ine 'C:\'){throw 'C_VOLUME_REQUIRED'}
+$native=@'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class CC02PublicAppendHandoff {
+    const uint AppendMask=0x00100084;
+    [StructLayout(LayoutKind.Sequential,Size=56)]
+    struct Basic {public uint Attributes,Access,Handles,Pointers;}
+    [StructLayout(LayoutKind.Sequential)]
+    struct Offset {public UIntPtr Internal,InternalHigh;public uint Low,High;public IntPtr Event;}
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool DuplicateHandle(IntPtr source,SafeFileHandle file,SafeProcessHandle target,
+        out IntPtr duplicate,uint access,bool inherit,uint options);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryObject(SafeFileHandle file,int kind,out Basic info,int size,out int used);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle file,int kind,[Out]byte[] data,uint size);
+    [DllImport("kernel32.dll",SetLastError=true,EntryPoint="WriteFile")]
+    static extern bool WriteAt(SafeFileHandle file,byte[] data,int length,out int wrote,ref Offset position);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetEndOfFile(SafeFileHandle file);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool FlushFileBuffers(SafeFileHandle file);
+    [DllImport("kernel32.dll",SetLastError=true)] static extern bool SetFilePointerEx(SafeFileHandle file,long value,out long actual,uint mode);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    public static extern bool GetProcessTimes(SafeProcessHandle handle,out long created,out long ended,out long kernel,out long user);
+    [DllImport("kernel32.dll",SetLastError=true)] public static extern uint GetProcessId(SafeProcessHandle handle);
+    [DllImport("kernel32.dll",SetLastError=true)] public static extern uint WaitForSingleObject(SafeProcessHandle handle,uint milliseconds);
+    [DllImport("kernel32.dll",SetLastError=true)] public static extern bool GetExitCodeProcess(SafeProcessHandle handle,out uint code);
+    static void Win(bool ok) {if(!ok)throw new Win32Exception(Marshal.GetLastWin32Error());}
+    static string Hex(byte[] b) {return BitConverter.ToString(b).Replace("-","").ToLowerInvariant();}
+    public static byte[] FileId(SafeFileHandle file) {
+        var bytes=new byte[24];Win(GetFileInformationByHandleEx(file,18,bytes,24));return bytes;
+    }
+    public static byte[] Handoff(SafeFileHandle file,SafeProcessHandle child) {
+        byte[] id=FileId(file), wire=new byte[48];
+        var owner=GetCurrentProcess();
+        IntPtr childHandle;Win(DuplicateHandle(owner,file,child,out childHandle,AppendMask,false,0));
+        BitConverter.GetBytes(0x43325234).CopyTo(wire,0);
+        BitConverter.GetBytes(-1).CopyTo(wire,4);
+        BitConverter.GetBytes(1).CopyTo(wire,8);
+        BitConverter.GetBytes(1).CopyTo(wire,12);
+        BitConverter.GetBytes(childHandle.ToInt64()).CopyTo(wire,16);
+        id.CopyTo(wire,24);
+        return wire;
+    }
+    public sealed class ChildResult {
+        public bool verifiedId,fullAppend,flushOk,truncateRejected;
+        public uint access;
+        public int frameBytes,appended,flushWin32,truncateWin32;
+        public string fileId;
+    }
+    public static ChildResult Apply(Stream input,out SafeFileHandle owned) {
+        owned=null;
+        var frame=new byte[48];
+        int used=0;
+        while(used<frame.Length) {
+            int got=input.Read(frame,used,frame.Length-used);
+            if(got<=0)throw new IOException("SHORT_BOOTSTRAP");
+            used+=got;
+        }
+        if(BitConverter.ToInt32(frame,0)!=0x43325234||BitConverter.ToInt32(frame,4)!=-1||
+           BitConverter.ToInt32(frame,8)!=1||BitConverter.ToInt32(frame,12)!=1||
+           BitConverter.ToInt64(frame,16)<=0)throw new InvalidOperationException("BOOTSTRAP_FIELDS");
+        owned=new SafeFileHandle(new IntPtr(BitConverter.ToInt64(frame,16)),true);
+        Basic fact;int factLength;
+        if(NtQueryObject(owned,0,out fact,56,out factLength)!=0||factLength!=56||fact.Access!=AppendMask)
+            throw new InvalidOperationException("APPEND_ACCESS");
+        var physical=FileId(owned);
+        for(int i=0;i<24;i++)if(physical[i]!=frame[24+i])throw new InvalidOperationException("FILE_ID_CHANGED");
+        var bytes=new byte[23];
+        for(int i=0;i<bytes.Length;i++)bytes[i]=0x6a;
+        var offset=new Offset();
+        int written;Win(WriteAt(owned,bytes,bytes.Length,out written,ref offset));
+        bool sync=FlushFileBuffers(owned);
+        int flush=sync?0:Marshal.GetLastWin32Error();
+        long filePosition;Win(SetFilePointerEx(owned,0,out filePosition,0)&&filePosition==0);
+        bool truncated=SetEndOfFile(owned);
+        int truncate=truncated?0:Marshal.GetLastWin32Error();
+        return new ChildResult {verifiedId=true,fileId=Hex(physical),fullAppend=written==23,appended=written,
+            frameBytes=used,access=fact.Access,flushOk=sync,flushWin32=flush,truncateRejected=!truncated,truncateWin32=truncate};
+    }
+}
+'@
+Add-Type -TypeDefinition $native
+$childStart="$"+'ErrorActionPreference='+[char]39+'Stop'+[char]39+[char]10+'Add-Type -TypeDefinition @'+[char]39
+$lf=[string][char]10
+$childBody=$childStart+$lf+$native+$lf+([string][char]39)+'@'+$lf+@'
+$owned=$null
+try {
+    [Console]::WriteLine('READY')
+    [Console]::Out.Flush()
+    $inputRaw=[Console]::OpenStandardInput()
+    $response=[CC02PublicAppendHandoff]::Apply($inputRaw,[ref]$owned)
+    [Console]::WriteLine(($response|ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+    if($inputRaw.ReadByte() -ne 90){exit 82}
+    if(-not ($response.verifiedId -and $response.fullAppend -and $response.flushOk -and $response.truncateRejected)){exit 83}
+} finally {if($null -ne $owned){$owned.Dispose()}}
+exit 0
+'@
+$psi=[Diagnostics.ProcessStartInfo]::new()
+$psi.FileName='C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+$psi.Arguments='-NoLogo -NoProfile -NonInteractive -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childBody))
+if($psi.Arguments.Length -gt 29700){throw 'CHILD_ARGV_BOUND'}
+$psi.UseShellExecute=$false
+$psi.WorkingDirectory=$temp
+$psi.CreateNoWindow=$true
+$psi.RedirectStandardInput=$true;$psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true
+function Read-Reply($stream) {
+    $operation=$stream.ReadLineAsync()
+    if(-not $operation.Wait(10000) -or $null -eq $operation.Result -or $operation.Result.Length -gt 1024){throw 'DIAGNOSTIC_REPLY_UNKNOWN'}
+    return $operation.Result
+}
+$ownedPath=[IO.Path]::Combine($temp,'CC02_APPEND_HANDOFF_'+[Guid]::NewGuid().ToString('N')+'.tmp')
+$record=[ordered]@{schema='cc02-public-cross-process-append-v1';image=$psi.FileName;volume='C:';starts=0;
+    actualFourPhaseStarts=0;credentialReads=0;protectedFileWrites=0;handoffCalls=0;issue=$null;pass=$false}
+$master=$null;$process=$null
+try {
+    $master=[IO.FileStream]::new($ownedPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::Read,
+       1,[IO.FileOptions]'WriteThrough,DeleteOnClose')
+    $master.SetLength(192)
+    $master.Flush($true)
+    $ownFileId=[Convert]::ToHexString([CC02PublicAppendHandoff]::FileId($master.SafeFileHandle)).ToLowerInvariant()
+    $process=[Diagnostics.Process]::Start($psi)
+    $record.starts=1
+    $originalProcess=$process.SafeHandle
+    if((Read-Reply $process.StandardOutput) -cne 'READY'){throw 'CHILD_READY_UNKNOWN'}
+    $record.pid=[CC02PublicAppendHandoff]::GetProcessId($originalProcess)
+    if($record.pid -ne $process.Id){throw 'CHILD_PID_DISAGREEMENT'}
+    [long]$created=0;[long]$ended=0;[long]$kernel=0;[long]$user=0
+    if(-not [CC02PublicAppendHandoff]::GetProcessTimes($originalProcess,[ref]$created,[ref]$ended,[ref]$kernel,[ref]$user) -or $created -le 0 -or $ended -ne 0){throw 'CHILD_CREATION_NOT_BOUND'}
+    $record.created=[string]$created
+    $record.handoffCalls++
+    $raw=[CC02PublicAppendHandoff]::Handoff($master.SafeFileHandle,$originalProcess)
+    $record.exactFrameBytes=$raw.Length
+    $send=$process.StandardInput.BaseStream
+    $send.Write($raw,0,$raw.Length);$send.Flush()
+    $details=(Read-Reply $process.StandardOutput)|ConvertFrom-Json -AsHashtable -Depth 6
+    $record.child=$details
+    $record.independentFileIdAgrees=$details.fileId -ceq $ownFileId
+    $record.waitWhenOwnerWrites=[CC02PublicAppendHandoff]::WaitForSingleObject($originalProcess,0)
+    $fixed=New-Object byte[] 192
+    for($i=0;$i -lt $fixed.Length;$i++){$fixed[$i]=[byte]($i%251)}
+    [IO.RandomAccess]::Write($master.SafeFileHandle,$fixed,[long]0)
+    $master.Flush($true)
+    $seen=[byte[]]::new(216)
+    $got=[IO.RandomAccess]::Read($master.SafeFileHandle,$seen,[long]0)
+    $record.masterReadRequest=$seen.Length
+    $record.masterReadReturned=$got
+    $record.masterPrefixIntact=$got -eq 215 -and [Convert]::ToHexString($seen[0..191]) -ceq [Convert]::ToHexString($fixed)
+    $record.appendIntact=$got -eq 215 -and @($seen[192..214]|Where-Object{$_ -ne 0x6a}).Count -eq 0
+    $send.WriteByte(90);$send.Flush()
+    $process.StandardInput.Close()
+    $record.terminalWait=[CC02PublicAppendHandoff]::WaitForSingleObject($originalProcess,8000)
+    if($record.terminalWait -ne 0){throw 'TERMINAL_WAIT_UNKNOWN'}
+    [long]$same=0;[uint32]$exitCode=0
+    if(-not [CC02PublicAppendHandoff]::GetProcessTimes($originalProcess,[ref]$same,[ref]$ended,[ref]$kernel,[ref]$user) -or $same -ne $created -or $ended -lt $created){throw 'CHILD_EXIT_IDENTITY'}
+    if(-not [CC02PublicAppendHandoff]::GetExitCodeProcess($originalProcess,[ref]$exitCode)){throw 'EXIT_CODE_UNKNOWN'}
+    $record.terminated=[string]$ended
+    $record.exitCode=$exitCode
+    $record.stdoutEof=$process.StandardOutput.Peek() -eq -1
+    $err=[byte[]]::new(1024)
+    $errBytes=0
+    $record.stderrEof=$false
+    while($errBytes -lt $err.Length){
+        $pending=$process.StandardError.BaseStream.ReadAsync($err,$errBytes,$err.Length-$errBytes)
+        if(-not $pending.Wait(2000)){throw 'DIAGNOSTIC_STDERR_TIMEOUT'}
+        if($pending.Result -eq 0){$record.stderrEof=$true;break}
+        $errBytes+=$pending.Result
+    }
+    $record.stderrBytes=$errBytes
+    $record.stderrBase64=[Convert]::ToBase64String($err,0,$errBytes)
+    $record.pass=$exitCode -eq 0 -and $record.stdoutEof -and $record.stderrEof -and $record.waitWhenOwnerWrites -eq 258 -and
+       $record.independentFileIdAgrees -and $details.access -eq 0x100084 -and $details.truncateWin32 -eq 5 -and
+       $details.flushOk -and $record.masterPrefixIntact -and $record.appendIntact
+} catch {
+    $record.issue=$_.Exception.GetBaseException().Message
+} finally {
+    if($null -ne $process){
+        $process.StandardInput.Close()
+        $record.originalExitConfirmed=$process.WaitForExit(6000)
+        if($record.originalExitConfirmed){
+            if($null -ne $record.issue){
+                $rawErr=[char[]]::new(512)
+                $errLength=$process.StandardError.Read($rawErr,0,$rawErr.Length)
+                $record.errPrefix=[string]::new($rawErr,0,$errLength)
+                $record.passiveExitCode=$process.ExitCode
+            }
+            $process.Dispose()
+        }
+    }
+    if($null -ne $master){$master.Dispose()}
+    $record.ownedTempRemoved=($null -ne $master -and -not [IO.File]::Exists($ownedPath))
+}
+$json=$record|ConvertTo-Json -Depth 8 -Compress
+$data=[Text.UTF8Encoding]::new($false).GetBytes($json+$lf)
+$f=[IO.FileStream]::new($evidencePath,[IO.FileMode]::CreateNew)
+try{$f.Write($data,0,$data.Length);$f.Flush($true)}finally{$f.Dispose()}
+$json

@@ -1,0 +1,87 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
+
+internal static class CC02FourPhaseJointAdmissionV1
+{
+    internal const int MaximumProofBytes=4096;
+    static readonly string[] BindingFields={"evidenceId","runnerSha","probeSha","probeFileId",
+        "probePublicationDaclSha256","desktopCreated","supervisorBuildMvid"};
+
+    internal readonly struct Bound
+    {
+        internal readonly int SupervisorPid;
+        internal readonly long SupervisorCreated;
+        internal Bound(int pid,long created){SupervisorPid=pid;SupervisorCreated=created;}
+    }
+
+    static void Need(bool ok,string issue){if(!ok)throw new InvalidOperationException(issue);}
+    static bool Digest(string value)
+    {
+        if(value?.Length!=64)return false;
+        bool nonzero=false;
+        foreach(char c in value){
+            if(!(c>='0'&&c<='9'||c>='a'&&c<='f'))return false;
+            nonzero|=c!='0';
+        }
+        return nonzero;
+    }
+
+    static void Unique(JsonElement node)
+    {
+        if(node.ValueKind==JsonValueKind.Object){
+            var seen=new HashSet<string>(StringComparer.Ordinal);
+            foreach(var property in node.EnumerateObject()){
+                Need(seen.Add(property.Name),"JOINT_DUPLICATE_PROPERTY");
+                Unique(property.Value);
+            }
+        } else if(node.ValueKind==JsonValueKind.Array) {
+            foreach(var item in node.EnumerateArray())Unique(item);
+        }
+    }
+
+    // The expected digest is obtained independently by the qualified outer provider.
+    // A syntactically complete scope never supplies or derives that independent expectation.
+    internal static Bound Require(JsonElement scope,byte[] proofBytes,string independentProofSha,Guid loadedSupervisorBuild)
+    {
+        Need(proofBytes?.Length>0&&proofBytes.Length<=MaximumProofBytes,"JOINT_PROOF_BYTES_REQUIRED");
+        Need(Digest(independentProofSha),"JOINT_INDEPENDENT_DIGEST_REQUIRED");
+        Unique(scope);
+        Need(scope.GetProperty("jointAdmissionSha256").GetString()==independentProofSha&&
+            CryptographicOperations.FixedTimeEquals(SHA256.HashData(proofBytes),Convert.FromHexString(independentProofSha)),
+            "JOINT_PROOF_DIGEST");
+
+        using var doc=JsonDocument.Parse(proofBytes,new JsonDocumentOptions{MaxDepth=12});
+        var proof=doc.RootElement;
+        Unique(proof);
+        Need(proof.ValueKind==JsonValueKind.Object&&proof.GetProperty("schema").GetString()=="cc02-four-phase-joint-admission-v1",
+            "JOINT_PROOF_SCHEMA");
+        var binding=proof.GetProperty("binding");
+        foreach(string name in BindingFields){
+            Need(binding.GetProperty(name).GetString()==scope.GetProperty(name).GetString(),"JOINT_SCOPE_BINDING");
+        }
+        Need(binding.GetProperty("desktopPid").GetInt32()==scope.GetProperty("desktopPid").GetInt32(),"JOINT_SCOPE_BINDING");
+        Need(binding.GetProperty("supervisorBuildMvid").GetString()==loadedSupervisorBuild.ToString("D"),"JOINT_SUPERVISOR_BUILD");
+        Need(JsonElement.DeepEquals(proof.GetProperty("budget"),scope.GetProperty("budget")),"JOINT_BUDGET_BINDING");
+
+        var evidence=proof.GetProperty("evidence");
+        Need(evidence.ValueKind==JsonValueKind.Object,"JOINT_EVIDENCE_SET");
+        int approved=0;
+        foreach(var item in evidence.EnumerateObject()){
+            string key=item.Name;
+            Need(key.Length==2&&key[0]=='R'&&key[1]>='1'&&key[1]<='8',"JOINT_EVIDENCE_SET");
+            Need(item.Value.ValueKind==JsonValueKind.Object&&item.Value.GetProperty("state").GetString()=="VERIFIED"&&
+                Digest(item.Value.GetProperty("sha256").GetString()),"JOINT_EVIDENCE_INCOMPLETE");
+            approved|=1<<(key[1]-'1');
+        }
+        Need(approved==255,"JOINT_EVIDENCE_SET");
+
+        int pid=binding.GetProperty("supervisorPid").GetInt32();
+        bool parsed=long.TryParse(binding.GetProperty("supervisorCreated").GetString(),NumberStyles.None,
+            CultureInfo.InvariantCulture,out long created);
+        Need(pid>0&&parsed&&created>0,"JOINT_SUPERVISOR_BINDING");
+        return new Bound(pid,created);
+    }
+}

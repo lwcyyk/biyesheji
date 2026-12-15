@@ -1,0 +1,117 @@
+
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+$root=(Get-Location).ProviderPath
+$baseline='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V10.ps1'
+$candidate='CC02_SYNTHETIC_SLOT_QUALIFICATION_PROBE_V11.ps1'
+
+function Get-ProbeAst([string]$leaf) {
+    $t=$null
+    $e=$null
+    $result=[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $leaf),[ref]$t,[ref]$e)
+    if($e.Count){throw ($e|Out-String)}
+    $result
+}
+function Block($ast,[string]$name) {
+    $n=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name},$true)
+    if(!$n){throw "Function unavailable $name"}
+    $n.Extent.Text
+}
+$old=Get-ProbeAst $baseline
+$new=Get-ProbeAst $candidate
+$functions=@('New-NativeMethods','New-ProbeFailure','Require','Use-Budget','Use-Tail','Hold-Handle')
+foreach($name in $functions) {
+    $text=Block $old $name
+    if($text -cne (Block $new $name)){throw "Shared function changed $name"}
+    . ([ScriptBlock]::Create($text))
+}
+$Native=New-NativeMethods
+$rows=[Collections.Generic.List[object]]::new()
+$temp=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$ownedDir=Join-Path $temp ('cc02-public-verified-close-'+[Guid]::NewGuid().ToString('N'))
+if(Test-Path -LiteralPath $ownedDir){throw 'Fixture directory occupied'}
+$null=New-Item -ItemType Directory -Path $ownedDir
+$files=[Collections.Generic.List[string]]::new()
+$frequency=[Diagnostics.Stopwatch]::Frequency
+$PhaseCallLimit=128
+$PhaseTailLimit=25
+$WorkCloseLimit=10
+
+function Reset-Charges {
+    $script:Counts=[ordered]@{calls=0;reads=0;writes=0;closeCalls=0;tailCalls=0;live=0;peak=0;last='initial'}
+    $script:Held=[Collections.Generic.List[IntPtr]]::new()
+    $script:ClosingIssues=[Collections.Generic.List[string]]::new()
+    $script:movedWorkCloses=0
+    $script:WorkDeadlineTicks=[Diagnostics.Stopwatch]::GetTimestamp()+12*$frequency
+    $script:CleanupDeadlineTicks=$script:WorkDeadlineTicks+8*$frequency
+}
+function Public-Race([string]$Name,[int]$Work,[int]$Tail) {
+    Reset-Charges
+    $fixtureLeaf=Join-Path $ownedDir ('race-'+$Name+'.claim')
+    [void]$files.Add($fixtureLeaf)
+    $state=@(Race-ClaimOpen $fixtureLeaf)
+    $winner=@($state|Where-Object {$_.error -eq 0})
+    $loser=@($state|Where-Object {$_.error -in @(80,183)})
+    if($state.Count -ne 2 -or $winner.Count -ne 1 -or $loser.Count -ne 1 -or
+        $script:Counts.calls -ne $Work -or $script:Counts.tailCalls -ne $Tail -or
+        $script:Held.Count -ne 1 -or @($state|Where-Object {!$_.issued}).Count -ne 0 -or
+        $script:ClosingIssues.Count){throw "Public race state $Name"}
+    $spent=[ordered]@{name=$Name;work=$script:Counts.calls;tail=$script:Counts.tailCalls;
+        moved=$script:movedWorkCloses;wins=$winner.Count;loserCode=$loser[0].error;issued=@($state).Count}
+    Close-Owned $winner[0].h
+    if($script:Held.Count -ne 0 -or $script:Counts.live -ne 0 -or $script:Counts.tailCalls -ne ($Tail+1)){
+        throw "Public race original not released $Name"
+    }
+    $spent.winnerClosed=$true
+    [void]$rows.Add($spent)
+}
+try {
+    foreach($f in @('Close-Owned','Race-ClaimOpen')){ . ([ScriptBlock]::Create((Block $old $f))) }
+    Public-Race -Name 'v10' -Work 17 -Tail 6
+    foreach($f in @('Use-CloseBudget','Close-Owned','Race-ClaimOpen')){ . ([ScriptBlock]::Create((Block $new $f))) }
+    Public-Race -Name 'v11' -Work 23 -Tail 0
+
+    $sample=Join-Path $ownedDir 'read-only-fixture.raw'
+    [void]$files.Add($sample)
+    $stream=[IO.FileStream]::new($sample,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try{$stream.WriteByte(13)}finally{$stream.Dispose()}
+    foreach($case in @('normal','work-expired','work-cap','both-expired')) {
+        Reset-Charges
+        $h=$Native::CreateFileW($sample,0x80,1,[IntPtr]::Zero,3,0x00200000,[IntPtr]::Zero)
+        if($h.ToInt64() -eq -1){throw 'Readonly fixture open failure'}
+        Hold-Handle $h
+        if($case -eq 'work-expired' -or $case -eq 'both-expired'){$script:WorkDeadlineTicks=[Diagnostics.Stopwatch]::GetTimestamp()-1}
+        if($case -eq 'both-expired'){$script:CleanupDeadlineTicks=$script:WorkDeadlineTicks}
+        if($case -eq 'work-cap'){$script:Counts.calls=$PhaseCallLimit}
+        $pre=$script:Counts.calls
+        $issue=$null
+        try{Close-Owned $h -InWork}catch{$issue=$_.Exception.Message}
+        $actual=[ordered]@{name=$case;work=$script:Counts.calls-$pre;tail=$script:Counts.tailCalls;
+            dispatch=$script:Counts.closeCalls;held=$script:Held.Count;issue=$issue}
+        switch($case){
+            'normal' {if($issue -or $actual.work -ne 1 -or $actual.tail -ne 0 -or $actual.dispatch -ne 1 -or $actual.held){throw 'Normal close path'}}
+            'both-expired' {
+                if($issue -ne 'CLOSE_WINDOW_EXPIRED' -or $actual.dispatch -ne 0 -or $actual.held -ne 1){throw 'Expired work and tail'}
+                if($Native::CloseHandle($h) -eq 0){throw 'Fixture owned cleanup failed'}
+                [void]$script:Held.Remove($h)
+            }
+            default {if($issue -ne 'VERIFIED_WORK_CLOSE_FALLBACK' -or $actual.work -ne 0 -or
+                $actual.tail -ne 1 -or $actual.dispatch -ne 1 -or $actual.held){throw 'Fallback accepted or leaked'}}
+        }
+        if($case -ne 'both-expired') {
+            $duplicate=$null
+            try{Close-Owned $h -InWork}catch{$duplicate=$_.Exception.Message}
+            if($duplicate -ne 'CLOSE_NOT_OWNED' -or $script:Counts.closeCalls -ne 1){throw 'Duplicate close issued'}
+            $actual.duplicateCloseCalls=0
+        }
+        [void]$rows.Add($actual)
+    }
+} finally {
+    foreach($owned in $script:Held.ToArray()){[void]$Native::CloseHandle($owned)}
+    foreach($file in $files){[IO.File]::Delete($file)}
+    [IO.Directory]::Delete($ownedDir,$false)
+}
+[ordered]@{schema='cc02-probe-verified-work-close-fixture-v1';shell=$PSVersionTable.PSVersion.ToString();
+    rows=$rows.ToArray();sourceSha=(Get-FileHash -LiteralPath $candidate).Hash.ToLowerInvariant();
+    publicFixtureRemoved=![IO.Directory]::Exists($ownedDir);formalStarts=0;mainInvocations=0;protectedWrites=0;credentialReads=0} |
+    ConvertTo-Json -Depth 9 -Compress

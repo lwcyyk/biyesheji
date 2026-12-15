@@ -1,0 +1,132 @@
+$ErrorActionPreference='Stop'
+$root=(Get-Location).ProviderPath
+$utf8=[Text.UTF8Encoding]::new($false,$true)
+$read={param($name) [IO.File]::ReadAllText((Join-Path $root $name))}
+$ps=& $read 'CC02_SYNTHETIC_SLOT_SUPERVISOR_V15.ps1'
+$parseTokens=$parseErrors=$null
+$null=[Management.Automation.Language.Parser]::ParseInput($ps,[ref]$parseTokens,[ref]$parseErrors)
+if($parseErrors.Count){throw 'RECEIVER_V15_PARSE'}
+$rx=[regex]::Match($ps,'(?s)\$code=@\x27\r?\n(.*?)\r?\n\x27@').Groups[1].Value
+if(!$rx){throw 'RECEIVER_V15_MEMBER'}
+$parts=@(($rx),(& $read 'CC02_FOUR_PHASE_SUPERVISOR_ENTRY_V22.cs'),
+    (& $read 'CC02_FOUR_PHASE_ARMED_SOURCE_ENVELOPE_V2.cs.txt'),(& $read 'CC02_FOUR_PHASE_PROTECTED_MASTER_PROVIDER_V1.cs.txt'),
+    (& $read 'CC02_FOUR_PHASE_JOINT_ADMISSION_V1.cs.txt'),(& $read 'CC02_FOUR_PHASE_OUTER_TERMINAL_WITNESS_V1.cs.txt'))
+$fixture=@'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+public static class CC02PendingSealEvidence
+{
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool CreatePipe(out SafeFileHandle read,out SafeFileHandle write,IntPtr attributes,int size);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool ReadFile(SafeFileHandle file,[Out]byte[] bytes,int count,out int read,IntPtr over);
+    [DllImport("kernel32.dll",ExactSpelling=true,SetLastError=true)]
+    static extern bool WriteFile(SafeFileHandle file,byte[] bytes,int count,out int written,IntPtr over);
+    static void Need(bool c,string issue){if(!c)throw new InvalidOperationException(issue);}
+    static void Win(bool c){if(!c)throw new IOException("WIN32_"+Marshal.GetLastWin32Error());}
+
+    static object ObserveRealBlock(){
+        Win(CreatePipe(out var read,out var write,IntPtr.Zero,4096));
+        using(read)using(write)using(var started=new ManualResetEventSlim()){
+            byte[] expected={3,1,4,1,5,9,2};var raw=new byte[expected.Length];
+            IntPtr original=read.DangerousGetHandle(),actual=IntPtr.Zero;
+            int readCalls=0,secondCalls=0,actualBytes=0;
+            long deadline=Stopwatch.GetTimestamp()+Stopwatch.Frequency;
+            var attempt=CC02SealIoCustodyV1.BeginSteps(read,deadline,h=>{
+                actual=h.DangerousGetHandle();Interlocked.Increment(ref readCalls);started.Set();
+                Win(ReadFile(h,raw,raw.Length,out actualBytes,IntPtr.Zero));
+            },_=>Interlocked.Increment(ref secondCalls));
+            Need(started.Wait(3000),"PUBLIC_READ_NOT_ISSUED");
+            long t0=Stopwatch.GetTimestamp();
+            var initial=attempt.ObserveOnce();
+            long t1=Stopwatch.GetTimestamp();
+            Need(!initial.Completed&&!initial.Confirmed&&initial.Progress==1&&initial.Issue=="RECEIPT_IO_PENDING"&&
+                attempt.CompletedObservation()==null&&actual==original&&!read.IsClosed&&Volatile.Read(ref secondCalls)==0,
+                "ACTUAL_PENDING_RETENTION");
+            // Let the original synchronous ReadFile complete after the actual deadline, without cancelling or closing it.
+            while(Stopwatch.GetTimestamp()<deadline)Thread.Yield();
+            Win(WriteFile(write,expected,expected.Length,out int sent,IntPtr.Zero));
+            Need(sent==expected.Length,"PUBLIC_PIPE_WRITE_WIDTH");
+            long finish=Stopwatch.GetTimestamp()+5*Stopwatch.Frequency;
+            CC02SealIoCustodyV1.Observation late=null;
+            while(late==null&&Stopwatch.GetTimestamp()<finish){late=attempt.CompletedObservation();if(late==null)Thread.Sleep(10);}
+            Need(late!=null&&late.Completed&&!late.Confirmed&&late.Progress==3&&actualBytes==expected.Length&&
+                raw.AsSpan().SequenceEqual(expected)&&readCalls==1&&secondCalls==0,"LATE_REAL_READ_WITHOUT_SECOND_STEP");
+            var repeat=attempt.ObserveOnce();
+            Need(!initial.Confirmed&&!initial.Completed&&initial.Progress==1&&repeat.Issue=="RECEIPT_IO_ALREADY_OBSERVED"&&
+                !repeat.Confirmed,"ORIGINAL_SNAPSHOT_AND_ONE_WAIT");
+            return new{originalRawHandleHeld=actual==original,actualReadStillPendingAtReturn=true,
+                observationMillis=(t1-t0)*1000.0/Stopwatch.Frequency,initialProgress=initial.Progress,
+                lateProgress=late.Progress,lateActualBytes=actualBytes,firstKernelCalls=readCalls,secondKernelCalls=secondCalls,
+                lateConfirmed=late.Confirmed,repeatIssue=repeat.Issue};
+        }
+    }
+
+    static object ObserveRealFile(){
+        string path=Path.Combine(Path.GetTempPath(),"cc02-bounded-seal-"+Guid.NewGuid().ToString("N"));
+        object result;
+        using(var file=new FileStream(path,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None,1,FileOptions.DeleteOnClose|FileOptions.WriteThrough)){
+            byte[] old=new byte[1024];old.AsSpan().Fill(42);
+            RandomAccess.Write(file.SafeFileHandle,old,0);RandomAccess.FlushToDisk(file.SafeFileHandle);
+            byte[] witness=new byte[1024];witness.AsSpan().Fill(79);
+            long past=Stopwatch.GetTimestamp()-1;
+            var tooLate=new CC02RunReceiverV15.Meter(past,past){Closing=true};
+            var skipped=new CC02RunReceiverV15.Outcome();bool rejected=false;
+            try{CC02RunReceiverV15.SealReceipt(tooLate,skipped,file.SafeFileHandle,witness,witness.Length,past);}
+            catch(InvalidOperationException e) when(e.Message=="RECEIVER_DEADLINE"){rejected=true;}
+            var readback=new byte[1024];
+            Need(rejected&&tooLate.Tail==0&&skipped.pendingReceipt==null&&
+                RandomAccess.Read(file.SafeFileHandle,readback,0)==1024&&readback.AsSpan().SequenceEqual(old),"EXPIRED_FILE_NO_WRITE");
+
+            long future=Stopwatch.GetTimestamp()+10*Stopwatch.Frequency;
+            var meter=new CC02RunReceiverV15.Meter(future,future){Closing=true};
+            var outcome=new CC02RunReceiverV15.Outcome();
+            CC02RunReceiverV15.SealReceipt(meter,outcome,file.SafeFileHandle,witness,witness.Length,future);
+            Need(meter.Tail==3&&meter.TailWritten==1024&&outcome.receiptFlushed&&outcome.receiptWriteIssued&&
+                outcome.receiptSyncIssued&&outcome.pendingReceipt==null&&
+                RandomAccess.Read(file.SafeFileHandle,readback,0)==1024&&readback.AsSpan().SequenceEqual(witness),"ON_TIME_FILE_SEAL");
+            int code=CC02FourPhaseEntryV22.RunPrepared(null,null,null,null,null,null,null,null,null,out string issue,
+                out var costs,out var created,out _,out _,out _);
+            Need(code==2&&issue=="PREPARED_SCOPE:EXECUTION_SCOPE_SHA"&&costs.Calls==0&&created==null,"ENTRY_REFUSAL_PRESERVED");
+            result=new{expiredCalls=tooLate.Tail,normalTailReservations=meter.Tail,normalWriteBytes=meter.TailWritten,
+                realPositionalReadback=true,entryRefusedAtZeroCalls=costs.Calls==0};
+        }
+        Need(!File.Exists(path),"OWNED_PUBLIC_FILE_RECLAIMED");
+        return result;
+    }
+
+    public static string Run()=>JsonSerializer.Serialize(new {pending=ObserveRealBlock(),file=ObserveRealFile(),
+        fourPhaseStarts=0,credentialReads=0,protectedWrites=0});
+}
+'@
+$parts+=@($fixture)
+$runtime='C:\Program Files\dotnet\shared\Microsoft.NETCore.App\9.0.10'
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $PSHOME 'Microsoft.CodeAnalysis.dll'))
+$null=[Reflection.Assembly]::LoadFrom((Join-Path $PSHOME 'Microsoft.CodeAnalysis.CSharp.dll'))
+$refs=[Collections.Generic.List[Microsoft.CodeAnalysis.MetadataReference]]::new()
+foreach($file in [IO.Directory]::EnumerateFiles($runtime,'*.dll')){
+    try{[void][Reflection.AssemblyName]::GetAssemblyName($file)}catch [BadImageFormatException]{continue}
+    $refs.Add([Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($file))
+}
+[Microsoft.CodeAnalysis.SyntaxTree[]]$trees=@(foreach($part in $parts){[Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($part)})
+$opts=[Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary)
+$opts=$opts.WithAllowUnsafe($true).WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release).WithDeterministic($true)
+$compiler=[Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('CC02PendingSealCustodyTests',$trees,$refs,$opts)
+$stream=[IO.MemoryStream]::new()
+try{
+    $emit=$compiler.Emit($stream)
+    $errors=@($emit.Diagnostics|Where-Object Severity -In 'Warning','Error')
+    if(!$emit.Success -or $errors.Count){$errors|ForEach-Object ToString;throw 'PENDING_SEAL_BUILD'}
+    $mod=[Reflection.Assembly]::Load($stream.ToArray())
+}finally{$stream.Dispose()}
+$result=$mod.GetType('CC02PendingSealEvidence',$true).GetMethod('Run').Invoke($null,@())
+$target=[IO.FileStream]::new((Join-Path $root 'CC02_FOUR_PHASE_PENDING_SEAL_CUSTODY_ACTUAL_V1.json'),[IO.FileMode]::CreateNew,
+    [IO.FileAccess]::Write,[IO.FileShare]::Read)
+try{$target.Write($utf8.GetBytes($result+[char]10));$target.Flush($true)}finally{$target.Dispose()}
+$result
