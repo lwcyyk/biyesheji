@@ -1,0 +1,76 @@
+'use strict';
+const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
+const [out,arm]=process.argv.slice(2),start=performance.now();
+const journal=path.join(out,'ui.jsonl');
+let step='start',browser,page,external=0;
+function mark(kind,extra={}){fs.appendFileSync(journal,JSON.stringify({kind,step,ms:Math.round((performance.now()-start)*10)/10,...extra})+'\n')}
+async function run(){
+ let entry='';for await (const b of process.stdin)entry+=b;
+ const url=new URL(entry.trim());
+ if(url.protocol!=='http:'||url.hostname!=='127.0.0.1'||!url.port)throw Error('scope');
+ browser=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--disable-sync','--no-first-run']});
+ const ctx=await browser.newContext({viewport:{width:1440,height:1000},locale:'zh-CN',serviceWorkers:'block',acceptDownloads:true});
+ await ctx.route('**/*',r=>{let u=new URL(r.request().url());if(u.origin===url.origin||u.protocol==='data:')return r.continue();external++;return r.abort()});
+ page=await ctx.newPage();page.setDefaultTimeout(17000);
+ mark('start',{arm,chrome:browser.version(),playwright:require('playwright/package.json').version});
+ page.on('pageerror',()=>mark('pageerror'));
+ const act=n=>page.locator('[data-act="'+n+'"]:visible').first();
+ const wait=n=>act(n).waitFor({state:'visible'});
+ const submit=page.locator('#dlgform button[type=submit]');
+ async function click(op,fn){step=op;mark('begin');await fn();mark('done')}
+ async function local(name,after){await click(name,async()=>{await act(name).click();await wait(after)})}
+ async function permit(role,limit,next){
+  await click('grant:'+role,async()=>{await act('grant:'+role).click();await page.locator('#dlgform input[name=budget]').fill(String(limit));if(role==='B'){await page.locator('#dlgform input[name=duration]').fill(arm==='S'?'1':'5');mark('terms',{budget:limit,minutes:arm==='S'?1:5})}await submit.click();await wait(next)})
+ }
+ async function bundle(label){
+  await click('record-'+label,async()=>{
+   let waiting=page.waitForEvent('download');await act('bundle').click();let file=await waiting;
+   await file.saveAs(path.join(out,label+'.json'));
+   await file.delete()
+  })
+ }
+ async function settle(){
+  await click('settle',async()=>{await page.getByRole('button',{name:'核对原回执',exact:true}).click();await page.getByText('原结果已隔离，原授权仍已撤回。',{exact:true}).first().waitFor()});
+  await bundle('settled')
+ }
+ try{
+  await page.goto(url.href,{waitUntil:'domcontentloaded'});await wait('demo');
+  await click('demo',async()=>{await act('demo').click();await page.locator('#entries [data-id]').filter({hasText:'项目发布服务'}).first().click();await page.locator('#nav [data-act="tab:7"]').click();await wait('grant:A')});
+  await permit('A',4,'exec:A:observe');
+  await click('hold',async()=>{await act('exec:A:observe').click();await act('exec:A:observe').waitFor({state:'hidden'});await wait('exec:A:stage')});
+  await local('exec:A:stage','grant:B');
+  await permit('B',2,'revoke:B');
+  await click('revoke:A',async()=>{await act('revoke:A').click();await submit.click();await act('revoke:A').waitFor({state:'hidden'});await wait('jointCheck')});
+  await click('review',async()=>{await act('jointCheck').click();await submit.click();await act('bundle').waitFor({timeout:150000})});
+  await bundle('review');
+  await click('switch',async()=>{await act('transfer').click();await submit.click();await wait('exec:B:publish')});
+  await bundle('switch');
+
+  await local('exec:B:publish','exec:B:consume');await bundle('published');
+  await click('wait',async()=>{await page.waitForTimeout(70000)});
+  await settle();
+  await page.locator('#nav [data-act="tab:1"]').click();
+  const card=page.locator('section.agent').filter({hasText:'智能体乙'}).first();
+  await card.waitFor();
+  const text=await card.innerText();
+  const amount=text.match(/已用\s*(\d+)\s*\/\s*(\d+)\s*次/);
+  const active=text.includes('已批准'),expired=text.includes('已到期');
+  await page.locator('#nav [data-act="tab:7"]').click();await wait('bundle');
+  const offered=await act('exec:B:consume').isVisible();
+  mark('current',{active,expired,used:amount?Number(amount[1]):null,budget:amount?Number(amount[2]):null,offered});
+  if(arm==='L'&&active&&!expired&&offered){
+    await click('consume',async()=>{await act('exec:B:consume').click();await act('exec:B:consume').waitFor({state:'hidden'});await wait('bundle')});
+    await bundle('read')
+  }
+  mark('flow_done');
+ }catch(e){
+  mark('failure',{error:e.name,buttons:(await page.locator('[data-act]:visible').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('data-act').split(':')[0])).catch(()=>[])).slice(0,26),bad:await page.locator('#toast.bad:visible').count()});process.exitCode=1;
+ }finally{
+  try{
+   step='shutdown';if(await page.locator('#modal[open]').count())await page.keyboard.press('Escape');
+   await act('quit').click({timeout:5000});await submit.click({timeout:5000});await page.getByText('本机服务已结束',{exact:true}).waitFor({timeout:10000});mark('closed',{external});
+  }catch(e){mark('close_error',{error:e.name,external});process.exitCode=2}
+  await ctx.close()
+ }
+}
+run().catch(e=>{mark('failed',{error:e.name});process.exitCode=3}).finally(async()=>{if(browser)await browser.close()});

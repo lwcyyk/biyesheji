@@ -1,0 +1,48 @@
+$act=Join-Path $PWD '持续研究_凭据决策与证据成本'
+$ErrorActionPreference='Stop'
+$base=Join-Path $act '.aris/sigstore_public_20261217'
+function Read-RootCounts($authority,$document,$payload){
+ $eligible=[System.Collections.Generic.HashSet[string]]::new()
+ $seen=[System.Collections.Generic.HashSet[string]]::new()
+ $confirmed=0
+ foreach($i in $authority.signed.roles.root.keyids){
+  $entry=$authority.signed.keys[$i]
+  $der=[Convert]::FromBase64String(($entry.keyval.public -replace '-----[A-Z ]+-----',''))
+  $key=[System.Security.Cryptography.ECDsa]::Create()
+  try{
+   $used=0
+   $key.ImportSubjectPublicKeyInfo($der,[ref]$used)
+   if($used -ne $der.Length){throw 'Unexpected bytes'}
+   $digest=[Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($key.ExportSubjectPublicKeyInfo()))
+   [void]$eligible.Add($digest)
+   $sig=@($document.signatures | Where-Object {$_.keyid -ceq $i})
+   if($sig.Count -eq 1){
+    $value=[Convert]::FromHexString($sig[0].sig)
+    if($key.VerifyData($payload,$value,[System.Security.Cryptography.HashAlgorithmName]::SHA256,[System.Security.Cryptography.DSASignatureFormat]::Rfc3279DerSequence)){
+     $confirmed+=1
+     [void]$seen.Add($digest)
+    }
+   }
+  } finally {$key.Dispose()}
+ }
+ [pscustomobject]@{count=$confirmed;authorized=$eligible;good=$seen}
+}
+$result=foreach($run in 'p04','s04'){
+ $prev=$null
+ $d=Join-Path $base "standard/$run/metadata/root_history"
+ foreach($file in (Get-ChildItem -LiteralPath $d -File | Sort-Object {[int]($_.Name.Split('.')[0])})){
+  $obj=Get-Content -LiteralPath $file.FullName -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
+  $v=$obj.signed.version
+  $payload=[System.IO.File]::ReadAllBytes((Join-Path $base "canonical/${run}_$v.bin"))
+  if($null -ne $prev){
+   $left=Read-RootCounts $prev $obj $payload
+   $right=Read-RootCounts $obj $obj $payload
+   $left.authorized.IntersectWith($right.authorized)
+   $left.good.IntersectWith($right.good)
+   [PSCustomObject]@{source=$run;version=$v;old_ok=$left.count;new_ok=$right.count;overlap=$left.authorized.Count;validated_overlap=$left.good.Count;payload_digest=[Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($payload)).ToLowerInvariant();runtime=[System.Environment]::Version.ToString()}
+  }
+  $prev=$obj
+ }
+}
+$result | ConvertTo-Json -Depth 3 | Set-Content -Encoding utf8 -LiteralPath (Join-Path $act 'R28_公开信任材料的交接与换版/第二库数学核对.json')
+$result|Select-Object source,version,old_ok,new_ok,overlap,validated_overlap|Format-Table

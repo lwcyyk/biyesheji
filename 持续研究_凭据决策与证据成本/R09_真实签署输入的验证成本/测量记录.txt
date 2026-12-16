@@ -1,0 +1,172 @@
+已执行的原有标准库调用和测量底稿。无账户、无生产凭据。默认拒绝覆盖已有数据，复核应另设空目录。基点见研究状态。Python 在各组单独进程运行，.NET 共用一个 PowerShell 宿主进程，每次仍重新解析并构造文档对象。数字来源只使用标准验签 API。运行时间与机器、宿主、次序和缓存有关，两个分段不作逐项内核对齐。
+$act=Join-Path $PWD '持续研究_凭据决策与证据成本'
+$ErrorActionPreference='Stop'
+$tgt=Join-Path $act 'R09_真实签署输入的验证成本'
+$workspace=Join-Path $act '.aris/public_source_20261216'
+$timing=@'
+import os,sys,hashlib,time,bs4,json,base64,datetime
+from pathlib import Path
+sys.path.insert(0,str(Path(os.environ['TEMP'])/'V27-public-ec-20261216-d4ef25'/'xmltools'))
+import xmlsec
+from lxml import etree as et
+run=int(sys.argv[1]); a=Path(sys.argv[2]);target=Path(sys.argv[3]);archive=a/'.aris/public_source_20261216'
+registered=json.loads((a/'R07_公开签署状态与时间/独立库复核.json').read_text(encoding='utf-8-sig'))
+ds='{http://www.w3.org/2000/09/xmldsig#}'
+docs={}
+for ent in registered:
+ c=ent['territory'];b=(archive/(c+'.xml')).read_bytes()
+ assert hashlib.sha256(b).hexdigest()==ent['source_sha256']
+ root=et.fromstring(b,et.XMLParser(no_network=True,resolve_entities=False,load_dtd=False))
+ sig=root.find(ds+'Signature')
+ cert={hashlib.sha256(base64.b64decode(x.text)).hexdigest():base64.b64decode(x.text)for x in sig.findall(ds+'KeyInfo/'+ds+'X509Data/'+ds+'X509Certificate')}[ent['certificate_sha256']]
+ docs[c]=b,cert
+order='FI IE PT NL IE NL FI PT NL PT IE FI PT FI NL IE'.split()
+if run==2:order.reverse()
+timer=time.perf_counter_ns
+with (target/f'xmlsec-{run}.jsonl').open('x',encoding='utf8')as w:
+ for i,c in enumerate(['LOTL','BE']+order):
+  b,key=docs[c];timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
+  t=timer()
+  try:
+   v=et.fromstring(b,et.XMLParser(load_dtd=False,resolve_entities=False,no_network=True))
+   xmlsec.tree.add_ids(v,['Id','ID'])
+   ctx=xmlsec.SignatureContext()
+   ctx.key=xmlsec.Key.from_memory(key,xmlsec.KeyFormat.CERT_DER,None)
+   signature=v.find(ds+'Signature')
+   t1=timer()
+   ctx.verify(signature)
+   t2=timer()
+   ok=True;why=''
+  except Exception as err:
+   t2=timer();t1=None;ok=False;why=type(err).__name__
+  w.write(json.dumps(dict(engine='xmlsec',run=run,position=i-1,area=c,warmup=i<2,stamp=timestamp,bytes=len(b),total_ns=t2-t,init_ns=t1-t if t1 else None,verify_ns=t2-t1 if t1 else None,passed=ok,error=why,xmlsec=xmlsec.__version__,lxml=et.LXML_VERSION))+'\n')
+  w.flush()
+print(run,'xmlsec done',flush=True)
+'@
+$dotnet=@'
+param($run,$act,$tgt,$workspace)
+$ErrorActionPreference='Stop'
+$path=Join-Path $tgt ("signedxml-"+$run+".jsonl")
+if (Test-Path -LiteralPath $path){throw "existing output"}
+Add-Type -AssemblyName System.Security.Cryptography.Xml
+$refs=Get-Content -LiteralPath (Join-Path $act 'R07_公开签署状态与时间/独立库复核.json') -Raw -Encoding utf8|ConvertFrom-Json
+$URI='http://www.w3.org/2000/09/xmldsig#'
+$files=@{}
+foreach($r in $refs){
+ $c=$r.territory
+ $b=[IO.File]::ReadAllBytes((Join-Path $workspace ($c+'.xml')))
+ if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).ToLowerInvariant() -ne $r.source_sha256){throw 'wrong bytes'}
+ $doc=[Xml.XmlDocument]::new()
+ $doc.PreserveWhitespace=$true
+ $doc.XmlResolver=$null
+ $doc.Load([IO.MemoryStream]::new($b))
+ $key=$null
+ foreach ($n in $doc.GetElementsByTagName('Signature',$URI)[0].GetElementsByTagName('X509Certificate',$URI)){
+  $cand=[Convert]::FromBase64String($n.InnerText)
+  if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($cand)).ToLowerInvariant() -eq $r.certificate_sha256){$key=$cand;break}
+ }
+ if($null -eq $key){ throw 'wrong cert' }
+ $files[$c]=@{data=$b;key=$key}
+}
+$order='FI IE PT NL IE NL FI PT NL PT IE FI PT FI NL IE'.Split(' ')
+if ($run -eq 2){ [array]::Reverse($order) }
+$i=-1
+foreach ($c in (@('LOTL','BE')+$order)){
+ $b=$files[$c].data
+ $key=$files[$c].key
+ $stamp=[datetime]::UtcNow.ToString('o')
+ $begin=[Diagnostics.Stopwatch]::GetTimestamp()
+ try {
+  $doc=[Xml.XmlDocument]::new()
+  $doc.PreserveWhitespace=$true
+  $doc.XmlResolver=$null
+  $stream=[IO.MemoryStream]::new($b)
+  $doc.Load($stream)
+  $sig=[Security.Cryptography.Xml.SignedXml]::new($doc)
+  $sig.Resolver=$null
+  $sig.LoadXml($doc.GetElementsByTagName('Signature',$URI)[0])
+  $cert=[Security.Cryptography.X509Certificates.X509Certificate2]::new($key)
+  $mid=[Diagnostics.Stopwatch]::GetTimestamp()
+  $ok=$sig.CheckSignature($cert,$true)
+  $end=[Diagnostics.Stopwatch]::GetTimestamp()
+  $why=''
+  $cert.Dispose()
+  $stream.Dispose()
+ } catch {
+  $end=[Diagnostics.Stopwatch]::GetTimestamp()
+  $mid=$null
+  $ok=$false
+  $why=$_.Exception.GetBaseException().GetType().Name
+ }
+ $ns=1e9/[Diagnostics.Stopwatch]::Frequency
+ $init=if($null -ne $mid){ [Math]::Round(($mid-$begin)*$ns) }else{$null}
+ $check=if($null -ne $mid){ [Math]::Round(($end-$mid)*$ns) }else{$null}
+ $row=[ordered]@{engine='signedxml';run=$run;position=$i;area=$c;warmup=($i -le 0);stamp=$stamp;bytes=$b.Length;total_ns=[Math]::Round(($end-$begin)*$ns);init_ns=$init;verify_ns=$check;passed=$ok;error=$why;dotnet=[System.Environment]::Version.ToString()}
+ $row|ConvertTo-Json -Compress|Add-Content -LiteralPath $path -Encoding utf8
+ $i++
+}
+Write-Output "signedxml $run done"
+'@
+$psjob=[ScriptBlock]::Create($dotnet)
+$timing|python -B - 1 $act $tgt
+if($LASTEXITCODE -ne 0){throw 'Python failed'}
+& $psjob 1 $act $tgt $workspace
+& $psjob 2 $act $tgt $workspace
+$timing|python -B - 2 $act $tgt
+if($LASTEXITCODE -ne 0){throw 'Python failed'}
+
+汇总口径
+from pathlib import Path
+import json,csv,hashlib,collections as co,re,statistics as stats,itertools as it
+D=Path('V27_联合验收与在线代价_2026-12-16');R=D/'运行';B=Path('全生命周期密码与凭据管理系统_业务验收版');N=Path('下一阶段研究_统一任务与强对照_2026-12-16');P=Path('研究/密码学辅助_一致性核验/revisions/pscd_protocol_2026-11-04')
+def read(p):return json.loads(Path(p).read_text(encoding='utf-8-sig'))
+def dump(p,o):Path(p).write_text(json.dumps(o,ensure_ascii=False,indent=2),encoding='utf8')
+def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+def rows(p):
+ with Path(p).open(encoding='utf-8-sig',newline='')as f:return list(csv.DictReader(f))
+def table(p,heads,body):
+ with Path(p).open('w',encoding='utf-8-sig',newline='')as f:
+  w=csv.writer(f);w.writerow(heads);w.writerows(body)
+
+A=Path('持续研究_凭据决策与证据成本');T=A/'R01_时效与证据实测'
+mp=B/'联合研究/pscd/revisions/pscd'
+
+F=A/'R06_同一尝试的责任终局';L=A/'R07_公开签署状态与时间';G=A/'R08_任意分组的必要代价'
+M3=Path('mainline_native_reconciliation_v1');M4=Path('mainline_native_unidentified_v1')
+S=Path('auth-lifecycle/results/experiments/survey04')
+
+M2=Path('mainline_native_casdoor_v1');M6=Path('mainline_native_isolation_v1');PR=Path('auth-lifecycle')
+F.mkdir(parents=True,exist_ok=True)
+paths={**{f'M{k}-0{j}': p/f'raw/batch01/M{k}-0{j}/runner' for k,p in [(3,M3),(4,M4)] for j in (1,2)},'M6-02':M6/'batch01/M6-02/trusted/runner'}
+
+Y=A/'R09_真实签署输入的验证成本'
+z=[json.loads(t)for p in sorted(Y.glob('*-*.jsonl'))for t in p.read_text(encoding='utf-8-sig').splitlines()]
+assert len(z)==72
+print('results',co.Counter((t['engine'],t['passed'],t['warmup'])for t in z))
+cost=[];ratio=[];overall=[]
+for tag in ['xmlsec','signedxml']:
+ for j in [1,2]:
+  tasks=sorted([t for t in z if t['engine']==tag and t['run']==j],key=lambda t:t['position'])
+  assert len(tasks)==18
+  seq='FI IE PT NL IE NL FI PT NL PT IE FI PT FI NL IE'.split()
+  assert [r['area']for r in tasks]==['LOTL','BE']+(seq if j==1 else seq[::-1])
+  assert all(t['total_ns']==t['init_ns']+t['verify_ns']for t in tasks if t['passed'])
+  for n in range(4):
+   a=tasks[2+n*4:6+n*4];assert len(a)==4 and len({r['area']for r in a})==4
+   overall.append([tag,j,n+1,' '.join(t['area']for t in a),sum(t['total_ns']for t in a)/1e6,sum(t['passed']for t in a),sum(t['bytes']for t in a)])
+ for c in ['FI','IE','NL','PT']:
+  subset=[q for q in z if q['area']==c and q['engine']==tag and not q['warmup']]
+  tt=[q['total_ns']/1e6 for q in subset];assert len(tt)==8
+  assert co.Counter((q['position']-1)%4 for q in subset)=={i:2 for i in range(4)}
+  cost.append([tag,c,len(tt),sum(q['passed']for q in subset),subset[0]['bytes'],round(min(tt),4),round(stats.median(tt),4),round(max(tt),4),round(stats.median(q['init_ns']for q in subset)/1e6,4),round(stats.median(q['verify_ns']for q in subset)/1e6,4)])
+  print(cost[-1])
+ bt=[x[4]for x in overall if x[0]==tag]
+ print(tag,'set',min(bt),stats.median(bt),max(bt))
+for a in sorted([t for t in z if t['engine']=='xmlsec'and not t['warmup']],key=lambda y:(y['run'],y['position'])):
+ b,=[t for t in z if t['engine']=='signedxml'and t['area']==a['area'] and t['run']==a['run']and t['position']==a['position']]
+ assert a['bytes']==b['bytes'] and a['passed']and b['passed']
+ ratio.append([a['area'],a['run'],a['position'],a['total_ns']/1e6,b['total_ns']/1e6,(a['total_ns']-b['total_ns'])/1e6])
+print('paired',len(ratio),sum(d[-1]<0 for d in ratio),stats.median(t[-1]for t in ratio))
+table(Y/'分地计时.csv',['库','地区','次数','通过','原文字节','最小ms','中位ms','最大ms','准备中位ms','验签调用中位ms'],cost)
+table(Y/'配对计时.csv',['地区','组别','顺序位置','XMLSec总ms','SignedXml总ms','前减后ms'],ratio)
+table(Y/'四表顺序合计.csv',['库','组别','序列','顺序','四次总毫秒','通过数','字节总数'],overall)
