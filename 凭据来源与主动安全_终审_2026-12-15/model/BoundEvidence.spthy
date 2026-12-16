@@ -1,0 +1,189 @@
+theory BoundEvidence
+begin
+/* Declarative proof model for Chapter 6. No runnable protocol.
+   A single static corrupt verification role, with symmetry of the two roles.
+   One honest connector key per registration, any number of sessions per key.
+   Authenticated private transport is represented by linear facts.
+   The network controls delivery. A hidden share has a free opaque commitment.
+   XOR masking is modelled as a fresh opaque one-time seal. Algebraic coupling
+   is checked separately in views.smt2; this file proves trace properties. */
+builtins: signing, symmetric-encryption
+functions: com/2, complement/2, reconstruct/2, tag/2
+equations: reconstruct(a,complement(m,a))=m
+
+rule Register:
+ [Fr(~sk)]
+ --[Registered(pk(~sk))]->
+ [!Connector(~sk),Out(pk(~sk))]
+
+rule Authorize:
+ let ctx=<pk(sk),~sid,~challenge,task,service,caller,object,epoch,fn,recipient>
+ in
+ [!Connector(sk),Fr(~sid),Fr(~challenge),In(<task,service,caller,object,epoch,fn,recipient>)]
+ --[Allowed(~sid,ctx),Function(~sid,ctx,fn)]->
+ [Current(~sid,ctx),ToSend(~sid,ctx,fn),Slot(~sid,ctx),Out(ctx)]
+
+rule Send:
+ [ToSend(s,g,f),Current(s,g),Slot(s,g)]
+ --[Sent(s,g)]->
+ [Current(s,g),Slot(s,g),Connection(s,g,f),Liability(s,g)]
+
+/* Distinct authenticated reply from the endpoint identified by g. */
+rule Service:
+ [Connection(s,g,f),Fr(~response)]
+ --[Source(s,g,'reply',~response),Observation(s,g,'reply',~response)]->
+ [Observed(s,g,f,'reply',~response),ServiceReceipt(s,g,~response)]
+
+/* Local evidence of a missing reply, never a positive source response. */
+rule Missing:
+ [Connection(s,g,f),Fr(~attempt)]
+ --[NoResponse(s,g,~attempt),Observation(s,g,'missing',~attempt)]->
+ [Observed(s,g,f,'missing',~attempt)]
+
+rule E_Sign:
+ let g=<pk(sk),s,n,task,sv,cl,obj,ep,f,dest>
+     m= <<kind,x>,~z>
+     right=complement(m,~a)
+     h= <'evidence',g,'P0',com(~a,~r),'P1',com(right,~t)>
+ in
+ [!Connector(sk),Observed(s,g,f,kind,x),Fr(~z),Fr(~a),Fr(~r),Fr(~t)]
+ --[Signed(s,g,pk(sk),h),Bound(s,g,~a,kind,x,~z)]->
+ [Entry(s,g,f,pk(sk),right,~t),Escrow(s,g,h,~z),
+  Out(<h,sign(h,sk),~a,~r>)]
+
+/* P0 may submit an arbitrary opening and signature. The computation uses
+   the registered context and key but receives NO trusted copy of the commitments.
+   It reconstructs the signed header from both openings. This conservative
+   variant requires signature verification to authenticate the commitments.
+   P1's authenticated share is not transmitted on the adversarial network. */
+rule Compute:
+ let g=<key,s,n,task,sv,cl,obj,ep,f,dest>
+     h=<'evidence',g,'P0',com(a,r),'P1',com(right,t)>
+     payload=reconstruct(a,right)
+     c=senc(tag(f,fst(payload)),snd(payload))
+ in
+ [Entry(s,g,f,key,right,t),In(<a,r,sig>)]
+ --[Eq(verify(sig,h,key),true),
+    Opened(s,g,h,a,payload),
+    Sealed(s,g,h,c)]->
+ [HonestMaySend(s,g,h,c),Out(c)]
+
+rule HonestForwards:
+ [HonestMaySend(s,g,h,c)]
+ --[Honest(s,g,h,c)]->
+ [Vote1(s,g,h,c)]
+
+/* A corrupt role can forward any alleged value tagged as success,
+   including a message seen for another session. */
+rule CorruptForwards:
+ [In(<'P0','success',s,g,h,c>)]
+ --[Proposed(s,g,h,c)]->
+ [Vote0(s,g,h,c)]
+
+rule Release:
+ [Vote1(s,g,h,c),Vote0(s,g,h,c),Current(s,g),Slot(s,g)]
+ --[Charge(s,g,h,c)]->
+ [Current(s,g),Paid(s,g,h,c)]
+
+rule Deliver:
+ [Paid(s,g,h,c),Escrow(s,g,h,z)]
+ --[Delivered(s,g,h,c,z)]->
+ [Result(s,g,h,c,z)]
+
+rule Admit:
+ [Result(s,g,h,c,z),Current(s,g)]
+ --[Accepted(s,g,h,sdec(c,z))]->
+ [Current(s,g)]
+
+rule Withdraw:
+ [Current(s,g)]
+ --[Revoked(s,g)]->
+ []
+
+rule StopBeforeCharge:
+ [Slot(s,g)]
+ --[Cancelled(s,g)]->
+ []
+
+rule Settle:
+ [Liability(s,g),ServiceReceipt(s,g,x)]
+ --[Closed(s,g,x)]->
+ []
+
+restriction Equality:
+ "All a b #i. Eq(a,b)@i ==> a=b"
+
+lemma key_private [reuse]:
+ "All sk #i. Registered(pk(sk))@i ==> not (Ex #j. K(sk)@j)"
+
+lemma one_request [reuse]:
+ "All s g g2 #i #j. Sent(s,g)@i & Sent(s,g2)@j ==> #i=#j"
+
+lemma authenticated_input [reuse]:
+ "All s g h a msg #i. Opened(s,g,h,a,msg)@i
+  ==> (Ex pubkey k x z #j. Signed(s,g,pubkey,h)@j & Bound(s,g,a,k,x,z)@j
+     & msg=<<k,x>,z> & #j<#i)"
+
+lemma ordered_receipts:
+ "All s g h c #i. Charge(s,g,h,c)@i
+  ==> (Ex #j #k. Honest(s,g,h,c)@j & Proposed(s,g,h,c)@k & #j<#i & #k<#i)"
+
+lemma at_most_once:
+ "All s g h c g2 h2 c2 #i #j.
+  Charge(s,g,h,c)@i & Charge(s,g2,h2,c2)@j ==> #i=#j"
+
+lemma cancellation_excludes_charge:
+ "not (Ex s g h c #i #j. Cancelled(s,g)@i & Charge(s,g,h,c)@j)"
+
+lemma withdrawal_cuts_charge:
+ "All s g h c #i #j. Revoked(s,g)@i & Charge(s,g,h,c)@j ==> #j<#i"
+
+lemma withdrawal_cuts_admission:
+ "All s g h y #i #j. Revoked(s,g)@i & Accepted(s,g,h,y)@j ==> #j<#i"
+
+lemma delivered_only_after_payment:
+ "All s g h c z #i. Delivered(s,g,h,c,z)@i ==> (Ex #j. Charge(s,g,h,c)@j & #j<#i)"
+
+lemma evidence_lineage:
+ "All s g h y #i. Accepted(s,g,h,y)@i ==>
+  (Ex f k x a z c #j #r #p #b #u.
+      Opened(s,g,h,a,<<k,x>,z>)@r & Charge(s,g,h,c)@p & Delivered(s,g,h,c,z)@b
+    & Function(s,g,f)@u & #u<#j & #j<#r & #r<#p & #p<#b & #b<#i & y=tag(f,<k,x>)
+    & Observation(s,g,k,x)@j)"
+
+lemma genuine_reply:
+ "All s g h f x #i. Accepted(s,g,h,tag(f,<'reply',x>))@i ==>
+  (Ex #j. Source(s,g,'reply',x)@j & #j<#i)"
+
+lemma never_close_missing:
+ "not (Ex s g x y #i #j. NoResponse(s,g,x)@i & Closed(s,g,y)@j)"
+
+lemma attributed_closure:
+ "All s g x #i. Closed(s,g,x)@i ==> (Ex #j #k. Sent(s,g)@j & Source(s,g,'reply',x)@k & #j<#k & #k<#i)"
+
+lemma successful_path: exists-trace
+ "Ex s g h f x #i. Accepted(s,g,h,tag(f,<'reply',x>))@i"
+
+lemma missing_path: exists-trace
+ "Ex s g h f x #i. Accepted(s,g,h,tag(f,<'missing',x>))@i"
+
+lemma late_after_withdrawal: exists-trace
+ "Ex s g h c z #i #j #k. Charge(s,g,h,c)@i & Revoked(s,g)@j & Delivered(s,g,h,c,z)@k & #i<#j & #j<#k"
+
+lemma corrupt_sees_then_cancels: exists-trace
+ "Ex s g h c #i #j. Sealed(s,g,h,c)@i & Cancelled(s,g)@j & #i<#j"
+
+lemma sealed_data_stays_private:
+ "All s g a k x z #i. Bound(s,g,a,k,x,z)@i ==> not (Ex #j. K(x)@j)"
+
+lemma pad_stays_private:
+ "All s g a k x z #i. Bound(s,g,a,k,x,z)@i ==> not (Ex #j. K(z)@j)"
+
+lemma hidden_response_tag:
+ "All s g f x #i #j. Source(s,g,'reply',x)@i & Function(s,g,f)@j
+   ==> not (Ex #k. K(tag(f,<'reply',x>))@k)"
+
+lemma independent_two_sessions: exists-trace
+ "Ex s g h y s2 g2 #i #j. Accepted(s,g,h,y)@i & Revoked(s2,g2)@j
+  & not(s=s2) & #j<#i"
+end
