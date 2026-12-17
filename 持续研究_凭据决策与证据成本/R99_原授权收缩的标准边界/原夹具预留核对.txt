@@ -1,0 +1,38 @@
+from pathlib import Path
+import json,sys,tempfile
+D=Path('持续研究_凭据决策与证据成本/R99_原授权收缩的标准边界')
+B=Path('全生命周期密码与凭据管理系统_业务验收版')
+sys.path.insert(0,str((B/'core/src').resolve()));sys.dont_write_bytecode=True
+from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+for tag in ('continue','withdraw','restart'):
+ with tempfile.TemporaryDirectory(prefix='quota-lab-')as td,(D/(tag+'.jsonl')).open('x',encoding='utf8') as out:
+  lab=Laboratory(Path(td)/'test')
+  try:
+   lab.start_all()
+   owner=lab.client()
+   g=owner.call('grant',approval('B','g1',2));assert g['status']=='GRANTED'
+   assert lab.client('agentB').call('call',request_for(g['handle'],'B','g1','B1'))['status']=='RESULT_AVAILABLE'
+   def log(stage):
+    v=lab.client().call('status',{});b=lab.client('agentB').call('status',{})
+    assert v==lab.client().call('status',{}) and v['approvals']==b['approvals'] and v['requests']==b['requests'] and v['version']==b['version']
+    a,=v['approvals']
+    q={x['rid']:x for x in v['requests']}
+    effects=list(map(json.loads,(lab.root/'provider'/'truth.jsonl').read_bytes().splitlines()))
+    assert all(all(q[e['rid']][k]==e[k] for k in ['attempt_id','origin','digest','release_version']) for e in effects)
+    assert all(x['origin']['grant_id']==g['grant_id']for x in q.values())
+    obj=dict(stage=stage,version=v['version'],active=a['active'],limit=a['limit'],spent=a['spent'],reserved=a['reserved'],free=(a['limit']-a['spent']-a['reserved'])if a['active']else 0,first=q['B1']['phase'],second=q.get('B2',{}).get('phase'),effects=len(effects),pending=len(v['obligations']),same_grant=True)
+    print(json.dumps(obj),file=out,flush=True);print(tag,stage,obj['first'],obj['second'],obj['free'],obj['reserved'],flush=True)
+   log('first')
+   lab.restart_controller('after_admit')
+   w=lab.async_call('agentB','call',request_for(g['handle'],'B','g1','B2',value=2))
+   path=lab.wait_barrier('after_admit');log('queued')
+   def close_grant():
+    assert lab.client().call('revoke',dict(grant_id=g['grant_id'],revoke_op='withdrawB'))['status']=='LOCAL_REVOKE_COMMITTED'
+   if tag=='restart':
+    lab.restart_controller();w.result(timeout=6);log('recovered');close_grant()
+   else:
+    if tag=='withdraw':close_grant();log('cut')
+    path.with_suffix('.release').touch()
+    w.result(timeout=6)
+   log('final')
+  finally:lab.close()

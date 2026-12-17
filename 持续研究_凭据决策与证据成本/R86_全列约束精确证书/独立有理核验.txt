@@ -1,0 +1,112 @@
+from pathlib import Path
+from fractions import Fraction as F
+import json,hashlib,re,csv
+D=Path('持续研究_凭据决策与证据成本/R86_全列约束精确证书')
+p=next(D.parent.glob('R85*/五项完整列.smt2'))
+cert=json.loads((D/'有理证书.json').read_bytes())
+assert hashlib.sha256(p.read_bytes()).hexdigest()==cert['source']
+def parse(line):
+ stack=[[]]
+ for x in re.findall(r'\(|\)|[^()\s]+',line):
+  if x=='(':stack.append([])
+  elif x==')':
+   a=stack.pop();stack[-1].append(a)
+  else:stack[-1].append(x)
+ assert len(stack)==1 and len(stack[0])==1
+ return stack[0][0]
+def combine(D1,D2,factor=F(1)):
+ z=D1.copy()
+ for k,v in D2.items():
+  z[k]=z.get(k,F(0))+factor*v
+  if not z[k]:del z[k]
+ return z
+def scale(d,c):return {k:v*c for k,v in d.items() if v*c}
+env={};names=set();zero='#'
+def form(a):
+ if type(a)==str:
+  if a in env:return env[a]
+  return {} if not F(a) else {zero:F(a)}
+ op,*args=a
+ if op=='+':
+  z={}
+  for x in args:z=combine(z,form(x))
+  return z
+ assert len(args)==2
+ x,y=map(form,args)
+ if op=='-':return combine(x,y,F(-1))
+ if op=='*':
+  assert set(x)<={zero};return scale(y,x.get(zero,F(0)))
+ assert op=='/' and set(y)=={zero}
+ return scale(x,1/y[zero])
+def signed(a):
+ op,x,y=a;assert op in ('=','>=','<=','<','>')
+ if op in ('<=','<'):x,y=y,x
+ return combine(form(x),form(y),F(-1))
+rows=[];queries={};pending=None;depth=0
+for line in p.read_text('utf8').splitlines():
+ if not line:continue
+ if line.startswith('; CHECK'):
+  _,_,label,expected=line.split()
+  assert depth==1 and pending and label not in queries
+  queries[label]=pending,expected;continue
+ op,*args=parse(line)
+ if op=='declare-const':
+  key,kind=args;assert kind=='Real' and key not in env
+  names.add(key);env[key]={key:F(1)}
+ elif op=='define-fun':
+  key,params,kind,expr=args;assert not params and kind=='Real' and key not in env
+  env[key]=form(expr)
+ elif op=='assert':
+  a,=args
+  if not depth:
+   assert a[0]in ('>=','<=','=')
+   rows.append((a[0],signed(a)))
+  else:
+   assert pending is None;pending=a
+ elif op=='push':assert not depth;depth=1
+ elif op=='pop':assert depth==1 and pending;depth=0;pending=None
+ else:assert op in ('set-logic','check-sat')
+assert depth==0 and len(rows)==886 and len(names)==405 and len(queries)==8
+def verify(label,item):
+ cond,expected=queries[label]
+ assert item['status']==expected
+ if item['status']=='unsat':
+  assert cond[0] in ('<','>')
+  result=signed(cond)
+  for idx,weight in item['weights'].items():
+   i=int(idx);assert 0<=i<len(rows)
+   op,row=rows[i];w=F(weight);assert w>=0 or op=='='
+   result=combine(result,row,w)
+  assert not result
+  return [label,expected,len(item['weights']),'0','-','-']
+ assert cond[0]=='and'
+ x={key:F(v) for key,v in item['assignment'].items()}
+ assert set(x)<=names
+ x[zero]=F(1)
+ def value(row):return sum((c*x.get(k,0)for k,c in row.items()),F(0))
+ for op,row in rows:
+  v=value(row)
+  assert v==0 if op=='=' else v>=0
+ strict=[]
+ for c in cond[1:]:
+  v=value(signed(c))
+  if c[0]=='=':assert v==0
+  else:
+   assert c[0] in ('<','>')and v>0
+   strict.append(v)
+ return [label,expected,len(x)-1,str(min(strict)),str(value(env['R'])/16),str(value(env['L'+label[-1]]))]
+out=[]
+for key,item in cert['results'].items():
+ out.append(verify(key,item))
+ import copy
+ bad=copy.deepcopy(item)
+ if key.startswith('lower'):
+  a=bad['weights'];a[next(iter(a))]='0'
+ else:bad['assignment']['m0']='2'
+ try:verify(key,bad)
+ except AssertionError:pass
+ else:raise AssertionError('negative control')
+assert set(queries)==set(cert['results'])
+print(out)
+with (D/'原约束逐项判定.csv').open('w',encoding='utf-8-sig',newline='')as f:
+ w=csv.writer(f);w.writerow('原命题 判定 非零项数 恒等残差或最小严格余量 追加概率 见证倍率'.split());w.writerows(out)

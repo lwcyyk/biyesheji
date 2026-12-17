@@ -1,0 +1,83 @@
+from pathlib import Path
+import json,time,os,sys,threading,tempfile,secrets
+D=Path('持续研究_凭据决策与证据成本/R98_备用额度收回与回执归属').resolve()
+os.chdir('全生命周期密码与凭据管理系统_业务验收版')
+sys.path.insert(0,os.getcwd());sys.dont_write_bytecode=True
+import system,joint
+for tag in ['keep','close','replace','replace_close']:
+ with tempfile.TemporaryDirectory(prefix='history-study-') as td,(D/(tag+'.jsonl')).open('x',encoding='utf8') as out:
+  m=system.Manager(Path(td)/'profile')
+  try:
+   pw=secrets.token_urlsafe(24)
+   def body(action,**kw):
+    s=m.state()
+    return dict(action=action,id=i,version=s.get('version'),session=s.get('session'),**kw)
+   def act(*args,**kw):return m.api(body(*args,**kw))
+   def item():return m.state()['items'][0]
+   i='sample'
+   act('create',password=pw)
+   i=act('add',name='合成',kind='密码',site='demo.test',account='trial',secret=secrets.token_urlsafe(24))['focus']
+   act('send');act('adopt')
+   act('grant',role='A',budget=4)
+   act('execute',role='A',op='observe')
+   act('execute',role='A',op='stage')
+   act('grant',role='B',budget=2)
+   act('revoke',role='A')
+   joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+   assert item()['jointCurrent']
+   act('transfer',confirm=True,ref=item()['joint']['id'])
+   act('settle',rid=item()['pending'][0]['rid'])
+   import copy,unittest.mock as mock
+   import sqlite3
+   def B(v):return [q for q in v['approvals'] if q['caller']=='agentB']
+   orig,=B(m.lab.view())
+   reviewed=item()['joint']
+   switch_version=reviewed['switch']['version']
+   def snap(stage):
+    s=m.state();x=item();j=x['joint'];pub=j.get('publication')or{};read=j.get('consumption')or{}
+    now=m.lab.view() if m.lab else None
+    own=m.lab.client('agentB').call('status',{}) if now else None
+    g=x['assign']['B'];aux={}
+    if now:
+     grants=B(now)
+     req=[q for q in now['requests']if q['origin']['caller']=='agentB']
+     assert now==m.lab.view() and now['version']==own['version'] and own['approvals']==grants and own['requests']==req
+     assert len(req)<=1
+     rows=[r for r in s['events']if r['actor']=='智能体乙' and r['action']=='控制器 · 采用']
+     assert len(rows)==len(req)
+     if req:
+      row=req[0];a,=[u for u in grants if row['origin']['grant_id']==u['grant_id']]
+      assert row['rid'][:9]==rows[0]['detail'].split(' ')[0]
+      assert all(a[k]==row['origin'][k] for k in ('task','generation','account','caller','audience'))
+      aux.update(phase=row['phase'],bound_to_review=a['grant_id']==orig['grant_id'],same_task=a['task']==orig['task'],request_active=a['active'],request_limit=a['limit'],release=row['release_version'])
+     aux.update(version=now['version'],grants=len(grants),limits=sum(q['limit'] for q in grants),spent=sum(q['spent'] for q in grants),old_active=next(q['active']for q in grants if q['grant_id']==orig['grant_id']),live=sum(q['active']for q in grants),free=sum(q['limit']-q['spent']-q['reserved'] for q in grants if q['active']),role_pending=len(own['obligations']),global_pending=len(now['obligations']))
+    z=dict(stage=stage,current_limit=g['limit'],current_spent=g['spent'],active=g['active'],present=g['present'],worker=s['worker'],review_id_same=j['id']==reviewed['id'],switch_version=switch_version,review_allowance=j['allocation']['remaining'],state=j['state'],profile=j['profile'],p0=j['diagnosis']['status'],origin=j['provider_origin'],authorized=j['execution_authorized'],
+      same_write=j['write']==x['versions'][-1]['write']==g['write'],pub=x['pub'],publisher=pub.get('actor'),consumer=read.get('actor'),receipt_fields=sorted(read),
+      confirmed=x['pub']==2 and x['applied']==x['head']==pub.get('commit')==read.get('commit')==system.head(m.repo,i),
+      history=[q['action'] for q in reversed(s['events'])if q['item']==i and q['action'] in ('批准任务乙','撤回任务乙','控制器 · 采用','本机测试应用已读取','发布非秘密引用')],
+      pending=[q['phase']for q in x['pending']],verified=bool(joint.vault_readback(m)),**aux)
+    print(json.dumps(z,ensure_ascii=False),file=out,flush=True)
+    print(tag,stage,z.get('free'),z.get('phase'),z['state'],flush=True)
+   snap('switch')
+   act('send');snap('published')
+   if 'replace' in tag:
+    act('revoke',role='B');snap('withdrawn')
+    act('grant',role='B',budget=1);snap('reissued')
+   act('execute',role='B',op='consume');snap('read')
+   if 'close' in tag:act('revoke',role='B')
+   snap('finish')
+   db=sqlite3.connect((m.lab.main.root/'authority'/'authority.db').as_uri()+'?mode=ro',uri=True)
+   try:events=db.execute('SELECT version,operation,projection FROM authority_events ORDER BY version').fetchall()
+   finally:db.close()
+   states={v:json.loads(p)['state']for v,op,p in events}
+   assert B(states[switch_version])==[orig]
+   br,=[q for q in states[max(states)]['requests'] if q['origin']['caller']=='agentB']
+   gv=next(v for v in states if any(g['grant_id']==br['origin']['grant_id']for g in B(states[v])))
+   rv=br['release_version']
+   gg,=[u for u in B(states[rv]) if u['grant_id']==br['origin']['grant_id']]
+   assert gg['active'] and gg['spent']==1 and gg['reserved']==0 and gg['task']==br['origin']['task']
+   assert [v for v,op,p in events if op=='release' and v>switch_version]==[rv]
+   print(json.dumps(dict(stage='audit',issue_version=gv,switch_version=switch_version,release_version=rv,active_at_release=gg['active'],old_spent=next(q['spent']for q in B(states[max(states)])if q['grant_id']==orig['grant_id']),events=len(events))),file=out,flush=True)
+   act('lock');act('open',password=pw);snap('reopened')
+  finally:
+   m.lock();m.guard.stream.close()

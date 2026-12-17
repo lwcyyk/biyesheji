@@ -1,0 +1,51 @@
+(set-logic QF_LIA)
+; Widths 2,4,6,8. a,b,c,d are nonnegative residual counts.
+(declare-const a Int)
+(declare-const b Int)
+(declare-const c Int)
+(declare-const d Int)
+(assert (and (<= 0 a 2) (<= 0 b 4) (<= 0 c 6) (<= 0 d 8)))
+(define-fun pos ((x Int)) Int (ite (> x 0) x 0))
+(define-fun D2 () Int (+ (- 2 a) (pos (- 2 b)) (pos (- 2 c)) (pos (- 2 d))))
+(define-fun D3 () Int (+ (- 2 a) (pos (- 3 b)) (pos (- 3 c)) (pos (- 3 d))))
+(define-fun S () Int (+ a b c d))
+(push 1)
+(assert (= S 9))
+; CHECK q11_floor_bounds unsat
+(push 1)
+(assert (or (> D2 5) (> D3 7)))
+(check-sat)
+(pop 1)
+; CHECK q11_joint_tight sat
+(assert (and (= D2 5) (= D3 7)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= S 10))
+; CHECK q10_floor_bounds unsat
+(assert (or (> D2 4) (> D3 6)))
+(check-sat)
+(pop 1)
+; Prefix sums of smallest j residual coordinates, expressed over all subsets.
+(define-fun pair () Int (ite (<= b c) (ite (<= b d) b d) (ite (<= c d) c d)))
+(define-fun bad ((x Int) (y Int) (z Int)) Bool
+ (or (< a x) (< b x) (< c x) (< d x)
+     (< (+ a pair) y) (< (+ b c) y) (< (+ b d) y) (< (+ c d) y)
+     (< (- S a) z) (< (- S b) z) (< (- S c) z) (< (- S d) z)))
+(push 1)
+(assert (and (= S 15) (<= D2 0) (<= D3 1)))
+; CHECK q11_lower_prefix unsat
+(push 1)
+(assert (bad 2 4 7))
+(check-sat)
+(pop 1)
+; CHECK q11_equal_prefix sat
+(assert (and (= a 2) (= b 2) (= c 3) (= d 8)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (and (= S 16) (<= D2 0) (= D3 0)))
+; CHECK q10_lower_prefix unsat
+(assert (bad 2 5 8))
+(check-sat)
+(pop 1)

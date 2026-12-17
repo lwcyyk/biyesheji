@@ -1,0 +1,91 @@
+from pathlib import Path
+import json,time,os,sys,threading,tempfile,secrets
+D=Path('持续研究_凭据决策与证据成本/R81_中断次数与恢复选择').resolve()
+os.chdir('全生命周期密码与凭据管理系统_业务验收版')
+sys.path.insert(0,os.getcwd());sys.dont_write_bytecode=True
+import system,joint
+for tag in ['single_ack','single_late','multi_none','multi_mix']:
+ with tempfile.TemporaryDirectory(prefix='history-study-') as td,(D/(tag+'.jsonl')).open('x',encoding='utf8') as out:
+  m=system.Manager(Path(td)/'profile')
+  try:
+   pw=secrets.token_urlsafe(24)
+   def body(action,**kw):
+    s=m.state()
+    return dict(action=action,id=i,version=s.get('version'),session=s.get('session'),**kw)
+   def act(*args,**kw):return m.api(body(*args,**kw))
+   def item():return next(x for x in m.state()['items'] if x['id']==i)
+   i='sample'
+   act('create',password=pw)
+   i=act('add',name='合成',kind='密码',site='demo.test',account='trial',secret=secrets.token_urlsafe(24))['focus']
+   act('send');act('adopt')
+   main=i;others=[]
+   for k in range(4):
+    i=act('add',name='样本'+str(k),kind='密码',site='case'+str(k)+'.test',account='trial',secret=secrets.token_urlsafe(24))['focus']
+    others.append(i);act('send')
+    if tag.startswith('single'):act('grant',role='B',budget=1)
+   i=main;ids=others[:2]+[main]+others[2:]
+   act('grant',role='A',budget=4)
+   act('execute',role='A',op='observe')
+   act('execute',role='A',op='stage')
+   act('grant',role='B',budget=2)
+   act('revoke',role='A')
+   joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+   assert item()['jointCurrent']
+   act('transfer',confirm=True,ref=item()['joint']['id'])
+   act('settle',rid=item()['pending'][0]['rid'])
+   import copy,unittest.mock as mock
+   act('execute',role='B',op='publish')
+   import subprocess
+   targets={x['id']:(x['head'],x['versions'][-1]['write']) for x in m.state()['items']}
+   seen=[0]*5
+   def trace(frame,event,arg):
+    if event=='return' and frame.f_code is subprocess.run.__code__ and frame.f_back and frame.f_back.f_code is system.Manager.consume.__code__ and arg and arg.returncode==0:
+     seen[ids.index(i)]+=1
+   def obs(stage):
+    s=m.state();xs=[next(x for x in s['items'] if x['id']==j)for j in ids]
+    ev=s['events'];joint0=xs[2]['joint']
+    def counts(action):return [sum(r['item']==j and r['actor']=='智能体乙' and r['action']==action for r in ev)for j in ids]
+    row=dict(stage=stage,actual=seen.copy(),records=counts('本机测试应用已读取'),calls=counts('控制器 · 采用'),
+     charged=[x['assign'].get('B',{}).get('spent') for x in xs],active=[x['assign'].get('B',{}).get('active',False)for x in xs],
+     applied=[x['applied']==x['head'] for x in xs],same=all((x['head'],x['versions'][-1]['write'])==targets[x['id']] and x['head']==system.head(m.repo,x['id']) for x in xs),
+     grants=sum(r['action']=='批准任务乙'for r in ev),worker=s['worker'],history=s['version'],verified=bool(joint.vault_readback(m)),
+     joint=joint0['state'],origin=joint0['provider_origin'],p0=joint0['diagnosis']['status'],auth=joint0['execution_authorized'],pending=[p['phase']for p in xs[2]['pending']])
+    print(json.dumps(row,ensure_ascii=False),file=out,flush=True)
+    print(tag,stage,row['actual'],row['records'],flush=True)
+   original=system.atomic
+   def trial(point):
+    calls=[]
+    def write(file,buf):
+     assert file.resolve()==(Path(td)/'profile'/'vault.bin').resolve()
+     calls.append(1)
+     if len(calls)==1:
+      original(file,buf)
+      if point=='late':return
+     raise OSError('synthetic interruption')
+    sys.setprofile(trace)
+    try:
+     if point=='ok':
+      assert act('execute',role='B',op='consume')['events'][0]['action']=='本机测试应用已读取'
+      return
+     try:
+      with mock.patch.object(system,'atomic',write):act('execute',role='B',op='consume')
+     except OSError as e:assert str(e)=='synthetic interruption'
+     assert m.data is None and len(calls)==(1 if point=='ack' else 2)
+    finally:sys.setprofile(None)
+    act('open',password=pw)
+   obs('published')
+   if tag.startswith('single'):
+    for i in ids[:2]:trial('ok')
+    obs('prefix')
+    i=main;trial(tag.split('_')[1]);obs('reopened')
+    for i in ids[2:]:
+     act('grant',role='B',budget=1);trial('ok')
+    obs('completed')
+    act('lock');act('open',password=pw);obs('durable')
+   else:
+    for k,i in enumerate([main]+others):
+     if k:act('grant',role='B',budget=1)
+     trial('late' if tag=='multi_mix' and k%2==0 else 'ack')
+     obs('reopened'+str(k+1))
+  finally:
+   m.lock();m.guard.stream.close()

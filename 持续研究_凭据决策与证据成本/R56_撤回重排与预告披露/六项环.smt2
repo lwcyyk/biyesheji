@@ -1,0 +1,31 @@
+(set-logic QF_LIA)
+; Original plan: x,y,z deferred, a,b,c immediate.
+(declare-const x Int)
+(declare-const y Int)
+(declare-const z Int)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const c Int)
+(assert (and (<= 0 x 1) (<= 0 y 1) (<= 0 z 1) (<= 0 a 1) (<= 0 b 1) (<= 0 c 1)))
+(assert (and (>= (+ x a) 1) (>= (+ y b) 1) (>= (+ z c) 1)))
+(assert (and (<= (+ a y) 1) (<= (+ b z) 1) (<= (+ c x) 1)))
+(define-fun delta () Int (+ 3 a b c (- x) (- y) (- z)))
+(push 1)
+(assert (= delta 0))
+; CHECK original sat
+(check-sat)
+(pop 1)
+(assert (= x 0))
+(push 1)
+(assert (< delta 6))
+; CHECK five_changes unsat
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= delta 6))
+; CHECK six_changes sat
+(check-sat)
+(pop 1)
+(assert (= b 0))
+; CHECK second_withdrawal_conflict unsat
+(check-sat)

@@ -1,0 +1,75 @@
+from pathlib import Path
+import json,hashlib,csv,tempfile,subprocess,sys,copy,collections
+D=Path('持续研究_凭据决策与证据成本/R65_查询角色与采用时点')
+A=D.parent;Z=Path('凭据安全证明与在线留出_2026-12-15');J=Z/'live'
+def read(p):return json.loads(p.read_bytes())
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def table(n,h,r):
+ with (D/n).open('w',encoding='utf-8-sig',newline='')as f:
+  w=csv.writer(f);w.writerow(h.split());w.writerows(r)
+old=read(next(A.glob('R21*/离线只读/运行登记.json')))
+opa=Z/'.runtime/opa.exe'
+for n,h in old['input_sources'].items():assert sha(Path(n))==h
+assert sha(opa)==old['opa_sha256']
+assert sha(next((Z/'.runtime/cedarpy').glob('*.pyd')))==old['cedar_binding_sha256']
+sys.dont_write_bytecode=True;sys.path.insert(0,str(J.resolve()))
+import collect
+assert collect.P==J.resolve()
+assert (Z/'.runtime/cedarpy').resolve() in Path(collect.cedarpy.__file__).resolve().parents
+S=Path('auth-lifecycle/results/experiments/survey04')
+lock=list(csv.DictReader(next(A.glob('R06*/调查分母.csv')).open(encoding='utf-8-sig')))
+rr=[];windows=[];sources={};actual=[]
+for f in sorted(S.glob('*queryer_scope*.jsonl')):
+ a=[json.loads(l) for l in f.read_bytes().splitlines()]
+ x,y=[r for r in a if r['event']=='authority_witness']
+ o=a[-1]['payload']['observation']
+ l,r=x['payload'],y['payload']
+ assert l['credential_ref']==r['credential_ref'] and l['caller_client']!=r['caller_client'] and l['hint']==r['hint']
+ assert o['issuing_client_active']==l['active'] and o['other_client_active']==r['active']
+ rec=next(t for t in lock if t['原始SHA256']==sha(f))
+ rr.append([rec['实现'],rec['版本'],rec['重复'],l['http_status'],r['http_status'],l['active'],r['active'],o['signed_resource_accepts'],round((y['monotonic_ns']-x['monotonic_ns'])/1e6,3)])
+ sources[f.as_posix()]=sha(f)
+table('原生角色对照.csv','实现 版本 重复 发行方HTTP 另一方HTTP 发行方状态 另一方状态 资源条件接纳 间隔毫秒',rr)
+R=next(A.glob('R34_*'))
+for f in sorted(R.glob('*.jsonl')):
+ assert sha(f)==read(R/'观察清单.json')[f.name];sources[f.as_posix()]=sha(f)
+ ts={j['stage']:j for j in map(json.loads,f.read_bytes().splitlines())}
+ for suf in ['','3']:
+  if 'consume'+suf not in ts:continue
+  end=ts['consume'+suf]
+  assert end['same'] and end['consumed']=='智能体乙'
+  for start in ['revoked','switch','publish']:
+   delta=round((end['sec']-ts[start+suf]['sec'])*1000)
+   windows.append([f.stem,end['pub'],start,delta,59+delta//1000,59+(delta+999)//1000,1000-delta])
+table('时点差与年龄范围.csv','样本 版本 锚点 间隔毫秒 整秒起点末龄 未知相位最大末龄 整秒余量毫秒',windows)
+engine=collect.Embedded()
+with tempfile.TemporaryDirectory(prefix='reg2-offline-') as tmp,(D/'逐项原始判定.jsonl').open('x',encoding='utf8')as out:
+ data=Path(tmp)/'synthetic.json'
+ for fam in ['F','R']:
+  test=[]
+  for i,w in enumerate(collect.worlds(fam)):
+   for name in 'ab':
+    for grant in [True,False]:
+     for cut in [False,True]:
+      for op in ['probe','read']:test.append(('base',i,w,name,grant,cut,op,None))
+  for age in sorted({59,60}|{n for rec in windows for n in rec[4:6]}):
+   test.append(('clock',0,next(collect.worlds(fam)),'a',True,True,'read',age))
+  for kind,i,w,name,grant,cut,op,age in test:
+   obs=copy.deepcopy(w);obs['grants'][name]=grant;obs['cut']=cut
+   if age is not None:obs['claims'][name]['age']=age
+   data.write_text(json.dumps({'ins':obs},sort_keys=True),encoding='utf8')
+   engine.update('place','',obs)
+   v,response=engine.ask(op,name)
+   cmd=[str(opa),'eval','--format=json','--data',str(J/'rule.rego'),'--data',str(data),'--stdin-input','data.testcase.allow']
+   z=subprocess.run(cmd,input=json.dumps(dict(op=op,id=name)).encode(),capture_output=True,timeout=15,creationflags=subprocess.CREATE_NO_WINDOW)
+   assert z.returncode==0
+   o=json.loads(z.stdout)['result'][0]['expressions'][0]['value']
+   row=dict(kind=kind,family=fam,world=i,name=name,grant=grant,cut=cut,op=op,age=obs['claims'][name]['age'],input_hash=sha(data),cedar=v,opa=o,cedar_decision=response['decision'])
+   print(json.dumps(row),file=out,flush=True)
+   assert o==v
+   actual.append(row)
+print(rr)
+print(len(windows),len(actual),collections.Counter((x['family'],x['kind'],x['op'],x['grant'],x['cut'],x['opa'])for x in actual))
+print([(z['family'],z['age'],z['opa'])for z in actual if z['kind']=='clock'])
+sources.update(old['input_sources']);sources[opa.as_posix()]=sha(opa)
+(D/'来源摘要.json').write_text(json.dumps(sources,ensure_ascii=False,indent=2),encoding='utf8')

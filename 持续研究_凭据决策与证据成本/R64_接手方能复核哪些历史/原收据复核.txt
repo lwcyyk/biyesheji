@@ -1,0 +1,89 @@
+from pathlib import Path
+import hashlib,json,csv,sys,zlib
+D=Path('持续研究_凭据决策与证据成本/R64_接手方能复核哪些历史')
+from collections import Counter
+def read(p):return json.loads(p.read_bytes())
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+paths={p.name:p for n in ['casdoor','reconciliation','unidentified'] for p in sorted(Path('mainline_native_'+n+'_v1/raw/batch01').glob('M?-??'))}
+paths.update({p.name:p/'trusted' for p in sorted(Path('mainline_native_isolation_v1/batch01').glob('M?-??'))})
+src=Path('auth-lifecycle/scripts/check_reconciliation_receipt.py')
+assert sha(src)=='8e23f92ae0e3144106e9bfd11c49af64dd704fdeeac47033f141104677ff0a5e'
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(src.resolve().parent))
+import check_reconciliation_receipt as original
+assert Path(original.__file__).resolve()==src.resolve()
+import subprocess
+gitid=subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()
+r06=next(D.parent.glob('R06*/收据来源摘要.json'))
+old_index=read(r06)
+
+opened=[];during=False
+def audit(event,args):
+ if during and event=='open':
+  opened.append(Path(args[0]).absolute())
+sys.addaudithook(audit)
+locks={src.as_posix():sha(src),r06.as_posix():sha(r06)};old=set();matrix=[];cost=[];materials=[]
+for label,path in paths.items():
+ root=Path(path.parts[0])
+ manifest=root/('EVIDENCE_INDEX.json' if label.startswith('M6') else 'DELIVERY_MANIFEST.json')
+ locks[manifest.as_posix()]=sha(manifest)
+ idx={x['path']:x['sha256']for x in read(manifest)['files']}
+ def verified(p):
+  h=sha(p);assert idx[p.relative_to(root).as_posix()]==h,(label,p.name)
+  locks[p.as_posix()]=h
+  return p
+ folder=path/'runner'
+ first=read(verified(folder/'initial_visible.json'))
+ last=verified(folder/'final_visible.json')
+ state=read(last);outcome=read(verified(folder/'outcome.json'))
+ assert state==outcome.get('final_state',outcome.get('visible_final'))
+ prior={x['caller']:x for x in first['approvals']};later={x['caller']:x for x in state['approvals']}
+ assert set(prior)==set(later)=={'agentA','agentB'}
+ assert all(prior[c][k]==later[c][k] for c in prior for k in ('grant_id','generation','task','account','audience','limit'))
+ assert not later['agentA']['active'] and later['agentB']['active']
+ assert all(x['origin']['grant_id']==later[x['origin']['caller']]['grant_id'] for x in state['requests'])
+ assert not {'evidence','closure','receipt','packet','window','query'} & set(state)
+ cf=folder/'closure_receipt.json';has=cf.exists()
+ eligible=None;kind=None;status=None
+ if has:
+  c=read(verified(cf));assert c==outcome['closure']['receipt']
+  t=c['target'];packet=c['evidence']['packet']
+  match=[a for a in state['requests'] if a['rid']==t['rid']]
+  assert len(match)==1 and match[0]==packet['context']['target']
+  a=match[0]
+  assert dict(a['origin'],rid=a['rid'],attempt_id=a['attempt_id'],request_digest=a['digest'])==t
+  assert a['phase']=='DISPOSED' and a['origin']['caller']=='agentA'
+  eligible=c['facts']['exact_authorized_read'];kind=c.get('evidence_origin','IDENTIFIER_POINT_READ')
+  assert eligible and c['facts']['B_preserved_after_disposal'] and c['claim']=='CLOSED'
+  expected=[]
+  for row in packet['model']['source_files']:
+   f=Path(row['path']).resolve().relative_to(Path.cwd())
+   assert f.suffix in ('.py','.go') and f.parts[0]==root.name and sha(f)==row['sha256']==old_index[f.as_posix()]
+   blob=subprocess.check_output(['git','cat-file','blob',gitid+':'+f.as_posix()])
+   assert hashlib.sha256(blob).hexdigest()==sha(f)
+   indexed=idx.get(f.relative_to(root).as_posix())
+   if indexed is None:assert label=='M6-02' and f.suffix=='.go'
+   else:assert indexed==sha(f)
+   locks[f.as_posix()]=sha(f)
+   expected.append(f.resolve())
+  opened.clear()
+  during=True
+  try:verdict=original.check(c)
+  finally:during=False
+  status=verdict['status']
+  assert status=='VALID_CONDITIONAL_CLOSED' and sorted(opened)==sorted(expected)
+  def length(f):return f.stat().st_size
+  def compressed(f):return len(zlib.compress(f.read_bytes(),6))
+  new=[f for f in expected if sha(f) not in old]
+  for f in expected:materials.append([label,f.name,sha(f),length(f),compressed(f),int(sha(f) in old),int(f.relative_to(root.resolve()).as_posix() in idx),gitid])
+  old.update(sha(f) for f in expected)
+  cost.append([label,length(last),length(cf),len(opened),sum(map(length,expected)),len(new),sum(map(length,new)),compressed(last),compressed(cf),sum(map(compressed,expected)),sum(map(compressed,new))])
+ matrix.append([label,len(state['approvals']),len(state['requests']),len(state['disposals']),len(state['obligations']),state['version'],int(has),kind,eligible,status])
+def put(n,h,r):
+ with (D/n).open('w',encoding='utf-8-sig',newline='')as f:
+  w=csv.writer(f);w.writerow(h.split());w.writerows(r)
+print(matrix);print(cost);print(len(old))
+put('九条原生证据矩阵.csv','任务 批准 请求 处置 未决 权威末版 独立关闭收据 原读取类型 原读取许可事实 原检查结果',matrix)
+put('原检查器读取费用.csv','任务 末视图字节 收据字节 实际打开数 依据字节 首见数 首见字节 压缩视图 压缩收据 压缩依据 压缩首见',cost)
+put('依据文件按内容比较.csv','任务 名称 SHA256 原字节 zlib6字节 旧内容 原索引列入 Git提交',materials)
+(D/'已核来源.json').write_text(json.dumps(locks,ensure_ascii=False,indent=2),encoding='utf8')

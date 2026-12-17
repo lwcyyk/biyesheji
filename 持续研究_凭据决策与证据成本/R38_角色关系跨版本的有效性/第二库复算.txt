@@ -1,0 +1,44 @@
+$act=(Resolve-Path '持续研究_凭据决策与证据成本').Path
+$ErrorActionPreference='Stop'
+$base=Join-Path $act '.aris/sigstore_public_20261217'
+function Read-RoleCounts($authority,$document,$payload,$role){
+ $eligible=[System.Collections.Generic.HashSet[string]]::new()
+ $seen=[System.Collections.Generic.HashSet[string]]::new()
+ $confirmed=0
+ foreach($i in $authority.signed.roles[$role].keyids){
+  $entry=$authority.signed.keys[$i]
+  $der=[Convert]::FromBase64String(($entry.keyval.public -replace '-----[A-Z ]+-----',''))
+  $key=[System.Security.Cryptography.ECDsa]::Create()
+  try{
+   $used=0
+   $key.ImportSubjectPublicKeyInfo($der,[ref]$used)
+   if($used -ne $der.Length){throw 'Unexpected bytes'}
+   $digest=[Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($key.ExportSubjectPublicKeyInfo()))
+   [void]$eligible.Add($digest)
+   $sig=@($document.signatures | Where-Object {$_.keyid -ceq $i})
+   if($sig.Count -eq 1){
+    $value=[Convert]::FromHexString($sig[0].sig)
+    if($key.VerifyData($payload,$value,[System.Security.Cryptography.HashAlgorithmName]::SHA256,[System.Security.Cryptography.DSASignatureFormat]::Rfc3279DerSequence)){
+     $confirmed+=1
+     [void]$seen.Add($i)
+    }
+   }
+  } finally {$key.Dispose()}
+ }
+ [pscustomobject]@{count=$confirmed;authorized=$eligible;good=$seen}
+}
+
+$results=foreach($sample in 'p04','s04'){
+ $d=Join-Path $base "standard/$sample/metadata"
+ $root=Get-Content -LiteralPath (Join-Path $d 'root.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
+ foreach($role in 'root','targets','snapshot','timestamp'){
+  $obj=Get-Content -LiteralPath (Join-Path $d "$role.json") -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
+  $payload=[IO.File]::ReadAllBytes((Join-Path $act ".aris/R38_canonical/${sample}_$role.bin"))
+  $t=Read-RoleCounts $root $obj $payload $role
+  $idset=($t.good | Sort-Object) -join ''
+  $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($idset))).ToLowerInvariant()
+  [pscustomobject]@{sample=$sample;role=$role;count=$t.count;digest=$hash;runtime=[Environment]::Version.ToString()}
+ }
+}
+$results | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $act 'R38_角色关系跨版本的有效性/第二库结果.json') -Encoding utf8
+$results | Select-Object sample,role,count,runtime

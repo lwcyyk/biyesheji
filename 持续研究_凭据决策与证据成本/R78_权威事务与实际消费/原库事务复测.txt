@@ -1,0 +1,83 @@
+from pathlib import Path
+import json,sys,os,sqlite3,hashlib,tempfile,subprocess,csv
+D=Path('持续研究_凭据决策与证据成本/R78_权威事务与实际消费')
+B=Path('全生命周期密码与凭据管理系统_业务验收版')
+src=(B/'core/src').resolve()
+sys.path.insert(0,str(src));sys.dont_write_bytecode=True
+from auth_lifecycle.online_state.storage import AuthorityStore
+m=B/'文件清单.sha256'
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+ls=m.read_text('utf-8-sig').splitlines()
+assert len(ls)==314 and all(sha(B/l[66:])==l[:64]for l in ls)
+worker="""from pathlib import Path
+import sys,os,json
+src,td,op,stop=sys.argv[1:]
+sys.path.insert(0,src)
+from auth_lifecycle.online_state.storage import AuthorityStore
+from auth_lifecycle.online_state.lab import approval,request_for
+root=Path(td)
+key=root/'fixture'
+key.write_bytes(os.urandom(32))
+s=AuthorityStore(root,key)
+g=s.call('grant',approval('B','g1',1))
+assert g['status']=='GRANTED'
+r=s.call('admit',dict(caller='agentB',request=request_for(g['handle'],'B','g1','B1')))
+assert r['status']=='ADMITTED'
+arg=dict(caller='agentB',rid='B1',digest=r['digest'])
+if op!='release':
+ z=s.call('release',arg)
+ assert z['status']=='RELEASED'
+ arg={k:z[k] for k in ('rid','digest','origin','attempt_id','release_version')}
+ arg.update(material='synthetic_result_B',outcome='OK')
+if op=='revoke':
+ assert s.call('record',arg)['status']=='RESULT_AVAILABLE'
+ arg=dict(grant_id=g['grant_id'],revoke_op='synthetic_revoke')
+old=s.execute
+def observe(statement,parameters=()):
+ out=old(statement,parameters)
+ for ix,(stage,sql) in enumerate([('state','UPDATE authority_state'),('event','INSERT INTO authority_events'),('commit','COMMIT')]):
+  if stop==stage and statement.startswith(sql):
+   print(json.dumps([stage,s.connection.in_transaction]),flush=True)
+   os._exit(21+ix)
+ return out
+s.execute=observe
+ans=s.call(op,arg)
+print(json.dumps([ans['status'],s.connection.in_transaction]),flush=True)
+s.connection.close()
+"""
+rows=[]
+for op,ver in [('release',2),('record',3),('revoke',4)]:
+ for pt,rc in [('state',21),('event',22),('commit',23),('normal',0)]:
+  with tempfile.TemporaryDirectory(prefix='authority-atomic-')as td:
+   pr=subprocess.run([sys.executable,'-I','-B','-X','utf8','-',str(src),td,op,pt],input=worker.encode(),capture_output=True,timeout=30)
+   assert pr.returncode==rc,(op,pt,pr.returncode,pr.stderr.decode()[-400:])
+   observed,tx=json.loads(pr.stdout)
+   assert tx==(pt in ('state','event'))
+   root=Path(td)
+   cfg=json.loads((root/'storage_configuration.json').read_bytes())
+   assert cfg['journal_mode']=='wal' and cfg['synchronous']==2
+   db=sqlite3.connect((root/'authority.db').as_uri()+'?mode=ro',uri=True)
+   try:
+    assert db.execute('PRAGMA integrity_check').fetchall()==[('ok',)]
+    revision=db.execute('SELECT version FROM authority_state').fetchone()[0]
+    events=db.execute('SELECT version,operation,projection FROM authority_events ORDER BY version').fetchall()
+   finally:db.close()
+   s=AuthorityStore(root,root/'fixture')
+   try:v=s.call('recover',{})
+   finally:s.connection.close()
+   assert list(range(1,revision+1))==[q[0]for q in events]
+   evt=json.loads(events[-1][2])
+   assert v['status']=='RECOVERED' and v['version']==revision==ver+int(not tx)
+   assert {k:w for k,w in v.items()if k not in ('status','version')}==evt['state']
+   a,=v['approvals'];r,=v['requests']
+   assert events[-1][1]==['admit','release','record','revoke'][revision-2]
+   assert r['phase']==['QUEUED','DISPATCHED_UNKNOWN','RESULT_AVAILABLE','QUARANTINED'][revision-2]
+   assert a['spent']==int(revision>=3) and a['reserved']==int(revision==2) and a['active']==(revision<5)
+   assert len(v['obligations'])==int(revision in (3,5))
+   if pt=='normal':assert observed==evt['result']['status']
+   rows.append([op,pt,rc,tx,revision,len(events),events[-1][1],evt['result']['status'],a['spent'],a['reserved'],a['active'],r['phase'],len(v['obligations']),cfg['sqlite_version']])
+   print(op,pt,revision,r['phase'],flush=True)
+with (D/'重开核对.csv').open('x',encoding='utf-8-sig',newline='')as f:
+ w=csv.writer(f);w.writerow('操作 中断点 退出码 事务中 状态版本 事件总数 末事件 末事件答复 已扣 保留 活跃 阶段 待办 SQLite'.split());w.writerows(rows)
+base=src/'auth_lifecycle/online_state'
+(D/'原件摘要.json').write_text(json.dumps({p.relative_to(Path.cwd()).as_posix():sha(p) for p in [m.resolve(),base/'lab.py',base/'storage.py',base/'migration.sql',base/'services.py',(B/'system.py').resolve()]},ensure_ascii=False,indent=2),'utf8')

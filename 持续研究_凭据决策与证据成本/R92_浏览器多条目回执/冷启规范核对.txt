@@ -1,0 +1,108 @@
+'use strict';
+const {chromium}=require('playwright'),fs=require('fs'),crypto=require('crypto'),assert=require('node:assert/strict');
+const start=performance.now(),out=process.argv[2];
+let browser,page,external=0,step='start',errors=0;
+function mark(kind,extra={}){fs.appendFileSync(out,JSON.stringify({kind,step,ms:Math.round((performance.now()-start)*10)/10,...extra})+'\n')}
+async function run(){
+ let entry='';for await(const b of process.stdin)entry+=b;
+ const input=JSON.parse(entry);const url=new URL(input.url);
+ assert(url.protocol==='http:'&&url.hostname==='127.0.0.1'&&url.port);
+ browser=await chromium.launch({channel:'chrome',headless:true,args:['--disable-background-networking','--disable-sync','--no-first-run']});
+ const ctx=await browser.newContext({viewport:{width:1440,height:1000},locale:'zh-CN',serviceWorkers:'block',acceptDownloads:true});
+ await ctx.route('**/*',r=>{let u=new URL(r.request().url());if(u.origin===url.origin||u.protocol==='data:')return r.continue();external++;return r.abort()});
+ page=await ctx.newPage();page.setDefaultTimeout(16000);
+ page.on('pageerror',()=>{errors++;mark('pageerror')});
+ mark('start',{chrome:browser.version(),playwright:require('playwright/package.json').version});
+ const act=n=>page.locator('[data-act="'+n+'"]:visible').first();
+ const wait=n=>act(n).waitFor({state:'visible'});
+ const submit=page.locator('#dlgform button[type=submit]');
+ const tab=n=>page.locator('#nav [data-act="tab:'+n+'"]').click();
+ const pw=input.pw;
+ const names=['北辰','青禾','海棠'];let prior=[];
+ async function go(n,fn){step=n;mark('begin');await fn();mark('done')}
+ async function pick(k){
+  await page.locator('#choose').selectOption({label:names[k]+' · example'+k});
+  await page.locator('.jhero h2').filter({hasText:names[k]}).waitFor()
+ }
+ async function login(fresh){
+  await page.locator('#signin [name=password]').fill(pw);
+  if(fresh)await page.locator('#signin [name=repeat]').fill(pw);
+  await page.locator('#signin button').click();await wait('add')
+ }
+ async function permit(role,count){
+  await act('grant:'+role).click();await page.locator('#dlgform [name=budget]').fill(String(count));await submit.click();await wait('revoke:'+role)
+ }
+ async function bundle(k,phase){
+  await go(phase+'-'+k,async()=>{
+   const download=page.waitForEvent('download');await act('bundle').click();
+   const f=await download;let obj;
+   try{obj=JSON.parse(fs.readFileSync(await f.path(),'utf8'))}finally{await f.delete()}
+   const j=obj.case,first=prior[k]||j,sw=j.switch;
+   const shown=await page.locator('body').innerText();
+   const rowValue=async label=>(await page.getByRole('cell',{name:label,exact:true}).locator('..').locator('td').nth(1).innerText()).trim();
+   const data={pubKeys:Object.keys(j.publication),readKeys:Object.keys(j.consumption),pubLine:(await rowValue('发布结果'))==='智能体乙 · '+j.publication.commit.slice(0,12),
+    readLine:(await rowValue('读取结果'))==='智能体乙 · '+j.consumption.commit.slice(0,12),phase,k,epoch:sw.generation,from:sw.sender,to:sw.receiver,version:sw.version,matched:sw.matched&&sw.before===sw.after,
+    state:j.state,p0:j.profile==='P0'&&j.diagnosis.status==='COMMITTED'&&j.diagnosis.owner_match&&j.diagnosis.fields===17,
+    source:j.provider_origin,auth:j.execution_authorized,version2:obj.current.version===2&&j.version===2,
+    sameWrite:first.write===j.write,sameTicket:j.id===first.id,originalCommit:first.publication.commit===j.publication.commit,
+    sameCommit:obj.current.reference===obj.current.applied&&obj.current.reference===j.publication.commit&&j.consumption.commit===j.publication.commit,
+    actors:obj.responsible.B_publication==='智能体乙'&&obj.responsible.B_read==='智能体乙',
+    sameWorker:j.sameWorker,sameSession:j.sameSession,readText:shown.includes('读取已确认'),
+    commitVisible:shown.includes('智能体乙 · '+obj.current.reference.slice(0,12)),
+    historical:shown.includes('历史交接记录'),transfer:await act('transfer').isVisible(),
+    pending:obj.pending.map(x=>x.state),confirm:obj.events.filter(e=>e.action==='本人确认交接').length,
+    pub:obj.events.filter(e=>e.action==='发布非秘密引用'&&e.actor==='智能体乙').length,
+    read:obj.events.filter(e=>e.action==='本机测试应用已读取'&&e.actor==='智能体乙').length};
+   mark('projection',data);
+   if(!prior[k])prior[k]=j
+  })
+ }
+ try{
+  await page.goto(url.href,{waitUntil:'domcontentloaded'});if(input.cold){
+   await go('unlock',()=>login(false));await tab(7);
+   for(let k=0;k<3;k++){await pick(k);await bundle(k,'cold')}
+  }else{
+  await go('create',()=>login(true));
+  for(const [k,name]of names.entries()){
+   await go('add-'+k,async()=>{
+    await act('add').click();
+    for(const [field,value] of Object.entries({name,site:'sample'+k+'.test',account:'example'+k}))await page.locator('#dlgform [name='+field+']').fill(value);
+    await submit.click();await page.locator('#entries .focus').filter({hasText:name}).waitFor();
+    await tab(2);await act('send').click();await submit.click();await wait('adopt');await act('adopt').click();
+    await page.getByText('本机测试应用已读取此版本。',{exact:false}).first().waitFor();await tab(0)
+   })
+  }
+  await tab(7);
+  for(let k=0;k<3;k++)await go('prepare-'+k,async()=>{
+   await pick(k);await permit('A',4);
+   if(k===0){await act('exec:A:observe').click();await act('exec:A:observe').waitFor({state:'hidden'})}
+   await act('exec:A:stage').click();await wait('grant:B');await permit('B',2);
+   await act('revoke:A').click();await submit.click();await act('revoke:A').waitFor({state:'hidden'});await wait('jointCheck')
+  });
+  for(let k=0;k<3;k++){
+   await go('review-'+k,async()=>{await pick(k);await act('jointCheck').click();await submit.click();await act('transfer').waitFor({timeout:160000})});
+   await go('switch-'+k,async()=>{await act('transfer').click();await submit.click();await wait('exec:B:publish')});
+   if(k===0)await go('settle',async()=>{await page.getByRole('button',{name:'核对原回执',exact:true}).click();await page.getByText('原结果已隔离，原授权仍已撤回。',{exact:true}).first().waitFor()});
+   await go('publish-'+k,async()=>{await act('exec:B:publish').click();await wait('exec:B:consume')});
+   await go('read-'+k,async()=>{await act('exec:B:consume').click();await act('exec:B:consume').waitFor({state:'hidden'});await wait('bundle')});
+   await bundle(k,'immediate')
+  }
+  mark('distinct',{tickets:new Set(prior.map(j=>j.id)).size,writes:new Set(prior.map(j=>j.write)).size,commits:new Set(prior.map(j=>j.publication.commit)).size});
+  for(let k=0;k<3;k++){await pick(k);await bundle(k,'end')}
+  }
+  const core=prior.map(j=>[j.id,j.write,j.publication,j.consumption,j.switch.generation,j.switch.version,j.scope,j.vault_snapshot]);
+  const stable=prior.map(({sameSession,sameWorker,...rest})=>rest);
+  const canonical=x=>Array.isArray(x)?x.map(canonical):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonical(x[k])])):x;
+  const hash=v=>crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex');
+  process.stdout.write(JSON.stringify([hash(core),hash(canonical(core)),hash(canonical(stable))]));
+  mark('complete',{errors,external})
+ }catch(e){
+  mark('failure',{error:e.name,buttons:(await page.locator('[data-act]:visible').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('data-act').split(':')[0])).catch(()=>[])).slice(0,28),bad:await page.locator('#toast.bad:visible').count()});process.exitCode=1
+ }finally{
+  try{step='shutdown';if(await page.locator('#modal[open]').count())await page.keyboard.press('Escape');
+   await act('quit').click({timeout:5000});await submit.click({timeout:5000});await page.getByText('本机服务已结束',{exact:true}).waitFor({timeout:10000});mark('closed',{external,errors})
+  }catch(e){mark('close_error',{error:e.name,external});process.exitCode=2}
+  await ctx.close()
+ }
+}
+run().catch(e=>{mark('failed',{error:e.name});process.exitCode=3}).finally(async()=>{if(browser)await browser.close()});

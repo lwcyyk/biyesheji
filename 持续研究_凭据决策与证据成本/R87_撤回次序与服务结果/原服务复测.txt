@@ -1,0 +1,66 @@
+from pathlib import Path
+import json,sys,tempfile,time,threading,collections
+D=Path('持续研究_凭据决策与证据成本/R87_撤回次序与服务结果').resolve()
+B=Path('全生命周期密码与凭据管理系统_业务验收版').resolve()
+sys.path.insert(0,str(B/'core/src'));sys.dont_write_bytecode=True
+from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+def lines(p):return list(map(json.loads,p.read_bytes().splitlines()))
+with (D/'观察.jsonl').open('x',encoding='utf8') as out:
+ for cycle,order in enumerate(('PF','FP','PF','FP'),1):
+  for mode in order:
+   r={'cycle':cycle,'mode':mode}
+   with tempfile.TemporaryDirectory(prefix='batch-time-') as td:
+    lab=Laboratory(Path(td)/'trial')
+    try:
+     lab.start_all()
+     owner=lab.client();fixture=lab.client('fixture','provider')
+     tags=['g'+str(i)for i in range(5)]
+     grants=[owner.call('grant',approval('B',g,1))for g in tags]
+     assert all(a['status']=='GRANTED'for a in grants)
+     revoked=[[],[0,1],[3,4],list(range(5))][cycle-1]
+     r['revoked']=revoked
+     assert fixture.call('hold',{'enabled':True})['status']=='CONFIGURED'
+     ids=['B'+str(i) for i in range(5)]
+     for i,name in enumerate(ids):
+      assert lab.client('agentB').call('call',request_for(grants[i]['handle'],'B',tags[i],name))['status']=='UNKNOWN'
+     assert fixture.call('hold',{'enabled':False})['status']=='CONFIGURED'
+     lab.restart_controller()
+     for i in revoked:
+      assert owner.call('revoke',dict(revoke_op='cut'+str(i),grant_id=grants[i]['grant_id']))['status']=='LOCAL_REVOKE_COMMITTED'
+     v=owner.call('status',{})
+     r.update(before=len(v['obligations']),spent0=sum(g['spent']for g in v['approvals']))
+     assert r['before']==r['spent0']==5
+     log=lab.root/'provider'/'truth.jsonl'
+     prev=log.read_bytes();assert len(prev.splitlines())==5
+     paths=[lab.root/k/'transport.jsonl'for k in ['controller','authority','provider']]
+     start=[len(lines(p))for p in paths]
+     clients=[lab.client(timeout=12) for i in ids]
+     barrier=threading.Barrier(5,timeout=5)
+     warm=[lab.executor.submit(barrier.wait)for _ in ids]
+     for w in warm:w.result()
+     batches={'S':[[0],[1],[2],[3],[4]],'P':[[0,1,2,3,4]],'F':[[0,1,2,3],[4]]}[mode]
+     results=[];timings=[]
+     t=time.monotonic_ns()
+     for group in batches:
+      jobs=[lab.executor.submit(clients[i].call,'deliver',{'rid':ids[i]})for i in group]
+      results.extend(job.result(timeout=18) for job in jobs)
+      timings.append(time.monotonic_ns()-t)
+     r.update(cumulative_ns=timings,status=[x.get('status')for x in results])
+     for role,p,offset in zip(['ctrl','auth','provider'],paths,start):
+      events=[x for x in lines(p)[offset:] if x['event']=='request']
+      r[role]=dict(by_status=dict(collections.Counter(x['operation']+'/'+x['status']for x in events)),counts=dict(collections.Counter(x['operation']for x in events)),req=sum(x['request_json_bytes']for x in events),res=sum(x['response_json_bytes']for x in events),ns=sum(x['elapsed_ns']for x in events))
+     u=owner.call('status',{})
+     r['phase_by_submission']=[next(q['phase'] for q in u['requests']if q['rid']==i) for i in ids]
+     r['approved']=[next(q['active']for q in u['approvals']if q['generation']==g)for g in tags]
+     r['unresolved']=[i for i,name in enumerate(ids) if name in u['obligations']]
+     r['groups']=[[sum(results[j]['status']==k for j in batch)for k in ['RESULT_AVAILABLE','QUARANTINED']]for batch in batches]
+     old={q['rid']:q for q in v['requests']}
+     r.update(after=len(u['obligations']),spent1=sum(g['spent']for g in u['approvals']),version_delta=u['version']-v['version'],same_effects=prev==log.read_bytes(),
+       same_binding=all(all(old[q['rid']][k]==q[k] for k in ['digest','attempt_id','origin','release_version'])for q in u['requests']),
+       ok=sum(q['phase']=='RESULT_AVAILABLE' for q in u['requests']))
+    except Exception as e:
+     r['error']=type(e).__name__
+    finally:
+     lab.close()
+     print(json.dumps(r),file=out,flush=True)
+     print(cycle,mode,r.get('error'),r.get('cumulative_ns'),r.get('ok'),flush=True)

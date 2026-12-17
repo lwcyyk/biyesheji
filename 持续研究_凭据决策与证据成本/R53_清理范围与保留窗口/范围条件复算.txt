@@ -1,0 +1,75 @@
+from pathlib import Path
+import json
+D=Path('持续研究_凭据决策与证据成本/R53_清理范围与保留窗口')
+src=next(D.parent.glob('R52*/交接条件.json'))
+t=json.loads(src.read_bytes())
+for s in ['lost_done','lost_none','responded','confirmed','unconfirmed']:del t['states'][s]
+for g in ['distinct','merged','may_lose','checked','lost','absent','receipt','reply','change']:del t['tables'][g]
+for s in ['checked','checked_ok','checked_no']:del t['states'][s]
+for s in t['states'].values():s[1].append('B_live')
+t['states'].update(ended=['1001',[],[]],ended_no=['0001',[],[]],ended_ok=['0001',['adopted','receipt'],[]])
+t['tables']['probe']=[t['tables'].pop('side')[0]]
+t['tables']['narrow']=[['open','cleanup','clear','clean','clear','clean']]
+t['tables']['broad']=[['open','cleanup','clear','ended','clear','ended']]
+t['tables']['dead']=[['ended','read_x','no','ended_no','no','ended_no'],['ended','read_y','no','ended_no','no','ended_no']]
+t['tables']['later']=t['tables']['defer'][:2]
+t['tables']['postlive']=t['tables'].pop('defer')[2:]
+t['tables']['postend']=[['open_ok','cleanup','clear','ended_ok','clear','ended_ok'],['open_no','cleanup','clear','ended_no','clear','ended_no']]
+t['tests']=[
+['narrow_first','XY','direct probe narrow clean'],
+['narrow_flexible','XY','direct probe narrow clean later postlive'],
+['broad_first','XY','direct probe broad dead'],
+['broad_flexible','XY','direct probe broad dead later postend'],
+['mixed_first','XY','direct probe narrow broad clean dead'],
+['mixed_flexible','XY','direct probe narrow broad clean dead later postlive postend']]
+(D/'范围条件.json').write_text(json.dumps(t,ensure_ascii=False,indent=2),encoding='utf8')
+from pathlib import Path
+import sys,json,hashlib,csv,collections
+D=Path('持续研究_凭据决策与证据成本/R53_清理范围与保留窗口')
+B=Path('全生命周期密码与凭据管理系统_业务验收版')
+sys.dont_write_bytecode=True
+sys.path.insert(0,str((B/'core/src').resolve()))
+from auth_lifecycle import reference,candidate,certificates,checker,schema
+t=json.loads((D/'范围条件.json').read_bytes())
+def amounts(s):return dict(zip(['read','inspect','clean','confirm'],map(int,s)))
+data=[];allproofs={}
+for case,initial,groups in t['tests']+[[n+'_continued',s,a] for n,s,a in t['tests']]:
+ obj=dict(schema='auth-lifecycle-l0/1',tasks=['B'],horizon=3,worlds={},initial=[[w,'start'] for w in initial],goal=dict(account='demo',facts=['adopted','receipt','A_history']),safety=dict(forbidden_facts=[],preserve_capabilities=['A_record']),actions={})
+ for act,count in t['actionCosts'].items():
+  obj['actions'][act]=dict(task='B',approval=act,operation=act,cost=amounts(count),account='demo',kind='probe' if act=='verify' else 'control',requires=[],independent=[])
+ for world in ['X','Y']:
+  states={}
+  for s,(count,facts,obs) in t['states'].items():
+   states[s]=dict(account='demo',budget=amounts(count),facts=facts+['A_history'],approvals=list(obj['actions']),obligations=obs,capabilities=['A_record']+(['temporary'] if 'close:temporary' in obs else []),transitions={})
+  obj['worlds'][world]=dict(semantics='declared-'+world,native_roots={},states=states)
+ for world,index in [('X',2),('Y',4)]:
+  for g in groups.split():
+   for row in t['tables'][g]:
+    s,act=row[:2];obs,dest=row[index:index+2]
+    w,d=dest.split('/') if '/' in dest else (world,dest)
+    a=obj['worlds'][world]['states'][s];b=obj['worlds'][w]['states'][d]
+    delta=dict(withdraw_approvals=[],external_debit={})
+    for k in ['facts','capabilities','obligations']:
+     before=set(a[k]);after=set(b[k]);delta[k]={'add':sorted(after-before),'remove':sorted(before-after)}
+    a['transitions'].setdefault(act,[]).append(dict(observation=obs,target=[w,d],effects=[act],delta=delta))
+ schema.validate(obj)
+ obj['goal']['facts']+=['B_live'] if case.endswith('_continued') else []
+ for h in [1,2,3]:
+  x=reference.solve(obj,horizon=h);y=candidate.solve(obj,horizon=h)
+  assert x.status==y.status and x.status.value in ('FEASIBLE','IMPOSSIBLE'),(x.reason,y.reason)
+  if x.status.value=='FEASIBLE':
+   for policy in [x.policy,y.policy]:
+    assert checker.check_policy(obj,policy,horizon=h).verdict=='ACCEPTED'
+   proof=[x.policy,y.policy];first=x.policy['action'];tag='policies'
+  else:
+   st,proof,_=certificates.produce(obj,horizon=h,reduce_core=False)
+   chk=checker.check_impossibility(obj,proof,horizon=h)
+   assert chk.verdict=='ACCEPTED',chk
+   first='';tag='refutation'
+  allproofs.setdefault(case,{'input':obj})[str(h)]={tag:proof}
+  data.append([case,h,x.status.value,y.status.value,first,tag,schema.digest(obj)])
+print(collections.Counter(r[2]for r in data))
+for case in allproofs:print(case,[(v[1],v[4]) for v in data if v[0]==case and v[4]])
+with (D/'双求解器裁决.csv').open('w',encoding='utf-8-sig',newline='')as f:
+ w=csv.writer(f);w.writerow('条件 步数 R-I 原有搜索 参考首动作 证书 输入摘要'.split());w.writerows(data)
+(D/'已核输入与证书.json').write_text(json.dumps(allproofs,ensure_ascii=False),encoding='utf8')

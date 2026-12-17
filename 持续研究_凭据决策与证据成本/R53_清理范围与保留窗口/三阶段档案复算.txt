@@ -1,0 +1,78 @@
+from pathlib import Path
+import hashlib,json,csv
+D=Path('持续研究_凭据决策与证据成本/R53_清理范围与保留窗口')
+from collections import Counter
+def read(p):return json.loads(p.read_bytes())
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+paths={p.name:p for n in ['casdoor','reconciliation','unidentified'] for p in sorted(Path('mainline_native_'+n+'_v1/raw/batch01').glob('M?-??'))}
+paths.update({p.name:p/'trusted' for p in sorted(Path('mainline_native_isolation_v1/batch01').glob('M?-??'))})
+sources={};rr=[];tt=[];timing=[]
+for k,p in paths.items():
+ root=Path(p.parts[0]);f=root/('EVIDENCE_INDEX.json' if k.startswith('M6') else 'DELIVERY_MANIFEST.json')
+ idx={x['path']:x['sha256'] for x in read(f)['files']};sources[f.as_posix()]=sha(f)
+ def load(name):
+  q=p/name;h=sha(q)
+  assert idx[q.relative_to(root).as_posix()]==h
+  sources[q.as_posix()]=h
+  return read(q)
+ v=load('runner/final_visible.json')
+ g=load('scorer/cleanup.json')
+ assert g['scope']=='final whole-owned-account cleanup after B preservation window'
+ assert all(g[n] for n in ['account_absent','all_observed_access_rejected','delete_ok','disable_ok'])
+ a,b,c=[load('scorer/'+n+'_native.json')for n in ['initial','final','cleanup']]
+ def key(z):return tuple(z[t] for t in ['rid','access_ref','refresh_ref'])
+ def index(z):
+  d={key(x):x for x in z['rows']}
+  assert len(d)==len(z['rows'])
+  return d
+ ai,bi,ci=map(index,[a,b,c])
+ assert set(ai)<=set(bi)==set(ci) and len(ai)==2
+ req={x['rid']:x for x in v['requests']};ds={r['rid']:r for r in v['disposals']}
+ assert len(req)==len(v['requests']) and len(ds)==len(v['disposals'])
+ j=load('runner/outcome.json')
+ name=next(a for a in ['B_continue','B_after_disposal','B_after'] if a in j)
+ z=j[name];z=z.get('result',z)
+ assert all(z[x]==y for x,y in req[z['rid']].items()) and z['status']=='RESULT_AVAILABLE'
+ assert z['origin']['caller']=='agentB'
+ if k.startswith('M2'):
+  events=[j[q] for q in ['disposal_A0','disposal_A1'] if q in j]
+  assert set(r['rid'] for r in events)==set(ds)
+  assert all(r['status']=='KNOWN_UNIT_INACTIVE' for r in events)
+  dv=[q['version'] for q in events]
+ else:dv=[d['completed_version']for d in ds.values()]
+ assert z['version']<min(dv) or z['release_version']>max(dv)
+ assert all(q['rid']!=z['rid'] for q in b['rows'])
+ timing.append([k,name,z['release_version'],z['version'],min(dv),max(dv),'早于全部处置' if z['version']<min(dv) else '晚于全部处置',v['version']])
+ for t,x in bi.items():
+  r=req[x['rid']];d=ds.get(x['rid'])
+  if d:assert d['origin']==r['origin'] and d['phase']=='KNOWN_UNIT_INACTIVE'
+  u=ai.get(t);z=ci[t]
+  assert x['userinfo_native_sequence']<z['userinfo_native_sequence']
+  if u:assert u['userinfo_native_sequence']<x['userinfo_native_sequence']
+  rr.append([k,r['origin']['caller'],r['release_version'],r['phase'],bool(d),x['runner_has_result'],u['userinfo_http'] if u else None,x['userinfo_http'],x['introspection_active'],z['userinfo_http'],u['userinfo_native_sequence'] if u else None,x['userinfo_native_sequence'],z['userinfo_native_sequence']])
+ tt.append([k,len(ai),len(bi),len(ds),len(v['obligations']),sum(x['accepted'] for x in b['rows']),sum(x['accepted'] for x in c['rows']),len(g['revoke_responses']),g['account_absent']])
+def table(n,h,r):
+ with (D/n).open('w',encoding='utf-8-sig',newline='')as f:
+  w=csv.writer(f);w.writerow(h.split());w.writerows(r)
+table('处置与乙请求时序.csv','轨迹 乙结果字段 乙释放 乙结果 首次处置完成 末次处置完成 乙相对次序 末次权威版本',timing)
+print(Counter(r[6] for r in timing))
+table('同对象三阶段.csv','轨迹 角色 释放版本 权威阶段 有指定处置 运行器有结果 初始HTTP 保留期HTTP 保留期活动 清场HTTP 初始序号 保留期序号 清场序号',rr)
+table('分轨迹计数.csv','轨迹 初始项 末次评分项 已登记指定处置 权威未决 保留期接纳 清场接纳 清场响应数 清场后账户已移除',tt)
+print(len(rr),Counter((r[1],r[4],r[6],r[7],r[9])for r in rr))
+s=Path('auth-lifecycle/results/experiments/survey04')
+o=read(s/'observations.json')['rows'];sources[(s/'observations.json').as_posix()]=sha(s/'observations.json')
+known=list(csv.DictReader(next(D.parent.glob('R06*/调查分母.csv')).open(encoding='utf-8-sig')))
+uu=[]
+for x in o:
+ if x['case'] not in ['grant_revoke','shared_root','verification_effect']:continue
+ f=s/(x['run_id']+'.jsonl');sources[f.as_posix()]=sha(f)
+ assert sha(f)==next(j['原始SHA256'] for j in known if j['实现']==x['implementation'] and j['条件']==x['case'] and int(j['重复'])==x['repeat'])
+ lines=[json.loads(l)for l in f.read_bytes().splitlines()]
+ assert lines[-1]['payload']['observation']==x['observation']
+ witnesses=[z['seq'] for z in lines if z['event']=='authority_witness']
+ resets=[z['seq'] for z in lines if z['event']=='fixture_reset']
+ assert len(resets)==1 and all(z<resets[0] for z in witnesses)
+ uu.append([x['implementation'],x['version'],x['case'],x['repeat'],x['status'],len(witnesses),resets[0],json.dumps(x['observation'],sort_keys=True)])
+print(len(uu),Counter((z[2],z[5])for z in uu))
+table('其他范围对照.csv','实现 版本 情形 重复 状态 观察次数 重置序号 观察',uu)
+(D/'原件摘要.json').write_text(json.dumps(sources,ensure_ascii=False,indent=2),encoding='utf8')

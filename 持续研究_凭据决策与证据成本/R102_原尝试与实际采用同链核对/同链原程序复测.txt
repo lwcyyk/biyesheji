@@ -1,0 +1,81 @@
+from pathlib import Path
+import json,time,os,sys,threading,tempfile,secrets
+D=Path('持续研究_凭据决策与证据成本/R102_原尝试与实际采用同链核对').resolve()
+os.chdir('全生命周期密码与凭据管理系统_业务验收版')
+sys.path.insert(0,os.getcwd());sys.dont_write_bytecode=True
+import system,joint
+for tag in ['normal','stop_release','stop_effect','delayed_release']:
+ with tempfile.TemporaryDirectory(prefix='history-study-') as td,(D/(tag+'.jsonl')).open('x',encoding='utf8') as out:
+  m=system.Manager(Path(td)/'profile')
+  try:
+   pw=secrets.token_urlsafe(24)
+   def body(action,**kw):
+    s=m.state()
+    return dict(action=action,id=i,version=s.get('version'),session=s.get('session'),**kw)
+   def act(*args,**kw):return m.api(body(*args,**kw))
+   def item():return m.state()['items'][0]
+   i='sample'
+   act('create',password=pw)
+   i=act('add',name='合成',kind='密码',site='demo.test',account='trial',secret=secrets.token_urlsafe(24))['focus']
+   act('send');act('adopt')
+   act('grant',role='A',budget=4)
+   import concurrent.futures
+   lab=m.lab.main
+   origin_time=time.monotonic_ns()
+   def emit(stage,**row):
+    print(json.dumps(dict(stage=stage,ms=round((time.monotonic_ns()-origin_time)/1e6,3),**row),ensure_ascii=False),file=out,flush=True)
+   def effects():
+    f=lab.root/'provider'/'truth.jsonl'
+    return list(map(json.loads,f.read_bytes().splitlines()))if f.exists()else []
+   def snap(stage):
+    x=item();s=m.state();j=x.get('joint')or{};p=j.get('publication')or{};c=j.get('consumption')or{}
+    v=m.lab.view()if m.lab else None
+    a=x['assign']['A'];b=x['assign'].get('B',{})
+    pend=x['pending'][0]
+    aux={}
+    if v:
+     rows=effects()
+     requests={u['rid']:u for u in v['requests']}
+     assert all(all(requests[u['rid']][k]==u[k]for k in ('rid','attempt_id','digest','origin','release_version'))for u in rows)
+     q=requests[pend['rid']]
+     assert q['origin']['caller']=='agentA'
+     aux=dict(version=v['version'],pending_count=len(v['obligations']),target_phase=q['phase'],release=q['release_version'],target_in_pending=q['rid']in v['obligations'],
+      target_effects=sum(e['rid']==q['rid']for e in rows),A_effects=sum(e['origin']['caller']=='agentA'for e in rows),B_effects=sum(e['origin']['caller']=='agentB'for e in rows),
+      spentA=next(u['spent'] for u in v['approvals']if u['caller']=='agentA'),requests=len(requests),disposals=len(v['disposals']),all_effects_match=True)
+    emit(stage,worker=s['worker'],storedA=a['spent'],Bspent=b.get('spent'),Astop=a['stop'],manager_pending=pend['phase'],joint=j.get('state'),unknown=j.get('unknown'),
+     p0=j.get('diagnosis',{}).get('status'),source=j.get('provider_origin'),authorization=j.get('execution_authorized'),pub=x['pub'],publish=p.get('actor'),consumer=c.get('actor'),
+     exact=x['pub']==2 and x['head']==x['applied']==system.head(m.repo,i)==p.get('commit')==c.get('commit') and j.get('write')==x['versions'][-1]['write'],
+     same_cut=j.get('switch',{}).get('matched'),vault=bool(joint.vault_readback(m)),**aux)
+    print(tag,stage,pend['phase'],aux.get('target_phase'),aux.get('target_effects'),j.get('state'),flush=True)
+   if tag=='normal':act('execute',role='A',op='observe')
+   else:
+    hook='after_effect'if tag=='stop_effect'else 'after_release'
+    lab.restart_controller(hook)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1)as pool:
+     fut=pool.submit(act,'execute',role='A',op='observe')
+     flag=lab.wait_barrier(hook)
+     emit('barrier',point=hook,effect_count=len(effects()))
+     if tag.startswith('stop'):m.lab.restart_controller()
+     fut.result(timeout=12)
+   snap('observed')
+   act('execute',role='A',op='stage');snap('prepared')
+   act('grant',role='B',budget=2)
+   act('revoke',role='A');snap('cut')
+   if tag=='delayed_release':
+    flag.with_suffix('.release').touch()
+    end=time.monotonic()+8
+    while time.monotonic()<end:
+     if next(q for q in m.lab.view()['requests']if q['rid']==item()['pending'][0]['rid'])['phase']=='QUARANTINED':break
+     time.sleep(.05)
+    snap('late')
+   joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+   snap('review')
+   assert item()['jointCurrent']
+   act('transfer',confirm=True,ref=item()['joint']['id']);snap('transfer')
+   act('execute',role='B',op='publish');snap('publish')
+   act('execute',role='B',op='consume');snap('read')
+   act('settle',rid=item()['pending'][0]['rid']);snap('lookup')
+   emit('lookup_status',answer=m.state()['events'][0]['detail'].split(' · ')[-1]if m.state()['events'][0]['action']=='核对原回执' else 'unclassified')
+   act('lock');act('open',password=pw);snap('reopened')
+  finally:
+   m.lock();m.guard.stream.close()

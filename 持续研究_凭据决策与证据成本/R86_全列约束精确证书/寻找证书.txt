@@ -1,0 +1,72 @@
+from pathlib import Path
+from fractions import Fraction as F
+import json,hashlib,sys,scipy,numpy as np
+from scipy.optimize import linprog
+D=Path('持续研究_凭据决策与证据成本/R86_全列约束精确证书')
+p=next(D.parent.glob('R85*/五项完整列.smt2'))
+sha=lambda f:hashlib.sha256(f.read_bytes()).hexdigest()
+assert sha(p)==json.loads((p.parent/'核对清单.json').read_bytes())[p.name]
+sys.path.insert(0,str(Path('凭据安全证明与在线留出_2026-12-15/.runtime').resolve()))
+import z3
+lines=p.read_text('utf8').splitlines()
+names=[l.split()[1]for l in lines if l.startswith('(declare-const')]
+index={v:i for i,v in enumerate(names)}
+base='\n'.join(l for l in lines if l.startswith(('(set-logic','(declare-const','(define-fun','(assert')) and not l.startswith(('(assert (< C','(assert (and')))
+checks={l.split()[2]:lines[i-1]for i,l in enumerate(lines)if l.startswith('; CHECK')}
+A=list(z3.parse_smt2_string(base))
+assert len(checks)==8 and len(A)+len(checks)==sum(l.startswith('(assert') for l in lines)
+def coeff(expr):
+ a=[F(0)]*(len(names)+1)
+ value=z3.simplify(expr,som=True)
+ for term in (value.children() if z3.is_add(value) else [value]):
+  if z3.is_rational_value(term):a[-1]+=term.as_fraction()
+  elif z3.is_mul(term):
+   c,x=term.children();a[index[str(x)]]+=c.as_fraction()
+  else:a[index[str(term)]]+=1
+ return a
+def row(c):
+ x,y=c.children()
+ if z3.is_le(c)or z3.is_lt(c):return coeff(y-x)
+ assert z3.is_eq(c)or z3.is_ge(c)or z3.is_gt(c)
+ return coeff(x-y)
+R=[row(c)for c in A]
+eq=[i for i,c in enumerate(A) if z3.is_eq(c)]
+ineq=[i for i,c in enumerate(A) if not z3.is_eq(c)]
+print(len(names),len(A),len(eq),len(ineq))
+def frac(x):return F(float(x)).limit_denominator(1000000)
+def fmt(v):return {str(k):str(x)for k,x in v.items() if x}
+out=dict(source=sha(p),variables=len(names),constraints=len(A),z3=z3.get_version_string(),scipy=scipy.__version__,results={})
+for name,q in checks.items():
+ cond=z3.parse_smt2_string(base+'\n'+q)[-1]
+ if name.startswith('lower'):
+  assert z3.is_lt(cond)
+  goal=coeff(cond.arg(0)-cond.arg(1))
+  B=np.array(R,dtype=float).T
+  sol=linprog(np.zeros(len(A)),A_eq=B,b_eq=np.array(goal,float),bounds=[(None,None)if i in eq else (0,None)for i in range(len(A))],method='highs')
+  assert sol.success,sol.message
+  w={i:frac(v)for i,v in enumerate(sol.x)if v}
+  assert all(i in eq or x>=0 for i,x in w.items())
+  assert [sum(x*R[i][j]for i,x in w.items()) for j in range(len(goal))]==goal
+  item=dict(status='unsat',weights=fmt(w))
+ else:
+  assert z3.is_and(cond)
+  U=[R[i]+[0]for i in ineq];V=[R[i]+[0]for i in eq]
+  for c in cond.children():
+   if z3.is_eq(c):V.append(row(c)+[0])
+   else:
+    assert z3.is_lt(c)or z3.is_gt(c)
+    U.append(row(c)+[-1])
+  def mat(T):
+   t=np.array(T,dtype=float)
+   return np.column_stack([t[:,:-2],t[:,-1]]),-t[:,-2]
+  u,h=mat(U);v,b=mat(V)
+  sol=linprog([0]*len(names)+[-1],-u,-h,v,b,bounds=[(None,None)]*len(names)+[(0,1)],method='highs')
+  assert sol.success and sol.x[-1]>0
+  x=[frac(f)for f in sol.x[:-1]]+[F(1)]
+  def val(a):return sum(c*d for c,d in zip(a,x))
+  assert all(val(R[i])==0 for i in eq) and all(val(R[i])>=0 for i in ineq)
+  assert all(val(row(c))==0 if z3.is_eq(c) else val(row(c))>0 for c in cond.children())
+  item=dict(status='sat',assignment=fmt(dict(zip(names,x[:-1]))))
+ out['results'][name]=item
+ print(name,item['status'],len(item.get('weights',item.get('assignment'))),flush=True)
+(D/'有理证书.json').write_text(json.dumps(out,indent=2),'utf8')

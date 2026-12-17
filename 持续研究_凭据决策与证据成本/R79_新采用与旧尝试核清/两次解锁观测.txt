@@ -1,0 +1,127 @@
+from pathlib import Path
+import json,time,os,sys,threading,tempfile,secrets
+D=Path('持续研究_凭据决策与证据成本/R79_新采用与旧尝试核清').resolve()
+os.chdir('全生命周期密码与凭据管理系统_业务验收版')
+sys.path.insert(0,os.getcwd());sys.dont_write_bytecode=True
+import system,joint
+for tag in ['ack','late','normal']:
+ with tempfile.TemporaryDirectory(prefix='history-study-') as td,(D/(tag+'.jsonl')).open('x',encoding='utf8') as out:
+  m=system.Manager(Path(td)/'profile')
+  try:
+   pw=secrets.token_urlsafe(24)
+   def body(action,**kw):
+    s=m.state()
+    return dict(action=action,id=i,version=s.get('version'),session=s.get('session'),**kw)
+   def act(*args,**kw):return m.api(body(*args,**kw))
+   def item():return m.state()['items'][0]
+   i='sample'
+   act('create',password=pw)
+   i=act('add',name='合成',kind='密码',site='demo.test',account='trial',secret=secrets.token_urlsafe(24))['focus']
+   act('send');act('adopt')
+   act('grant',role='A',budget=4)
+   act('execute',role='A',op='observe')
+   act('execute',role='A',op='stage')
+   act('grant',role='B',budget=2)
+   act('revoke',role='A')
+   joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+   assert item()['jointCurrent']
+   act('transfer',confirm=True,ref=item()['joint']['id'])
+   act('settle',rid=item()['pending'][0]['rid'])
+   import copy,unittest.mock as mock
+   act('execute',role='B',op='publish')
+   base=item();assert base['pub']==2 and base['head']!=base['applied']
+   hist=copy.deepcopy(m.state()['events'])
+   path=m.path
+   raw=path.read_bytes()
+   def emit(**d):
+    print(json.dumps(d,ensure_ascii=False),file=out,flush=True)
+    print(tag,d['stage'],d.get('spent'),d.get('applied'),d.get('same_bytes'),flush=True)
+   def snap(stage):
+    x=item();s=m.state();j=x['joint'];g=x['assign']['B'];v=m.lab.view() if m.lab else None
+    req=[] if v is None else [q for q in v['requests'] if q['origin']['caller']=='agentB']
+    grants=[] if v is None else [q for q in v['approvals'] if q['caller']=='agentB']
+    ev=[r for r in s['events'] if r['actor']=='智能体乙']
+    emit(stage=stage,worker=s['worker'],spent=g['spent'],present=g['present'],live_spent=sum(q['spent']for q in grants) if v else None,
+      request_count=len(req) if v else None,grant_count=len(grants) if v else None,available=sum(q['phase']=='RESULT_AVAILABLE' for q in req) if v else None,
+      control_reads=sum(r['action']=='控制器 · 采用' for r in ev),read_events=sum(r['action']=='本机测试应用已读取' and r['detail'].endswith(base['head'][:10])for r in ev),
+      applied=x['applied']==base['head'],same_head=x['head']==base['head']==system.head(m.repo,i),pub=x['pub'],joint=j['state'],receipt=bool(j.get('consumption')),
+      history_prefix=s['events'][-len(hist):]==hist,delta=len(s['events'])-len(hist),same_bytes=path.read_bytes()==raw,
+      origin=j['provider_origin'],authorized=j['execution_authorized'],p0=j['diagnosis']['status'],pending=[p['phase']for p in x['pending']])
+   root=m.lab.main.root/'provider'
+   samples=[]
+   def observe(stage):
+    v=m.lab.view()
+    a=(root/'truth.jsonl').read_bytes()
+    b=(root/'encrypted_results.jsonl').read_bytes()
+    rows=[json.loads(l)for l in a.splitlines()]
+    eff=[u for u in rows if u['event']=='effect']
+    req=v['requests']
+    keys=['rid','attempt_id','digest','origin','release_version']
+    count=[sum(all(q[k]==e[k] for k in keys)for e in eff)for q in req]
+    brel=sorted(q['release_version'] for q in eff if q['origin']['caller']=='agentB')
+    snap(stage)
+    sample=(a,b,v,path.read_bytes())
+    prev=samples[-1] if samples else (None,)*4
+    emit(stage=stage+'_proof',effects=len(eff),lines=len(b.splitlines()),requests=len(req),unique=all(n==1 for n in count),B_releases=brel,
+     truth_same=prev[0]==a,sealed_same=prev[1]==b,authority_same=prev[2]==v,file_same=prev[3]==sample[3])
+    samples.append(sample)
+   observe('published')
+   writes=[];errors=[];seen=[]
+   import subprocess
+   def trace(frame,event,arg):
+    if event in ('call','return') and frame.f_code is subprocess.run.__code__ and frame.f_back and frame.f_back.f_code is system.Manager.consume.__code__:
+     seen.append((event,arg.returncode if event=='return' and arg is not None else None))
+   persisted=[]
+   original=system.atomic
+   def write(file,buf):
+    assert file.resolve()==(Path(td)/'profile'/'vault.bin').resolve()
+    writes.append(1)
+    if len(writes)==1:
+     original(file,buf)
+     persisted.append((path.read_bytes(),m.lab.view(),system.head(m.repo,i)))
+     observe('charged_saved')
+     if tag!='ack':return
+    observe('decision')
+    if tag=='normal':return original(file,buf)
+    emit(stage='comparison',same_authority=m.lab.view()==persisted[0][1],same_disk=path.read_bytes()==persisted[0][0],same_git=system.head(m.repo,i)==persisted[0][2])
+    raise OSError('synthetic write acknowledgement or save interruption')
+   if tag=='idle':act('lock')
+   else:
+    try:
+     with mock.patch.object(system,'atomic',write):
+      sys.setprofile(trace)
+      try:act('execute',role='B',op='consume')
+      finally:sys.setprofile(None)
+    except Exception as exc:
+     while exc and len(errors)<4:errors.append(type(exc).__name__);exc=exc.__context__
+   if tag=='normal' and not errors:
+    observe('saved')
+    act('lock')
+   assert m.data is None
+   emit(stage='locked',same_charged=path.read_bytes()==persisted[0][0],writes=len(writes),errors=errors,child=seen,same_bytes=raw==path.read_bytes(),same_git=system.head(m.repo,i)==base['head'],backend_closed=m.lab is None)
+   act('open',password=pw)
+   snap('reopened')
+   emit(stage='checked',same_reference=act('check')['message']=='当前记录与 Git 一致',verified=bool(joint.vault_readback(m)))
+   m.backend()
+   snap('new_authority')
+   def endview(stage):
+    x=item();j=x['joint'];v=m.state();g=x['assign']['B']
+    events=[r for r in v['events'] if r['actor']=='智能体乙']
+    n=sum(e['action']=='本机测试应用已读取' and e['detail'].endswith(base['head'][:10]) for e in events)
+    control=[e['detail'].split(' ')[0] for e in events if e['action']=='控制器 · 采用']
+    emit(stage=stage,same_commit=x['head']==base['head']==x['applied']==system.head(m.repo,i),same_write=x['versions'][-1]['write']==base['versions'][-1]['write'],
+     same_review=j['id']==base['joint']['id'],joint=j['state'],receipt=bool(j.get('consumption')),reads=n,control=len(control),unique_prefixes=len(set(control)),
+     approvals=sum(e['action']=='批准任务乙' for e in v['events']),last_limit=g['limit'],last_spent=g['spent'],present=g['present'],
+     worker=v['worker'],pending=[p['phase'] for p in x['pending']],verified=bool(joint.vault_readback(m)),total_child_ok=seen.count(('return',0)))
+   if tag!='normal':
+    act('grant',role='B',budget=1)
+    snap('new_grant')
+    sys.setprofile(trace)
+    try:act('execute',role='B',op='consume')
+    finally:sys.setprofile(None)
+    snap('new_read')
+   endview('end')
+   act('lock');act('open',password=pw)
+   endview('durable')
+  finally:
+   m.lock();m.guard.stream.close()

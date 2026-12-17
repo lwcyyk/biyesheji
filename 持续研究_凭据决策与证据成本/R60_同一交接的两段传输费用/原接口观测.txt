@@ -1,0 +1,70 @@
+from pathlib import Path
+import json,time,os,sys,tempfile,threading
+D=Path('持续研究_凭据决策与证据成本/R60_同一交接的两段传输费用').resolve()
+os.chdir('全生命周期密码与凭据管理系统_业务验收版')
+sys.path.insert(0,os.getcwd());sys.dont_write_bytecode=True
+import system,joint
+for size in [2,6]:
+ with tempfile.TemporaryDirectory(prefix='handoff-measure-') as td,(D/f'G{size}.jsonl').open('x',encoding='utf8') as stream:
+  m=system.Manager(Path(td)/'profile')
+  try:
+   ids=[x['id'] for x in m.api({'action':'demo'})['items']]
+   def body(action,n=1,**kw):return dict(action=action,id=ids[n-1],version=len(m.data['history']),session=m.session,**kw)
+   def act(*args,**kw):return m.api(body(*args,**kw))
+   def item():return m.state()['items'][0]
+   def record(row):
+    print(json.dumps(row,ensure_ascii=False),file=stream,flush=True)
+   def logs():
+    dirs={'authority':m.lab.main.root/'authority','E1':m.lab.main.root/'controller'}
+    if m.lab.secondary:dirs['E2']=m.lab.secondary.root/'controller'
+    data={}
+    for role,path in dirs.items():
+     f=path/'transport.jsonl'
+     data[role]=[json.loads(t) for t in f.read_bytes().splitlines()] if f.exists() else []
+    return data
+   def measure(label,func):
+    before=logs()
+    tick=time.perf_counter_ns()
+    result=func()
+    ms=(time.perf_counter_ns()-tick)/1e6
+    after=logs()
+    rows=[]
+    for role,ls in after.items():
+     for e in ls[len(before.get(role,[])):]:
+      rows.append([role,e['operation'],e['status'],e['request_json_bytes'],e['response_json_bytes'],e['elapsed_ns']])
+    record(dict(kind='meter',group=size,label=label,ms=ms,records=rows))
+    return result
+   def sample(stage):
+    replies=[measure(stage+'_'+str(i)+'_'+name,lambda:m.lab.client(name).call('status',{})) for i,name in enumerate(['user','agentA','agentB','agentB','agentA','user'])]
+    v=replies[0]
+    assert v==replies[-1] and len(v['approvals'])==size and v['status']=='RECOVERED'
+    for x,name in zip(replies[1:5],['agentA','agentB','agentB','agentA']):
+     assert x['status']==v['status'] and x['version']==v['version']
+     assert x['approvals']==[a for a in v['approvals'] if a['caller']==name]
+     assert x['requests']==[a for a in v['requests'] if a['origin']['caller']==name]
+     assert sorted(x['obligations'])==sorted(a['rid'] for a in x['requests'] if a['rid'] in v['obligations'])
+    record(dict(kind='stable',stage=stage,worker=m.lab.name,authority=v['version'],grants=len(v['approvals']),requests=len(v['requests']),open=len(v['obligations']),equal=True))
+    print(size,stage,v['version'],flush=True)
+   act('grant',role='A',budget=4)
+   act('execute',role='A',op='observe')
+   act('execute',role='A',op='stage')
+   act('grant',role='B',budget=2)
+   act('revoke',role='A')
+   if size==6:
+    for n in [2,3]:
+     for r in 'AB':act('grant',n,role=r,budget=2)
+    act('revoke',2,role='A')
+   sample('before')
+   measure('review',lambda:joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head))
+   j=item()['joint']
+   assert item()['jointCurrent']
+   measure('transfer',lambda:act('transfer',confirm=True,ref=j['id']))
+   sample('after')
+   measure('publish',lambda:act('execute',role='B',op='publish'))
+   measure('consume',lambda:act('execute',role='B',op='consume'))
+   sample('read')
+   measure('settle',lambda:act('settle',rid=item()['pending'][0]['rid']))
+   x=item();j=x['joint'];c=j['switch']
+   record(dict(kind='end',release=x['pub'],matched=c['matched'],ms=c['elapsed_ms'],p0=j['diagnosis']['status'],owner=j['diagnosis']['owner_match'],origin=j['provider_origin'],auth=j['execution_authorized'],state=j['state'],same=x['head']==x['applied']==j['publication']['commit']==j['consumption']['commit'],actor=j['consumption']['actor'],pending=x['pending'][0]['phase'],spent=x['assign']['B']['spent']))
+  finally:
+   m.lock();m.guard.stream.close()

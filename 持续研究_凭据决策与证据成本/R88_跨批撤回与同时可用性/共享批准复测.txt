@@ -1,0 +1,64 @@
+from pathlib import Path
+import json,sys,sqlite3,tempfile
+D=Path('持续研究_凭据决策与证据成本/R88_跨批撤回与同时可用性').resolve()
+B=Path('全生命周期密码与凭据管理系统_业务验收版').resolve()
+sys.path.insert(0,str(B/'core/src'));sys.dont_write_bytecode=True
+from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+for target,layout in [(i,k)for k in ('12345','12453')for i in range(4)]:
+ with tempfile.TemporaryDirectory(prefix='handoff-views-')as td,(D/(layout+'_'+str(target)+'.jsonl')).open('x',encoding='utf8')as out:
+  lab=Laboratory(Path(td)/'test')
+  try:
+   lab.start_all()
+   owner=lab.client();fixture=lab.client('fixture','provider');agent=lab.client('agentB')
+   tags=['g'+str(i)for i in range(4)]
+   grants=[owner.call('grant',approval('A' if i==0 else 'B',g,3 if i==1 else 1)) for i,g in enumerate(tags)]
+   assert all(g['status']=='GRANTED'for g in grants)
+   assert fixture.call('hold',{'enabled':True})['status']=='CONFIGURED'
+   ids=['B'+str(i) for i in range(1,6)]
+   for i,rid in zip([1,1,1,2,3],ids):
+    assert agent.call('call',request_for(grants[i]['handle'],'B',tags[i],rid))['status']=='UNKNOWN'
+   assert fixture.call('hold',{'enabled':False})['status']=='CONFIGURED'
+   lab.restart_controller()
+   truth=lab.root/'provider'/'truth.jsonl';prev=truth.read_bytes()
+   assert len(prev.splitlines())==5
+   states={}
+   def mark(stage,ret=None):
+    x=owner.call('status',{});v=agent.call('status',{});y=owner.call('status',{})
+    assert x==y and v['version']==x['version'] and v['status']=='RECOVERED'
+    assert v['requests']==[q for q in x['requests'] if q['origin']['caller']=='agentB']
+    assert v['approvals']==[q for q in x['approvals']if q['caller']=='agentB']
+    assert sorted(v['obligations'])==sorted(x['obligations'])
+    assert truth.read_bytes()==prev
+    states[x['version']]={k:z for k,z in x.items() if k not in ('status','version')}
+    phases={q['rid']:q['phase']for q in v['requests']}
+    z=dict(layout=layout,target=target,stage=stage,version=x['version'],pending=[i for i,rid in enumerate(ids,1)if rid in v['obligations']],
+     available=[i for i,rid in enumerate(ids,1)if phases[rid]=='RESULT_AVAILABLE'],isolated=[i for i,rid in enumerate(ids,1)if phases[rid]=='QUARANTINED'],
+     active=sorted(tags.index(g['generation']) for g in v['approvals'] if g['active']),spent=sum(g['spent']for g in v['approvals']),
+     role_equal=True,same_effects=True)
+    if ret:
+     z.update(status=ret['status'],returned_version=ret['version'],release=ret.get('release_version'))
+     if stage.startswith('read'):
+      req=next(q for q in v['requests'] if q['rid']==ids[int(layout[int(stage[-1])-1])-1])
+      assert all(ret[k]==req[k]for k in ['rid','digest','origin','attempt_id','release_version','phase'])
+    print(json.dumps(z),file=out,flush=True)
+   mark('start')
+   for i,rid in enumerate([ids[int(u)-1] for u in layout],1):
+    if i==5:
+     mark('cut',owner.call('revoke',dict(revoke_op='cut',grant_id=grants[target]['grant_id'])))
+    mark('read'+str(i),owner.call('deliver',dict(rid=rid)))
+   db=sqlite3.connect((lab.root/'authority'/'authority.db').as_uri()+'?mode=ro',uri=True)
+   try:events=db.execute('SELECT version,operation,projection FROM authority_events ORDER BY version').fetchall()
+   finally:db.close()
+   assert [v for v,_,_ in events]==list(range(1,len(events)+1))
+   together=[];peak=0;steps=[]
+   for version,op,packet in events:
+    view=json.loads(packet)['state']
+    if version in states:assert states[version]==view
+    ok=sum(q['origin']['caller']=='agentB' and q['phase']=='RESULT_AVAILABLE' for q in view['requests'])
+    peak=max(peak,ok)
+    if ok==5:together.append(version)
+    if version>=min(states):steps.append(op)
+   assert len(steps)==len(states)
+   print(json.dumps(dict(stage='audit',versions=len(events),together=together,peak=peak,steps=steps,states_match=True)),file=out)
+   print(target,peak,together,steps,flush=True)
+  finally:lab.close()

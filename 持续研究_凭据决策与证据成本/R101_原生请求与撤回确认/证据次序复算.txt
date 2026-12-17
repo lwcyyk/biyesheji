@@ -1,0 +1,85 @@
+from pathlib import Path
+import csv,json,hashlib
+D=Path('持续研究_凭据决策与证据成本/R101_原生请求与撤回确认')
+A=D.parent
+def read(p):return json.loads(p.read_bytes())
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+prior=next(A.glob('R53*/原件摘要.json'))
+assert sha(prior)==read(A/'R31至R53增量清单.json')[prior.relative_to(A).as_posix()]
+hashes={prior.as_posix():sha(prior)};rows=[];clocks=[]
+for family,name in [(3,'reconciliation'),(4,'unidentified')]:
+ root=Path('mainline_native_'+name+'_v1')
+ man=root/'DELIVERY_MANIFEST.json'
+ assert sha(man)==read(prior)[man.as_posix()]
+ hashes[man.as_posix()]=sha(man)
+ idx={e['path']:e['sha256']for e in read(man)['files']}
+ def file(path):
+  f=root/path;h=sha(f)
+  assert h==idx[f.relative_to(root).as_posix()],f
+  hashes[f.as_posix()]=h
+  return f
+ def seq(path):return list(map(json.loads,file(path).read_bytes().splitlines()))
+ lock=read(file('SOURCE_LOCK.json'))
+ src=Path('source_snapshot/src/auth_lifecycle/online_state')
+ for n in ['services.py','protocol.py','native_provider.py',name+'_acceptance.py']:
+  f=file(src/n)
+  assert any(q['sha256']==sha(f) and Path(q['path']).name==n for q in lock['files'])
+ if family==4:file('SOURCE_LOCK_cleanup_fix.json')
+ for num in [1,2]:
+  tag=f'M{family}-0{num}';p=Path('raw/batch01')/tag
+  out=read(file(p/'runner/outcome.json'));final=read(file(p/'runner/final_visible.json'))
+  rec=read(file(p/'runner/closure_receipt.json'))
+  assert out['status']=='OBSERVED' and out['final_state']==final and out['closure']['receipt']==rec and rec['claim']=='CLOSED'
+  ctx=rec['evidence']['packet']['context'];a=ctx['target']
+  assert a['rid']=='A1' and a in final['requests'] and a['phase']=='DISPOSED'
+  assert all(rec['target'][k]==v for k,v in a['origin'].items())and rec['target']['request_digest']==a['digest'] and rec['target']['attempt_id']==a['attempt_id']
+  q={r['rid']:r for r in final['requests']}
+  native=seq(p/'provider/native_events.jsonl')
+  rpc=seq(p/'runner/rpc.jsonl')
+  auth=seq(p/'authority/transport.jsonl')
+  ctrl=seq(p/'controller/events.jsonl')
+  def only(l):
+   x,=l;return x
+  def evt(rid,typ):
+   return only(x for x in native if x.get('rid')==rid and x.get('attempt_id')==q[rid]['attempt_id'] and x['event']==typ)
+  ar,bi,ba=[evt(key,'native_response_received')for key in ['A1','B_inside','B_after']]
+  delivered=evt('A1','result_delivered_to_controller')
+  assert all(x['http']==200 for x in (ar,bi,ba))
+  assert len({x['pid']for x in (ar,bi,ba,delivered)})==1
+  assert q['B_inside']['origin']['grant_id']==q['B_after']['origin']['grant_id']!=a['origin']['grant_id']
+  assert all(q[k]['phase']=='RESULT_AVAILABLE'for k in ('B_inside','B_after'))
+  assert q['B_after']['attempt_id']==out['B_after_disposal' if family==3 else 'B_after']['attempt_id']
+  cut=only(x for x in rpc if x['operation']=='revoke')
+  assert cut['status']=='LOCAL_REVOKE_COMMITTED' and only(x for x in auth if x['operation']=='revoke')['status']==cut['status']
+  inside,after=[x for x in rpc[rpc.index(cut)+1:]if x['operation']=='call' and x['status']=='RESULT_AVAILABLE']
+  lookup=[x for x in rpc if x['operation']=='reconcile']
+  assert lookup[-1]['status']=='CLOSED' and len(lookup)==num+1
+  assert rpc.index(inside)<rpc.index(lookup[0])<=rpc.index(lookup[-2])<rpc.index(after)<rpc.index(lookup[-1])
+  assert a['release_version']<ctx['window']['opened_version']<q['B_inside']['release_version']<min(ctx['disposition_versions'])<=max(ctx['disposition_versions'])<q['B_after']['release_version']<out['closure']['version']
+  if family==3:assert out['ack']['commit_version']==11
+  if num==1:
+   flag=only((root/p/'controller/barriers').glob('*_after_effect.json'))
+   barrier=read(file(flag.relative_to(root)))
+   assert barrier['point']=='after_effect' and any(x['event']=='barrier'and x['point']==barrier['point']and x['pid']==barrier['pid']for x in ctrl)
+   assert out['lost_response']['status']=='UNKNOWN'
+   assert ar['native_sequence']<bi['native_sequence']<ba['native_sequence']
+  else:
+   for n in ['before_native_refresh','identifier_ready'if family==3 else 'response_ready_without_identifiers']:
+    marker=read(file(p/'provider'/(n+'.json')))
+    assert all(marker[k]==a[k] for k in ['rid','attempt_id','digest'])
+    file(p/'provider'/(n+'.release'))
+   empty=out['empty_identifier_observation'if family==3 else 'empty_candidates']
+   assert empty['status']==lookup[0]['status']=='UNKNOWN'
+   late=out['late_original_delivery'if family==3 else 'late_response']
+   assert late['status']=='RESULT_DUPLICATE'and late['version']>out['closure']['version']
+   assert bi['native_sequence']<ar['native_sequence']<ba['native_sequence']
+  def ms(x,y):return round((x['monotonic_ns']-y['monotonic_ns'])/1e6,4)
+  clocks.append([tag,ms(ar,cut),ms(ar,inside),ms(ar,lookup[0]),ms(ba,ar),ms(delivered,ar),ms(delivered,lookup[-1])])
+  rows.append([tag,a['release_version'],out.get('ack',{}).get('commit_version','未单列'),ctx['window']['opened_version'],q['B_inside']['release_version'],max(ctx['disposition_versions']),q['B_after']['release_version'],out['closure']['version'],final['version'],int(num==2),'撤回前'if num==1 else '窗口内乙之后',rec['claim']])
+def tab(n,h,v):
+ with (D/n).open('x',encoding='utf-8-sig',newline='')as f:
+  w=csv.writer(f);w.writerow(h.split());w.writerows(v)
+print(rows,clocks,len(hashes))
+tab('四轨迹证据.csv','轨迹 甲释放 撤回提交 开窗 窗内乙释放 末次处置 处置后乙释放 关闭 末版 迟到重复 甲原生调用范围 声明',rows)
+tab('时钟辅助核对.csv','轨迹 甲响应减撤回答复ms 甲响应减窗内乙答复ms 甲响应减首查答复ms 处置后乙响应减甲响应ms 甲交付减甲响应ms 甲交付减关闭答复ms',clocks)
+(D/'来源摘要.json').write_text(json.dumps(hashes,ensure_ascii=False,indent=2),'utf8')

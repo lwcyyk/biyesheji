@@ -1,0 +1,71 @@
+from pathlib import Path
+import json,sys,tempfile,sqlite3,time
+D=Path('持续研究_凭据决策与证据成本/R100_撤回后效果与交接次序')
+B=Path('全生命周期密码与凭据管理系统_业务验收版')
+sys.path.insert(0,str((B/'core/src').resolve()));sys.dont_write_bytecode=True
+from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+for group in ('before','between','after'):
+ fault='after_effect' if group=='before' else 'after_release'
+ with tempfile.TemporaryDirectory(prefix='order-synthetic-')as td,(D/(group+'.jsonl')).open('x',encoding='utf8')as out:
+  lab=Laboratory(Path(td)/'trial')
+  try:
+   lab.start_all()
+   owned=lab.client()
+   a=owned.call('grant',approval('A','g0',2));b=owned.call('grant',approval('B','g1',1))
+   assert a['status']==b['status']=='GRANTED'
+   assert lab.client('agentA').call('call',request_for(a['handle'],'A','g0','A1'))['status']=='RESULT_AVAILABLE'
+   lab.restart_controller(fault)
+   log=lab.root/'provider'/'truth.jsonl';snaps={}
+   def snapshot(stage):
+    x=lab.client().call('status',{})
+    roles=[lab.client('agent'+role).call('status',{})for role in 'AB']
+    assert x==lab.client().call('status',{})
+    for role,rv in zip('AB',roles):
+     assert rv['version']==x['version'] and rv['requests']==[r for r in x['requests'] if r['origin']['caller']=='agent'+role]
+     assert rv['approvals']==[g for g in x['approvals'] if g['caller']=='agent'+role]
+     assert sorted(rv['obligations'])==sorted(q['rid']for q in rv['requests']if q['rid']in x['obligations'])
+    effects=list(map(json.loads,log.read_bytes().splitlines()))
+    q={r['rid']:r for r in x['requests']}
+    assert len(effects)==len({e['rid'] for e in effects})
+    assert all(e['event']=='effect'and all(e[k]==q[e['rid']][k]for k in ('rid','digest','origin','attempt_id','release_version'))for e in effects)
+    assert all(z['monotonic_ns']<t['monotonic_ns'] for z,t in zip(effects,effects[1:]))
+    g=[v['approvals'][0] for v in roles]
+    obj=dict(stage=stage,version=x['version'],active=[r['active']for r in g],spent=[r['spent']for r in g],reserved=[r['reserved']for r in g],pending=sorted(x['obligations']),states={k:[r['phase'],r['release_version']]for k,r in q.items()},effects=[e['rid']for e in effects],role_match=True,effect_match=True)
+    print(json.dumps(obj),file=out,flush=True)
+    snaps[stage]=x
+   snapshot('ready')
+   def hold(flag):
+    assert lab.client('fixture','provider').call('hold',dict(enabled=flag))['status']=='CONFIGURED'
+   if group=='before':hold(True)
+   pending=lab.async_call('agentA','call',request_for(a['handle'],'A','g0','A2',value=2))
+   path=lab.wait_barrier(fault);snapshot('held')
+   ack=lab.client().call('revoke',dict(grant_id=a['grant_id'],revoke_op='closeA'))
+   assert ack['status']=='LOCAL_REVOKE_COMMITTED'
+   snapshot('cut')
+   def finish():
+    path.with_suffix('.release').touch()
+    assert pending.result(timeout=6)['status']=='UNKNOWN'
+   if group=='between':hold(True)
+   if group!='after':
+    finish();hold(False)
+   snapshot('before_B')
+   r=lab.client('agentB').call('call',request_for(b['handle'],'B','g1','B1'))
+   assert r['status']=='RESULT_AVAILABLE'
+   snapshot('B_done')
+   if group=='after':
+    hold(True);finish();hold(False)
+   snapshot('pre_lookup')
+   old=lab.client().call('deliver',dict(rid='A2'))
+   snapshot('A_finished')
+   lab.restart_controller();snapshot('restart')
+   assert snaps['A_finished']==snaps['restart']
+   db=sqlite3.connect((lab.root/'authority'/'authority.db').as_uri()+'?mode=ro',uri=True)
+   try:ev=db.execute('SELECT version,operation,projection FROM authority_events ORDER BY version').fetchall()
+   finally:db.close()
+   assert [z[0]for z in ev]==list(range(1,len(ev)+1))
+   for v in snaps.values():
+    assert json.loads(ev[v['version']-1][2])['state']=={k:y for k,y in v.items()if k not in ('version','status')}
+   assert ack['commit_version']==snaps['cut']['version']
+   print(json.dumps(dict(stage='audit',operations=[op for _,op,_ in ev],cut=ack['commit_version'],B_ready=r['version'],A_final=old['status'],same_restart=True,stored_match=True)),file=out,flush=True)
+   print(group,ack['commit_version'],r['version'],old['status'],len(ev),flush=True)
+  finally:lab.close()

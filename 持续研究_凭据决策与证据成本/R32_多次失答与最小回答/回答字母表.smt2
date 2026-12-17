@@ -1,0 +1,27 @@
+(set-logic QF_LIA)
+(declare-const r Int)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const c Int)
+(declare-const d Int)
+(assert (and (>= r 2) (<= 0 a) (< a r) (<= 0 b) (< b r) (<= 0 c) (< c r) (<= 0 d) (< d r)))
+(define-fun add ((x Int) (y Int)) Int (ite (< (+ x y) r) (+ x y) (- (+ x y) r)))
+(push 1)
+(assert (and (= (add a c) (add b c)) (distinct a b)))
+; CHECK common_offset unsat
+(check-sat)
+(pop 1)
+(push 1)
+(assert (or (distinct a c) (distinct b d)))
+(assert (< (+ (ite (= a c) 0 1) (ite (= b d) 0 1) (ite (= (add a b) (add c d)) 0 1)) 2))
+; CHECK parity_distance unsat
+(check-sat)
+(pop 1)
+; Number of unequal unordered pairs among four binary symbols at one position.
+(define-fun pairs ((w Int)) Int (ite (or (= w 0) (= w 4)) 0 (ite (= w 2) 4 3)))
+(push 1)
+(assert (and (<= a 4) (<= b 4) (<= c 4) (<= d 4)))
+(assert (>= (+ (pairs a) (pairs b) (pairs c) (pairs d)) 18))
+; CHECK four_binary_columns unsat
+(check-sat)
+(pop 1)

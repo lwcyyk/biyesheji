@@ -1,0 +1,85 @@
+from pathlib import Path
+import json,hashlib,collections
+read=lambda p:json.loads(p.read_bytes())
+lines=lambda p:[json.loads(s) for s in p.read_bytes().splitlines() if s]
+sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+paths={**{f'M{k}-0{j}':Path('mainline_native_'+s+'_v1/raw/batch01')/f'M{k}-0{j}' for k,s in [(3,'reconciliation'),(4,'unidentified')] for j in (1,2)},'M6-02':Path('mainline_native_isolation_v1/batch01/M6-02/trusted')}
+import csv
+D=Path('持续研究_凭据决策与证据成本/R36_跨来源的尝试与响应归属')
+D.mkdir(exist_ok=True)
+def vals(a):
+ if isinstance(a,(list,dict)):
+  for x in (a.values() if isinstance(a,dict) else a):yield from vals(x)
+ else:yield a
+out=[];allq=[];checks={};counts=[]
+for k,p in paths.items():
+ root=Path(p.parts[0]);manifest=root/('EVIDENCE_INDEX.json' if k.startswith('M6') else 'DELIVERY_MANIFEST.json')
+ lookup={f['path']:f['sha256'] for f in read(manifest)['files']}
+ checks[manifest.as_posix()]=sha(manifest)
+ def archived(s,fn=read):
+  f=p/s;h=sha(f)
+  assert lookup.get(f.relative_to(root).as_posix())==h,(k,s)
+  checks[f.as_posix()]=h
+  return fn(f)
+ f=archived('runner/final_visible.json')
+ c=archived('runner/closure_receipt.json')
+ j=archived('runner/outcome.json')
+ logs=archived('provider/native_events.jsonl',lines)
+ sc=archived('scorer/final_native.json')
+ assert f==j['final_state'] and c==j['closure']['receipt'] and c['claim']=='CLOSED'
+ assert not c['handler_termination_claimed'] and not c['whole_account_enumeration_claimed']
+ ctx=c['evidence']['packet']['context'];t=c['target']
+ if k.startswith('M3'):assert c['evidence']['packet']['query']['identifier_receipt'] in archived('provider/identifier_receipts.jsonl',lines)
+ b=j.get('B_after_disposal',j.get('B_after'));b=b.get('result',b)
+ rr=sorted(f['requests'],key=lambda x:x['release_version'])
+ assert len({x['rid'] for x in rr})==len(rr)==5
+ allq+=rr
+ assert all(x['origin'] in (m0['origin'] for m0 in (next(y for y in rr if y['rid']==t['rid']),b)) for x in rr)
+ m={x['rid']:x for x in rr}
+ a=m[t['rid']]
+ assert a==ctx['target'] and a['phase']=='DISPOSED' and dict(a['origin'],rid=a['rid'],attempt_id=a['attempt_id'],request_digest=a['digest'])==t
+ assert all(v==b[q] for q,v in m[b['rid']].items()) and b['status']=='RESULT_AVAILABLE'
+ assert b['origin']['account']==a['origin']['account'] and b['origin']['grant_id']!=a['origin']['grant_id']
+ grants={x['grant_id']:x for x in f['approvals']}
+ assert grants[a['origin']['grant_id']]['active']==False and grants[b['origin']['grant_id']]['active']==True
+ assert not any(b[q] in list(vals(c)) for q in ['rid','attempt_id','digest'])
+ assert c['facts']['B_preserved_after_disposal'] and ctx['B_preserved_after_disposal']
+ assert set(d['rid'] for d in f['disposals'])==set(ctx['known_A_rids'])=={x['rid'] for x in rr if x['origin']['grant_id']==t['grant_id']}
+ for d in f['disposals']:
+  assert d['phase']=='KNOWN_UNIT_INACTIVE' and d['origin']==m[d['rid']]['origin'] and d['http']==200
+  assert d['observations']==dict(introspection_active=False,userinfo_accepted=False,userinfo_http=401)
+ end=max(d['completed_version'] for d in f['disposals'])
+ assert end==max(ctx['disposition_versions']) and end<j['discovery']['version']<b['release_version']<b['version']<j['closure']['version']<=f['version']
+ candidates=[x for x in rr if x['origin']['grant_id']==b['origin']['grant_id'] and x['phase']=='RESULT_AVAILABLE']
+ tail=[x for x in candidates if x['release_version']>end]
+ assert len(tail)==1 and tail[0]==m[b['rid']]
+ score={x['rid']:x for x in sc['rows']}
+ assert len(score)==len(sc['rows'])==3 and a['rid'] in score and b['rid'] not in score
+ assert all(score[x]['userinfo_http']==401 and score[x]['accepted']==False and score[x]['introspection_active']==False for x in ctx['known_A_rids'])
+ assert [m[z]['release_version'] for z,row in score.items() if row['accepted']]==[7]
+ ev=[e for e in logs if e['event']=='native_response_received']
+ dest=[e for e in logs if e['event']=='result_delivered_to_controller']
+ assert len(ev)==len(dest)==len(rr)
+ assert all(ev[i]['native_sequence']<ev[i+1]['native_sequence'] for i in range(len(ev)-1))
+ assert len({e['rid'] for e in ev})==5 and all(e['rid'] in m for e in ev)
+ assert all(e['attempt_id']==m[e['rid']]['attempt_id'] for e in ev)
+ for rank,x in enumerate(rr,1):
+  same=lambda e:e['rid']==x['rid'] and e['attempt_id']==x['attempt_id']
+  hits=[z for z in ev if same(z)]
+  assert len(hits)==1 and hits[0]['http']==200 and sum(map(same,dest))==1
+  out.append([k,rank,x['release_version'],ev.index(hits[0])+1,hits[0]['native_sequence'],hits[0]['http'],'甲' if x['origin']==a['origin'] else '乙',x['phase'],x['rid']==t['rid'],x['rid']==b['rid'],score.get(x['rid'],{}).get('userinfo_http')])
+ late=j.get('late_response',j.get('late_original_delivery'))
+ if late:
+  assert all(late[z]==v for z,v in a.items()) and late['status']=='RESULT_DUPLICATE' and late['version']>j['closure']['version']
+ counts.append([k,len(candidates),len(tail),end,b['release_version'],b['version'],j['closure']['version'],f['version'],bool(late),len(f['obligations'])])
+ print(k,[(z[1],z[3]) for z in out[-5:]],counts[-1])
+for fields in [('rid',),('rid','release_version'),('attempt_id',),('digest',)]:
+ co=collections.Counter(tuple(x[t] for t in fields) for x in allq)
+ print(fields,len(co),sum(n*n for n in co.values()),max(co.values()))
+def table(n,h,items):
+ with (D/n).open('w',encoding='utf-8-sig',newline='') as f:
+  w=csv.writer(f);w.writerow(h.split());w.writerows(items)
+table('逐请求跨来源对照.csv','轨迹 释放顺位 释放版本 响应事件顺位 原生序号 响应HTTP 角色 权威末态 甲目标 处置后乙 最终评分同请求HTTP',out)
+table('处置与迟到.csv','轨迹 乙可得结果数 晚于处置数 最后处置 乙释放 乙结果 结清 最后投影 原结果迟到重复 未决数',counts)
+(D/'来源清单.json').write_text(json.dumps(checks,ensure_ascii=False,indent=2),encoding='utf8')
+print(len(checks))
