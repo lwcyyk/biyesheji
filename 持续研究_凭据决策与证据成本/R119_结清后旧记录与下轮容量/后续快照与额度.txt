@@ -1,0 +1,69 @@
+from pathlib import Path
+import json,hashlib,csv
+D=next(Path('持续研究_凭据决策与证据成本').glob('R119_*'))
+read=lambda f:json.loads(f.read_bytes())
+sha=lambda f:hashlib.sha256(f.read_bytes()).hexdigest()
+def ref(x):return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
+base=read(D/'原件索引.json')
+assert all(sha(Path(p))==h for p,h in base.items())
+refs={};results=[]
+for tag in ('M4','M6'):
+ m4=tag=='M4'
+ root=Path('mainline_native_unidentified_v1' if m4 else 'mainline_native_isolation_v1')
+ snap=root/('source_snapshot' if m4 else 'source_frozen')
+ idx={x['path']:x['sha256'] for x in read(root/('DELIVERY_MANIFEST.json' if m4 else 'EVIDENCE_INDEX.json'))['files']}
+ if not m4:
+  for name in ['SOURCE_LOCK.json','batch01/SOURCE_LOCK.json']:
+   lock=root/name
+   refs[lock.as_posix()]=sha(lock)
+   for row in read(lock)['files']:
+    key='source_frozen/'+row['path']
+    assert idx.setdefault(key,row['sha256'])==row['sha256']
+ def pin(f):
+  assert idx[f.relative_to(root).as_posix()]==sha(f),f
+  refs[f.as_posix()]=sha(f)
+ def path(i):return root/'raw/batch01'/('M4-0'+str(i)) if m4 else root/'batch01'/('M6-0'+str(i))/'trusted'
+ code=snap/'src/auth_lifecycle/online_state'/('unidentified_acceptance.py' if m4 else 'native_isolation.py')
+ pin(code);pin(snap/'scripts/measure_native_casdoor.py')
+ text=code.read_text('utf8')
+ # Check the two noncreating labels in the historical driver.
+ noncreating=('B_inside','B_after') if m4 else ('B_initial','B_after')
+ assert all('"'+x+'","userinfo","B0"' in text for x in noncreating)
+ old=path(1);new=path(2)
+ view=read(old/'runner/final_visible.json')
+ grants=view['approvals'];assert len(grants)==2
+ assert sorted((g['active'],g['limit'],g['spent'],g['reserved']) for g in grants)==[(False,10,2,0),(True,10,3,0)]
+ role={x['rid']:x for x in view['requests']}
+ assert len(role)==5 and all(role[n]['phase']=='RESULT_AVAILABLE' and role[n]['origin']['caller']=='agentB' for n in noncreating)
+ assert all(sum(x['origin']['grant_id']==g['grant_id'] for x in role.values())==g['spent'] for g in grants)
+ rows=read(old/'scorer/final_native.json')
+ cleanup=read(old/'scorer/cleanup_native.json')
+ approved={u['native_unit_ref']:u['rid'] for u in rows['native_units']}
+ high=max(r['userinfo_native_sequence'] for r in rows['rows'])
+ low=min(r['userinfo_native_sequence'] for r in cleanup['rows'])
+ last=max(r['userinfo_native_sequence'] for r in cleanup['rows'])
+ out=read(new/'runner/outcome.json')
+ assert out['closure']['receipt']['evidence']['packet']['query']==out['discovery']['receipt']['evidence']['packet']['query']
+ seen=set()
+ for step in (['empty_candidates','discovery'] if m4 else ['discovery']):
+  pkt=out[step]['receipt']['evidence']['packet']
+  q=pkt['query'];model=pkt['model']
+  assert q['query_ref'].startswith('native-http-')
+  num=int(q['query_ref'].split('-')[-1])
+  assert num not in seen and (last<num if m4 else high<num<low)
+  seen.add(num)
+  prior=[r for r in q['returned_records'] if ref(r['unit_id'].split('/',1)[1]) in approved]
+  assert len(prior)==2
+  for y in prior:
+   rid=approved[ref(y['unit_id'].split('/',1)[1])]
+   assert model['account_id_by_name'][y['user']]==role[rid]['origin']['account']
+   assert y['application']==model['application_name'] and y['organization']==model['organization'] and y['user']!=q['target_user']
+  U=q['record_upper_bound']
+  assert U==sum(model['approved_scope_budgets']) and set(model['approved_scope_budgets'])=={10}
+  unspent=sum(g['limit']-g['spent'] for g in grants if not g['active'])
+  assert unspent==8
+  results.append([tag,step,num,high,low,last,len(prior),len(q['returned_records']),True,U,U-unspent,U-unspent-len(noncreating)])
+print(results)
+with (D/'独立快照.csv').open('x',encoding='utf-8-sig',newline='') as f:
+ w=csv.writer(f);w.writerow('批次 后轮阶段 原生查询序号 旧终评分末序 旧清场评分首序 旧清场评分末序 旧行数 总行数 旧账户映射一致 原上界 扣去已撤回未用额度 再扣两次已用非创建'.split());w.writerows(results)
+with (D/'源码索引.json').open('x',encoding='utf8') as f:json.dump(refs,f,indent=2)

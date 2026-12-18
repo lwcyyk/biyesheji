@@ -1,0 +1,109 @@
+from pathlib import Path
+from importlib.util import spec_from_file_location,module_from_spec
+from collections import Counter
+import sys,json,zlib,csv,hashlib
+from compression import zstd
+A=Path('持续研究_凭据决策与证据成本')
+D=next(A.glob('R121_*'))
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def read(p):return json.loads(p.read_bytes())
+def enc(o):return json.dumps(o,sort_keys=True,ensure_ascii=True,separators=(',',':'),allow_nan=False).encode()
+def prior(i,name):
+ p=next(A.glob('R'+str(i)+'_*'))/name
+ assert sha(p)==read(p.parent/'核对清单.json')[name]
+ return read(p)
+refs=prior(120,'对照依据.json')
+outcomes=prior(118,'原件摘要.json')
+def source(p):
+ assert sha(p)==refs[p.as_posix()]
+ spec=spec_from_file_location('archive_check',p)
+ mod=module_from_spec(spec);spec.loader.exec_module(mod)
+ return mod
+def codec(k,b,d=b''):
+ if k=='zlib6':
+  if d:
+   c=zlib.compressobj(6,zdict=d);x=c.compress(b)+c.flush()
+   dec=zlib.decompressobj(zdict=d)
+   raw=dec.decompress(x)+dec.flush()
+   assert dec.eof and not dec.unused_data
+  else:x=zlib.compress(b,6);raw=zlib.decompress(x)
+ else:
+  dic=zstd.ZstdDict(d,is_raw=True) if d else None
+  x=zstd.compress(b,3,zstd_dict=dic)
+  raw=zstd.decompress(x,zstd_dict=dic)
+ assert raw==b
+ return len(x),raw
+class Seen(dict):
+ def __init__(self,row):
+  super().__init__(row);self.look=Counter()
+ def get(self,k,*default):
+  self.look[k]+=1
+  return super().get(k,*default)
+ def __getitem__(self,k):
+  self.look[k]+=1
+  return super().__getitem__(k)
+jobs={}
+for name,h in refs.items():
+ if not name.endswith('/closure_receipt.json'):continue
+ f=Path(name);v=f.with_name('final_visible.json');o=f.with_name('outcome.json')
+ assert sha(f)==h and sha(v)==refs[v.as_posix()] and sha(o)==outcomes[o.as_posix()]
+ tag=next(n for n in f.parts if n.startswith(('M3-','M4-','M6-')))
+ jobs[tag]=(f,v,o)
+results=[];access=[];bytesdata=[]
+for tag,(f,v,o) in sorted(jobs.items()):
+ root=Path(f.parts[0])/('source_frozen' if tag.startswith('M6') else 'source_snapshot')
+ mod=source(root/'scripts/check_reconciliation_receipt.py')
+ b=f.read_bytes();r=json.loads(b);first=read(o)['discovery']['receipt']
+ assert mod.check(first)['status']=='VALID_CONSERVATIVE_UNKNOWN'
+ assert mod.check(r)['status']=='VALID_CONDITIONAL_CLOSED'
+ assert r['target']==first['target'] and r['evidence']['packet']['query']==first['evidence']['packet']['query']
+ assert b==enc(r)
+ packet=r['evidence']['packet'];q=packet['query'];rows=q.get('returned_records',[])
+ if rows:
+  seen=[Seen(x) for x in rows]
+  q['returned_records']=seen
+  assert enc(r)==b
+  for x in seen:x.look.clear()
+  assert mod.check(r)['status']=='VALID_CONDITIONAL_CLOSED'
+  for target in [True,False]:
+   subset=[(x,y) for x,y in zip(rows,seen) if (x['user']==q['target_user'])==target]
+   for key in ('organization','application','user','unit_id'):
+    access.append([tag,'target' if target else 'other',len(subset),key,sum(y.look[key] for x,y in subset),sum(len(enc(x[key])) for x,y in subset),sum(len(enc(x)) for x,y in subset)])
+  q['returned_records']=rows
+  assert hashlib.sha256(enc(packet)).hexdigest()==r['evidence']['packet_ref']
+  others=[x for x in rows if x['user']!=q['target_user']]
+  # Compare JSON string values in other parts by field class, never retain the values.
+  def leaves(x):
+   if isinstance(x,dict):
+    for k,val in x.items():
+     if k!='returned_records':yield from leaves(val)
+   elif isinstance(x,list):
+    for v0 in x:yield from leaves(v0)
+   elif isinstance(x,str):yield x
+  for kind,obj in [('view',read(v)),('outside_rows',r),('discovery_full',first)]:
+   values=set(leaves(obj))
+   if kind=='discovery_full':values.update(value for x in first['evidence']['packet']['query']['returned_records'] for value in x.values())
+   for field in ('organization','application','user','unit_id'):
+    valueset={x[field] for x in others}
+    bytesdata.append([tag,kind,field,len(valueset),len(valueset&values)])
+ opts={'none':[],'view':[v.read_bytes()],'discovery':[enc(first)],'view+discovery':[v.read_bytes(),enc(first)]}
+ if tag in ('M3-02','M4-02'):
+  prev=jobs[tag[:3]+'01'][0].read_bytes()
+  opts.update(previous=[prev],combined=[v.read_bytes(),prev])
+  if rows:opts['prior_rows']=[enc(json.loads(prev)['evidence']['packet']['query']['returned_records'])]
+ for k in ('zlib6','zstd3'):
+  normal,_=codec(k,b)
+  for key,ds in opts.items():
+   size,raw=codec(k,b,b''.join(ds))
+   assert mod.check(json.loads(raw))['status']=='VALID_CONDITIONAL_CLOSED'
+   cost=sum(codec(k,x)[0] for x in ds)
+   add=sum(codec(k,x)[0] for x in ds if x!=v.read_bytes())
+   hot=size+32*len(ds)
+   results.append([tag,k,key,len(b),normal,size,32*len(ds),hot,hot+add,hot+cost,int(raw==b)])
+def write(name,header,rs):
+ with (D/name).open('x',encoding='utf-8-sig',newline='') as f:
+  w=csv.writer(f);w.writerow(header.split());w.writerows(rs)
+write('原件传输.csv','样本 编码 既有材料 原长 无字典压缩 字典正文 新增引用 已有全部 仅有视图 尚无材料 逐字相同',results)
+write('判定取数.csv','样本 类别 行数 键 检查器按键访问次数 字符串值含引号字节 整行合计字节',access)
+write('跨字段重现.csv','样本 比较范围 键 非目标不同值数 已含值数',bytesdata)
+print(len(results),len(access),len(bytesdata),sys.version.split()[0],zlib.ZLIB_RUNTIME_VERSION,zstd.zstd_version)

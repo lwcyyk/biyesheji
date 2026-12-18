@@ -1,0 +1,51 @@
+from pathlib import Path
+import sys,json,copy,hashlib
+D=next(Path('持续研究_凭据决策与证据成本').glob('R117_*'))
+B=Path('凭据管理系统_R116维护版/base')
+for n,h in json.loads((B.parent/'manifest.json').read_bytes()).items():
+ assert hashlib.sha256((B.parent/n).read_bytes()).hexdigest()==h
+sys.path.insert(0,str((B/'core/src').resolve()))
+from auth_lifecycle.online_state.storage import AuthorityStore,state_projection
+# Only the read-set of the transition is populated. No store, connection or service.
+def req(name,acct,phase,op,g,v):
+ return dict(rid=name,origin=dict(account=acct,grant_id=g,caller=g,generation='v1',task=g,audience='local_project'),
+  phase=phase,request={'operation':op},digest='synthetic_'+name,attempt_id='attempt_'+name,release_version=v)
+items=[req('old','alpha','DISPOSED','refresh','first',2),
+ req('retained','alpha','RESULT_AVAILABLE','userinfo','second',6),
+ req('new','alpha','DISPATCHED_UNKNOWN','refresh','third',14),
+ req('other','beta','DISPATCHED_UNKNOWN','refresh','fourth',15)]
+grants={}
+for x in items:
+ g=x['origin']['grant_id']
+ grants[g]=dict(x['origin'],active=g=='second',limit=2,reserved=0,spent=1)
+base=dict(requests={x['rid']:x for x in items},grants=grants,disposals={'old_disposal':dict(rid='old',phase='KNOWN_UNIT_INACTIVE',completed_version=5)})
+def shape(status):
+ s=copy.deepcopy(base)
+ if status!='absent':
+  # 'claim' is a status marker in an in-memory projection test only.
+  s['reconciliation_windows']={'alpha':dict(window_id='prior',target_rid='old',active=status=='pending',opened_version=3,unknown_creators_at_open=['old'],receipt={'claim':status})}
+ return s
+def check(s,rid,window):
+ initial=copy.deepcopy(s)
+ ans=AuthorityStore.begin_reconciliation(None,s,dict(rid=rid,window_id=window),20)
+ w=ans.get('window',{})
+ return dict(status=ans['status'],reason=ans.get('reason'),active=w.get('active'),changed=s!=initial,old_kept=initial.get('reconciliation_windows',{}).get('alpha')==s.get('reconciliation_windows',{}).get('alpha'))
+a,b=shape('absent'),shape('CLOSED')
+assert state_projection(a)==state_projection(b)
+assert set(state_projection(a)['obligations'])=={'new','other'}
+rows={}
+for key,r,w in [('next','new','next_window'),('independent','other','next_window'),('prior','old','prior')]:
+ rows[key]=check(shape('CLOSED'),r,w)
+rows['no_prior']=check(shape('absent'),'new','next_window')
+for op in ['observe','stage']:
+ s=shape('absent')
+ s['requests']['new']['request']['operation']=op
+ rows[op]=check(s,'new','next_window')
+assert rows['no_prior']['active'] and rows['no_prior']['changed']
+assert rows['next']['reason']=='WINDOW_CONFLICT' and not rows['next']['changed']
+assert rows['independent']['active'] and rows['independent']['old_kept']
+assert rows['prior']['active'] is False and not rows['prior']['changed']
+assert all(rows[op]['reason']=='TARGET_NOT_UNKNOWN_REFRESH' for op in ['observe','stage'])
+data=dict(projection_equal=True,projection_keys=sorted(state_projection(a)),cases=rows)
+print(data)
+with (D/'离线判定.json').open('x',encoding='utf8') as f:json.dump(data,f,indent=2)

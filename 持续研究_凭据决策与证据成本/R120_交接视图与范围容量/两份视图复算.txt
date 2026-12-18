@@ -1,0 +1,71 @@
+from pathlib import Path
+from importlib.util import spec_from_file_location,module_from_spec
+import hashlib,json,csv
+A=Path('持续研究_凭据决策与证据成本')
+D=next(A.glob('R120_*'))
+P=next(A.glob('R118_*'))
+read=lambda f:json.loads(f.read_bytes())
+sha=lambda f:hashlib.sha256(f.read_bytes()).hexdigest()
+f=P/'原件摘要.json'
+assert sha(f)==read(P/'核对清单.json')[f.name]
+idx=read(f)
+refs={}
+out=[];groups=[]
+for n,h in idx.items():
+ if not n.endswith('/closure_receipt.json') or not any(k in n for k in ('M4-','M6-')):continue
+ path=Path(n);root=Path(path.parts[0])
+ snap=root/('source_snapshot' if 'M4-' in n else 'source_frozen')
+ case=next(k for k in path.parts if k.startswith(('M4-','M6-')))
+ checker=snap/'scripts/check_reconciliation_receipt.py'
+ vfile=path.with_name('final_visible.json')
+ for p in [checker,path,vfile]:
+  refs[p.as_posix()]=sha(p)
+  assert refs[p.as_posix()]==idx[p.as_posix()]
+ sp=spec_from_file_location('checker',checker)
+ ck=module_from_spec(sp);sp.loader.exec_module(ck)
+ r=read(path);v=read(vfile)
+ assert ck.check(r)['status']=='VALID_CONDITIONAL_CLOSED'
+ pk=r['evidence']['packet'];q=pk['query'];m=pk['model'];c=pk['context'];w=c['window']
+ y=r['target'];account=y['account']
+ assert r['claim']=='CLOSED' and r['remaining_creation_bound']==0 and not r['handler_termination_claimed']
+ assert r['facts']['creation_paused'] and r['facts']['B_preserved_after_disposal'] and r['facts']['future_retry_excluded']
+ assert q['collection_complete'] and q['origin_bound'] and q['actual_sends']==q['observed_distinct_effects']==1
+ G={g['grant_id']:g for g in v['approvals'] if g['account']==account}
+ R=[x for x in v['requests'] if x['origin']['account']==account and x['release_version'] is not None]
+ assert len(G)==q['input_context']['account_grant_count']==2
+ assert all(not g['reserved'] and sum(x['origin']['grant_id']==gid for x in R)==g['spent'] for gid,g in G.items())
+ assert len(set(x['release_version'] for x in R))==len(R)
+ assert not G[y['grant_id']]['active']
+ target,=[x for x in R if x['rid']==y['rid']]
+ assert dict(target['origin'],rid=target['rid'],request_digest=target['digest'],attempt_id=target['attempt_id'])==y
+ assert target['phase']=='DISPOSED' and w['target_rid']==target['rid']
+ start=w['opened_version'];point=q['input_context']['context_version']
+ ds=sorted(d['completed_version'] for d in v['disposals'] if d['rid'] in c['known_A_rids'])
+ assert ds==sorted(c['disposition_versions']) and target['release_version']<start<point<min(ds)
+ inside=[x for x in R if start<x['release_version']<point]
+ late=[x for x in R if max(ds)<x['release_version'] and x['origin']['grant_id']!=y['grant_id'] and x['phase']=='RESULT_AVAILABLE' and G[x['origin']['grant_id']]['active']]
+ assert len(inside)==len(late)==1 and late[0]['release_version']<v['version']
+ assert all(x['phase'] in ['DISPOSED','RESULT_AVAILABLE'] for x in R)
+ K=set(q['known_input_ids']);S=set(q['target_unit_ids']);extra=S-K
+ assert K==set(q['input_context']['known_unit_ids']) and extra=={q['selected_unit_id']}
+ assert len(K)+len(extra)==len(R)-len(inside)-1
+ total=sum(g['limit'] for g in G.values())
+ assert total==q['input_context']['account_budget_total']==20
+ retired=sum(g['limit']-g['spent'] for g in G.values() if not g['active'])
+ live=sum(g['limit']-g['spent'] for g in G.values() if g['active'])
+ U=sum(m['approved_scope_budgets']);assert U==q['record_upper_bound']
+ caps=[U-retired,U-retired-len(inside),U-retired-len(inside)-1,U-retired-len(inside)-1-len(K-S)]
+ assert caps[-1]==U-total+live+len(S)
+ row=[case,v['version'],start,inside[0]['release_version'],point,max(ds),late[0]['release_version'],len(K),len(S),len(K-S),len(extra),live,U,*caps]
+ print(row)
+ out.append(row)
+ groups.append((case,account,m,q))
+assert len(out)==3
+x,y=sorted(groups)[:2]
+assert x[0]=='M4-01' and y[0]=='M4-02' and x[1]!=y[1]
+assert x[3]['authorized_scope_ref']==y[3]['authorized_scope_ref']
+assert all(x[2][k]==y[2][k] for k in ('organization','application_name','client_id','account_id_by_name','approved_scope_budgets'))
+assert x[2]['approved_scope_budgets']==[10]*5
+with (D/'前缀与计量.csv').open('x',encoding='utf-8-sig',newline='') as f:
+ w=csv.writer(f);w.writerow('样本 最后版本 开窗 窗内放行 查询上下文 最后处置 乙后放行 先前已知 目标集合 已知消失 唯一新增 活动未用 原界 退还未用 扣窗内 扣后读 扣已消失'.split());w.writerows(out)
+with (D/'输入摘要.json').open('x',encoding='utf8') as f:json.dump(refs,f,indent=2)

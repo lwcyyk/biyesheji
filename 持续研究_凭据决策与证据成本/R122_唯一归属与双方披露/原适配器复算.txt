@@ -1,0 +1,54 @@
+from pathlib import Path
+from importlib.util import spec_from_file_location,module_from_spec
+import hashlib,json,csv,statistics,time,ast
+A=Path('持续研究_凭据决策与证据成本')
+D=next(A.glob('R122_*'))
+P=next(A.glob('R118_*'))
+read=lambda p:json.loads(p.read_bytes())
+sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+assert sha(P/'原件摘要.json')==read(P/'核对清单.json')['原件摘要.json']
+known=read(P/'原件摘要.json')
+refs={};data=[]
+def pin(p):
+ refs[p.as_posix()]=sha(p)
+ if p.as_posix() in known:assert refs[p.as_posix()]==known[p.as_posix()]
+def load(p):
+ pin(p)
+ sp=spec_from_file_location('frozen',p);m=module_from_spec(sp);sp.loader.exec_module(m);return m
+for name in sorted(known):
+ if not name.endswith('/outcome.json') or not any(x in name for x in ('M4-','M6-')):continue
+ path=Path(name);pin(path);o=read(path)
+ case=next(x for x in path.parts if x.startswith(('M4-','M6-')))
+ root=Path(path.parts[0])/('source_snapshot' if case.startswith('M4-') else 'source_frozen')
+ src=root/'src/auth_lifecycle/online_state'
+ enum=load(src/'enumeration.py');checker=load(root/'scripts/check_reconciliation_receipt.py')
+ pin(src/'native_provider.py');pin(src/'services.py')
+ spec=ast.parse((src/'native_provider.py').read_text('utf8'))
+ f,=[x for x in ast.walk(spec) if isinstance(x,ast.BoolOp) and 'account_grant_count' in ast.unparse(x) and 'account_budget_total' in ast.unparse(x)]
+ assert ast.unparse(f)=="known['account_grant_count'] == 2 and known['account_budget_total'] == 20"
+ for phase in ['empty_candidates','discovery','closure']:
+  if phase not in o:continue
+  rec=o[phase]['receipt'];pk=rec['evidence']['packet'];q=pk['query'];model=pk['model'];c=q['input_context']
+  assert checker.check(rec)['status']==('VALID_CONDITIONAL_CLOSED' if phase=='closure' else 'VALID_CONSERVATIVE_UNKNOWN')
+  rs=[]
+  for row in q['returned_records']:
+   a,sep,b=row['unit_id'].partition('/')
+   assert sep
+   rs.append(dict(row,owner=a,name=b))
+  K=set(c['known_unit_ids']);T=set(q['target_unit_ids'])
+  assert K==set(q['known_input_ids'])
+  args=(rs,q['organization'],q['application'],q['target_user'],model['account_names'],c['known_unit_ids'],q['page_capacity'],q['record_upper_bound'],c['unknown_creators']==[rec['target']['rid']],c['account_grant_count']==2 and c['account_budget_total']==20,q['actual_sends'])
+  z=enum.analyze(*args)
+  assert all(q[k]==v for k,v in z.items())
+  if phase=='closure':assert q==o['discovery']['receipt']['evidence']['packet']['query']
+  timings=[]
+  if phase!='closure':
+   for rep in range(7):
+    t=time.perf_counter_ns()
+    for _ in range(1000):enum.analyze(*args)
+    timings.append(round((time.perf_counter_ns()-t)/1e6,4))
+  data.append([case,phase,len(rs),len(K),len(T),len(T-K),q['actual_sends'],z['origin_bound'],rec['claim'],len(z),statistics.median(timings) if timings else '',json.dumps(timings)])
+print([row[:-1] for row in data])
+with (D/'复算.csv').open('x',encoding='utf-8-sig',newline='') as f:
+ w=csv.writer(f);w.writerow('样本 阶段 返回行 K T 新增 发送 归属 判定 相等字段数 微秒中位数 七组微秒'.split());w.writerows(data)
+with (D/'原件摘要.json').open('x',encoding='utf8') as f:json.dump(refs,f,indent=2)

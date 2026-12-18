@@ -1,0 +1,69 @@
+from pathlib import Path
+import json,hashlib,csv
+D=next(Path('持续研究_凭据决策与证据成本').glob('R119_*'))
+def read(f):return json.loads(f.read_bytes())
+def sha(f):return hashlib.sha256(f.read_bytes()).hexdigest()
+def ref(x):return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
+saved={};summary=[];audit=[]
+for family in ['M4','M6']:
+ m4=family=='M4'
+ root=Path('mainline_native_unidentified_v1' if m4 else 'mainline_native_isolation_v1')
+ manifest=root/('DELIVERY_MANIFEST.json' if m4 else 'EVIDENCE_INDEX.json')
+ idx={r['path']:r['sha256'] for r in read(manifest)['files']}
+ saved[manifest.as_posix()]=sha(manifest)
+ def take(f):
+  assert idx[f.relative_to(root).as_posix()]==sha(f),f
+  saved[f.as_posix()]=sha(f)
+  return read(f)
+ def at(i):
+  return root/'raw/batch01'/('M4-0'+str(i)) if m4 else root/'batch01'/('M6-0'+str(i))/'trusted'
+ old,new=at(1),at(2)
+ final=take(old/'runner/final_visible.json')
+ known={r['rid']:r for r in final['requests']}
+ score=take(old/'scorer/final_native.json')
+ end=take(old/'scorer/cleanup_native.json')
+ clean=take(old/'scorer/cleanup.json')
+ assert all(clean[k] for k in ['account_absent','delete_ok','all_observed_access_rejected'])
+ unit={r['rid']:r['native_unit_ref'] for r in score['native_units']}
+ assert len(unit)==len(set(unit.values()))==2
+ assert unit=={r['rid']:r['native_unit_ref'] for r in end['native_units']}
+ roles={known[k]['origin']['caller']:k for k in unit}
+ assert set(roles)=={'agentA','agentB'}
+ target=roles['agentA'];retained=roles['agentB']
+ assert known[target]['phase']=='DISPOSED'
+ assert known[retained]['phase']=='RESULT_AVAILABLE'
+ prev=take(old/'runner/closure_receipt.json') if m4 else None
+ def key(row):return (row['organization'],row['application'],row['user'],row['unit_id'])
+ def short(row):return ref(row['unit_id'].split('/',1)[1])
+ if prev:
+  assert prev['claim']=='CLOSED' and prev['target']['rid']==target
+  anchor=prev['evidence']['packet']['query']
+  prior={key(r) for r in anchor['returned_records']}
+  prior_target={key(r) for r in anchor['returned_records'] if r['user']==anchor['target_user']}
+  assert len(prior_target)==2 and ref(anchor['selected_unit_id'].split('/',1)[1])==unit[target]
+ late=take(new/'runner/outcome.json')
+ for stage in (['empty_candidates','discovery','closure'] if m4 else ['discovery','closure']):
+  r=late[stage]['receipt'];q=r['evidence']['packet']['query']
+  assert q['collection_complete'] and q['all_returned_rows_authorized'] and q['registered_universe_complete']
+  entries=q['returned_records']
+  assert len(set(map(short,entries)))==len(entries)
+  visible={short(y):y for y in entries}
+  found=set(visible)&set(unit.values())
+  affected=[visible[x] for x in found]
+  same_scope=all(y['organization']==q['organization'] and y['application']==q['application'] for y in affected)
+  separate=all(y['user']!=q['target_user'] for y in affected)
+  if m4:
+   assert anchor['authorized_scope_ref']==q['authorized_scope_ref']
+   overlap=len(prior & set(map(key,entries)))
+   direct=len(prior_target & set(map(key,entries)))
+  else:overlap=direct=None
+  summary.append([family,stage,r['claim'],len(entries),len(q['target_unit_ids']),len(q['candidate_unit_ids']),len(found),unit[target] in found,unit[retained] in found,overlap,direct,same_scope,separate])
+  for role,k in sorted(roles.items()):
+   rr,=[v for v in score['rows'] if v['rid']==k]
+   cr,=[v for v in end['rows'] if v['rid']==k]
+   audit.append([family,stage,role,known[k]['phase'],rr['userinfo_http'],cr['userinfo_http'],unit[k] in found,rr['userinfo_native_sequence'],cr['userinfo_native_sequence']])
+  print(summary[-1])
+for name,header,body in [('范围交集.csv','批次 后任务阶段 判定 总行 后目标行 候选数 前任务匹配行 前甲出现 前乙出现 全键交集 前账户全键交集 组织应用相同 与新目标账户不同',summary),('角色观测.csv','批次 后任务阶段 前任务角色 权威阶段 保留期HTTP 清场HTTP 后续集合可见 保留期序号 清场序号',audit)]:
+ with (D/name).open('x',encoding='utf-8-sig',newline='') as f:
+  w=csv.writer(f);w.writerow(header.split());w.writerows(body)
+with (D/'原件索引.json').open('x',encoding='utf8') as f:json.dump(saved,f,indent=2)

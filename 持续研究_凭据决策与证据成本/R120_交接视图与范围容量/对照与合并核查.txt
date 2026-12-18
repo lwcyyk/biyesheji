@@ -1,0 +1,63 @@
+from pathlib import Path
+import json,hashlib,csv
+from importlib.util import spec_from_file_location,module_from_spec
+A=Path('持续研究_凭据决策与证据成本')
+D=next(A.glob('R120_*'))
+P=next(A.glob('R118_*'))
+read=lambda f:json.loads(f.read_bytes())
+sha=lambda f:hashlib.sha256(f.read_bytes()).hexdigest()
+refs=read(P/'原件摘要.json')
+pinned={};data=[];groups={}
+for n,h in refs.items():
+ if not n.endswith('/closure_receipt.json'):continue
+ p=Path(n);v=p.with_name('final_visible.json')
+ case=next(i for i in p.parts if i.startswith(('M3-','M4-','M6-')))
+ snap=Path(p.parts[0])/('source_frozen' if case.startswith('M6') else 'source_snapshot')
+ ck=snap/'scripts/check_reconciliation_receipt.py'
+ src=snap/'src/auth_lifecycle/online_state/storage.py'
+ for f in (p,v,ck):
+  assert sha(f)==refs[f.as_posix()]
+  pinned[f.as_posix()]=sha(f)
+ pinned[src.as_posix()]=sha(src)
+ txt=src.read_text('utf8')
+ assert 'b["release_version"] > last_disposal' in txt and 'window["active"] = False' in txt
+ assert 'RECONCILIATION_CREATION_PAUSED' in txt
+ spec=spec_from_file_location('check',ck);mod=module_from_spec(spec);spec.loader.exec_module(mod)
+ r=read(p);x=read(v)
+ assert mod.check(r)['status']=='VALID_CONDITIONAL_CLOSED'
+ y=r['target'];payload=r['evidence']['packet'];c=payload['context'];w=c['window'];q=payload['query']
+ grants=[g for g in x['approvals'] if g['account']==y['account']]
+ reqs=[z for z in x['requests'] if z['origin']['account']==y['account']]
+ assert len(grants)==2 and len(reqs)==5 and all(z['release_version'] for z in reqs)
+ assert all(g['limit']==10 and g['reserved']==0 and g['spent']==sum(z['origin']['grant_id']==g['grant_id'] for z in reqs) for g in grants)
+ target,=[z for z in reqs if z['rid']==y['rid']]
+ assert dict(target['origin'],request_digest=target['digest'],rid=target['rid'],attempt_id=target['attempt_id'])==y
+ assert r['facts']['B_preserved_after_disposal'] and w['active'] and w['target_rid']==y['rid']
+ actor,=[g for g in grants if g['active']]
+ assert actor['grant_id']!=y['grant_id']
+ end=max(c['disposition_versions'])
+ assert sorted(c['disposition_versions'])==sorted(d['completed_version'] for d in x['disposals'] if d['rid'] in c['known_A_rids'])
+ inside=[z for z in reqs if w['opened_version']<z['release_version']<end]
+ later=[z for z in reqs if z['release_version']>end and z['origin']['grant_id']==actor['grant_id'] and z['phase']=='RESULT_AVAILABLE']
+ assert len(inside)==len(later)==1 and inside[0]['rid']!=later[0]['rid']
+ noncreate=len(inside)+1
+ left=actor['limit']-actor['spent']
+ upper=len(reqs)-noncreate+left
+ assert upper==10
+ scope=q.get('collection_complete',False)
+ if scope:
+  assert len(q['known_input_ids'])==2 and len(q['target_unit_ids'])==2 and len(q['candidate_unit_ids'])==1
+  assert q['actual_sends']==1 and q['observed_distinct_effects']==1 and q['origin_bound']
+  assert len(set(q['known_input_ids']) | set(q['target_unit_ids']))==len(reqs)-noncreate
+  groups[case]=(payload['model'],y['account'],q['authorized_scope_ref'],len(q['target_unit_ids'])+left)
+ data.append([case,w['opened_version'],inside[0]['release_version'],end,later[0]['release_version'],len(reqs),noncreate,left,upper,scope,groups[case][-1] if scope else ''])
+m=groups['M4-01'];n=groups['M4-02']
+assert m[1]!=n[1] and m[2]==n[2] and m[0]['account_id_by_name']==n[0]['account_id_by_name']
+ids=m[0]['account_id_by_name']
+assert len(set(ids.values()))==len(ids)==3 and {m[1],n[1]}<set(ids.values())
+assert m[0]['approved_scope_budgets']==n[0]['approved_scope_budgets']==[10]*5
+print('M4 conditional aggregate',m[3]+n[3]+10)
+print(data)
+with (D/'两种取证.csv').open('x',encoding='utf-8-sig',newline='') as f:
+ w=csv.writer(f);w.writerow('样本 开窗 窗内 最后处置 乙保留 已放行 非创建至少 活动余量 单账户粗界 完整枚举 单账户快照界'.split());w.writerows(data)
+with (D/'对照依据.json').open('x',encoding='utf8') as f:json.dump(pinned,f,indent=2)

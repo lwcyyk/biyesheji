@@ -1,0 +1,55 @@
+from pathlib import Path
+import sys,copy,json,csv,hashlib
+D=next(Path('持续研究_凭据决策与证据成本').glob('R115_*'))
+B=Path('凭据管理系统_R104维护版/base')
+sys.path.insert(0,str((B/'ab3').resolve()))
+sys.dont_write_bytecode=True
+from independent import exact,Checker
+from auth_lifecycle.a import compiler,audit,runtime,joint_reference,evidence
+from auth_lifecycle.schema import prepare
+def read(f):return json.loads(f.read_bytes())
+for n,h in read(B.parent/'manifest.json').items():
+ assert hashlib.sha256((B.parent/n).read_bytes()).hexdigest()==h
+P=B/'evidence/paired'
+F=sorted(P.glob('n2-q*-h*-effect1.json'))
+assert len(F)==6
+jobs=[(f,None,None,1) for f in F]+[(F[-1],6,5,1),(F[-1],8,7,3)]
+with (D/'判定.jsonl').open('x',encoding='utf8') as out:
+ for f,q,h,reads in jobs[:6]:
+  orig=read(f)
+  for case in ['stable','reread','changing','ready']+(['last'] if reads==3 else []):
+   s=copy.deepcopy(orig)
+   if q:s['budget']['requests']=q;s['horizon']=h
+   worlds={'xok':s['worlds']['m0n0'],'yok':s['worlds']['m1n0']}
+   o=copy.deepcopy(worlds['xok']);o['revocations']['x']['coverage']='refresh_only'
+   s['worlds']=dict(origin=o,**worlds)
+   s['initial']=sorted(worlds) if case=='ready' else ['origin']
+   z=s['probes']['z_native'];a=s['probes']['a_scope']
+   def edge(obs,w,session=False):
+    return dict(observation=obs,to_world=w,sessions=['verification'] if session else [],withdraw=[])
+   for k in [z,a]:k['outcomes']={}
+   for w in s['worlds']:
+    z['outcomes'][w]=[[edge('ack_'+v,t,True) for v in worlds for t in worlds if v==t or case!='stable']]
+    a['outcomes'][w]=[]
+    for idx in range(reads):
+     drift=case=='changing' or (case=='last' and idx<reads-1)
+     targets=list(worlds) if drift and w!='origin' else [w]
+     a['outcomes'][w].append([edge('read_'+w,t) for t in targets])
+   c=compiler.compile_model(s,node_limit=50000)
+   assert c.status=='COMPILED',c.status
+   b=c.bundle
+   assert audit.check_compilation(b)['verdict']=='ACCEPTED'
+   root=prepare(b['l0'])[1]
+   j=joint_reference.solve(b,use_probes=True,node_limit=150000)
+   t=exact(b,scope='joint')
+   row=dict(file=f.name,q=s['budget']['requests'],h=s['horizon'],reads=reads,case=case,digest=b['source_digest'],reference=j.status,ab=t['status'],cost=j.worst_requests,traces=[])
+   if j.status=='FEASIBLE':
+    result=runtime.evaluate(b,j)
+    assert result['status']=='COMPLETED' and result['policy_check']=='ACCEPTED' and not result['unresolved_obligations'] and result['C_Q']==j.worst_requests
+    replay=Checker(b).replay(t['policy'],root,scope='joint')
+    assert replay[0]=='VALID' and replay[2]==j.worst_requests
+    for tr in result['traces']:
+     row['traces'].append(dict(initial=tr['initial_world'],steps=[(u['action'],u['observation']) for u in tr['history'][1:]],selection=tr['configuration'],requests=tr['requests'],pending=tr['unresolved_obligations']))
+   print(json.dumps(row),file=out,flush=True)
+   print(row['q'],row['h'],case,j.status,t['status'],row['cost'],len(row['traces']),flush=True)
+   assert j.status in ['FEASIBLE','IMPOSSIBLE'] and t['status']==('FEASIBLE' if j.status=='FEASIBLE' else 'IMPOSSIBLE_IN_MODEL') and t['value']==j.worst_requests

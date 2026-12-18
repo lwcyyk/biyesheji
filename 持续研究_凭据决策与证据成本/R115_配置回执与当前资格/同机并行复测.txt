@@ -1,0 +1,73 @@
+from pathlib import Path
+import sys,os,time,threading,tempfile,json,hashlib,secrets,concurrent.futures
+D=next(Path('持续研究_凭据决策与证据成本').glob('R115_*')).resolve()
+B=Path('凭据管理系统_R104维护版/base').resolve()
+for n,h in json.loads((B.parent/'manifest.json').read_bytes()).items():
+ assert hashlib.sha256((B.parent/n).read_bytes()).hexdigest()==h
+os.chdir(B);sys.path.insert(0,str(B))
+import maintenance as system,joint,existing_models
+clock=time.monotonic_ns
+with tempfile.TemporaryDirectory(prefix='R115-local-') as td,(D/'运行三.jsonl').open('x',encoding='utf8') as out:
+ m=system.Manager(Path(td)/'profile')
+ gate=threading.RLock()
+ def emit(stage,**kw):
+  print(json.dumps(dict(stage=stage,**kw)),file=out,flush=True)
+  print(stage,kw,flush=True)
+ try:
+  pw=secrets.token_urlsafe(24)
+  m.api(dict(action='create',password=pw))
+  def body(action,key=None,**kw):
+   return dict(action=action,id=key or i,version=len(m.data['history']),session=m.session,**kw)
+  def act(*args,**kw):return m.api(body(*args,**kw))
+  def item():return next(x for x in m.state()['items'] if x['id']==i)
+  ids=[]
+  for name in ['primary','secondary']:
+   i=act('add',key='initial',name=name,kind='密码',site='example.test',account=name,secret=secrets.token_urlsafe(24))['focus']
+   act('send');act('adopt');ids.append(i)
+  i,other=ids
+  act('grant',role='A',budget=4)
+  act('execute',role='A',op='stage')
+  act('grant',role='B',budget=2)
+  act('revoke',role='A')
+  def job():
+   def monitor(frame,event,value):
+    if frame.f_code==existing_models.diagnostic.__code__:
+     if event=='call':
+      obs.update(start=clock());entered.set()
+     if event=='return':
+      obs.update(end=clock(),committed=isinstance(value,dict) and value.get('status')=='COMMITTED',match=isinstance(value,dict) and value.get('owner_match') is True)
+   sys.setprofile(monitor)
+   try:
+    joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),gate,m.expire_roles,system.head)
+    return 'accepted'
+   except ValueError as e:
+    if '核验期间记录改变' in str(e):return 'history_changed'
+    raise
+   finally:sys.setprofile(None)
+  for tag in ['read','other','withdraw','renew']:
+   if tag=='renew':act('grant',role='B',budget=2)
+   obs={};entered=threading.Event()
+   with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+    fut=pool.submit(job)
+    if not entered.wait(10):raise RuntimeError(fut.result())
+    with gate:
+     x=m.data['items'][i]
+     before=m.lab.view();s=joint.digest(joint.context(m,x,before));rev=len(m.data['history'])
+     if tag=='other':act('project',key=other,mode='separate')
+     elif tag=='withdraw':act('revoke',role='B')
+     else:act('state')
+     after=m.lab.view();end=clock()
+     delta=len(m.data['history'])-rev
+     same=s==joint.digest(joint.context(m,x,after))
+    verdict=fut.result()
+   emit(tag,committed=obs['committed'],matched=obs['match'],inside=obs['start']<end<obs['end'],diagnostic_ms=round((obs['end']-obs['start'])/1e6,2),history_delta=delta,same_view=before==after,same_context=same,decision=verdict,current=item()['jointCurrent'] if item()['joint'] else False,active=item()['assign']['B']['active'],spent=item()['assign']['B']['spent'])
+   assert obs['start']<end<obs['end'] and obs['committed'] and obs['match']
+   assert (verdict=='accepted')==(tag in ('read','renew'))
+  assert item()['jointCurrent']
+  act('transfer',confirm=True,ref=item()['joint']['id'])
+  act('execute',role='B',op='publish');act('execute',role='B',op='consume')
+  for stage in ['terminal','reopen']:
+   if stage=='reopen':act('lock');m.api(dict(action='open',password=pw))
+   x=item();j=x['joint'];p=j['publication'];c=j['consumption']
+   emit(stage,state=j['state'],exact=x['pub']==2 and x['head']==x['applied']==system.head(m.repo,i)==p['commit']==c['commit'] and p['actor']==c['actor']=='智能体乙',spent=x['assign']['B']['spent'],verified=bool(joint.vault_readback(m)),auth=j['execution_authorized'],source=j['provider_origin'])
+ finally:m.lock();m.guard.stream.close()
