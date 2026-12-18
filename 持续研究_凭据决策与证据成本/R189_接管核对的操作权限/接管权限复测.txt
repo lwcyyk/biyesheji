@@ -1,0 +1,106 @@
+from pathlib import Path
+import hashlib
+import json
+
+research=Path('持续研究_凭据决策与证据成本')
+previous=next(research.glob('R187_*'))
+dest=next(research.glob('R189_*')).resolve()
+source_file=previous/'提供方冷启复算.txt'
+assert hashlib.sha256(source_file.read_bytes()).hexdigest()==json.loads((previous/'核对清单.json').read_bytes())[source_file.name]
+scope={}
+exec(source_file.read_text('utf-8').split('\nscope={}',1)[0],scope)
+source=scope['source']
+source=source.replace('def fixture(temp, durable, detach, relocate):','def fixture(temp, policy):\n    durable=True;detach=False;relocate=False',1)
+source=source.replace('    restored_provider=None','    restored_provider=None; successor=None',1)
+anchor="""            for role in ('controller','authority'):
+                write_json(lab.root / "secure" / (role + ".json"), config)"""
+# Actual loop has case-root rather than lab.root.
+assert "            lab.start('authority')" in source
+source=source.replace("            lab.start('authority')","""            import secrets,shutil
+            lookup_token=secrets.token_urlsafe(32)
+            authority_token=secrets.token_urlsafe(32)
+            pc=json.loads((root/'secure/provider.json').read_text())
+            pc['identities']['lookup_successor']=lookup_token
+            pc['permissions']['lookup_successor']=['lookup']
+            write_json(root/'secure/provider.json',pc)
+            if policy!='provider':
+                cfg=lab.configs['authority']
+                cfg['identities']['recovery_successor']=authority_token
+                cfg['permissions']['recovery_successor']=['record','recover']
+                if policy in ('close','context'):
+                    cfg['permissions']['recovery_successor'].append('reconciliation_context')
+                if policy=='close':
+                    cfg['permissions']['recovery_successor'].append('save_reconciliation')
+                write_json(root/'secure/authority.json',cfg)
+            lab.start('authority')""",1)
+point=source.index('            boot=lab.start(\'controller\')')
+end=source.index("        finally:",point)
+source=source[:point]+"""            separate=path/'successor_controller'
+            for d in ('secure','cache','controller','control'):
+                (separate/d).mkdir(parents=True)
+            config=json.loads((root/'secure/controller.json').read_text())
+            for k in ('certificate','tls_key'):
+                p1=Path(config[k])
+                dest1=separate/'secure'/p1.name
+                if not dest1.exists():shutil.copyfile(p1,dest1)
+                config[k]=str(dest1)
+            config['provider_token']=lookup_token
+            if policy!='provider':config['authority_token']=authority_token
+            write_json(separate/'secure/controller.json',config)
+            placed=list((separate/'secure').iterdir())
+            assert len(placed)==3 and not (separate/'provider').exists()
+            successor=subprocess.Popen([sys.executable,'-B','-m','auth_lifecycle.online_state.cli','serve',
+                '--root',str(separate),'--role','controller'],env=env,stdout=stream,stderr=stream,
+                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            ready=separate/'control/controller_ready.json'
+            for _ in range(500):
+                if successor.poll() is not None:raise RuntimeError('fixture successor exited')
+                if ready.exists() and json.loads(ready.read_text())['pid']==successor.pid:break
+                time.sleep(.02)
+            else:raise TimeoutError('fixture successor not ready')
+            status=check(user.call('status',{}),'RECOVERED')
+            restored=check(user.call('deliver',{'rid':'C_after'}),'RESULT_AVAILABLE')
+            assert 'material' not in restored
+            ready=check(user.call('status',{}),'RECOVERED')
+            finish=reconcile('finish','C_after')
+            assert finish['status']==('REJECTED' if policy in ('record','context') else 'CLOSED')
+            if policy in ('provider','close'):
+                assert old.CHECKER.check(finish['receipt'])['status']=='VALID_CONDITIONAL_CLOSED'
+            before=check(user.call('status',{}),'RECOVERED')
+            close_delta=before['version']-ready['version']
+            assert close_delta==dict(provider=2,close=2,context=1,record=0)[policy]
+            answer=use('C','C_new','userinfo','C0')
+            after=check(user.call('status',{}),'RECOVERED')
+            assert ledger(root)==counts and counts['userinfo']==4 and not marker.exists()
+            def charged(v):
+                return next(g['spent'] for g in v['approvals'] if g['task']=='C')
+            delta=charged(after)-charged(before)
+            if policy=='provider':
+                assert answer['status']=='UNKNOWN' and delta==1 and 'C_new' in after['obligations']
+            else:
+                assert answer['status']=='REJECTED' and delta==0 and 'C_new' not in after['obligations']
+            events=list(map(json.loads,(root/'provider'/'transport.jsonl').read_bytes().splitlines()))
+            scoped=[r for r in events if r['identity']=='lookup_successor']
+            seen=[(r['operation'],r['status']) for r in scoped]
+            assert seen==([('lookup','PROVIDER_RESULT'),('denied','REJECTED')] if policy=='provider'
+                          else [('lookup','PROVIDER_RESULT')]),seen
+            caller_log=list(map(json.loads,(separate/'controller'/'events.jsonl').read_bytes().splitlines()))
+            assert sum(r.get('operation')=='perform' and r.get('status')=='REJECTED'
+                       for r in caller_log)==int(policy=='provider')
+            assert ('A1'in after['obligations'])==(policy in ('record','context'))
+            return [policy,len(placed),sum(p.stat().st_size for p in placed),status['version'],restored['status'],
+                    finish['status'],close_delta,answer['status'],delta,int('C_new'in after['obligations']),
+                    int('A1'in after['obligations']),counts['userinfo'],len(scoped),len(status['approvals']),len(status['requests'])]
+"""+source[end:]
+source=source.replace("            if lab:lab.close()","            if successor is not None:\n                if successor.poll() is None:successor.kill()\n                successor.wait(timeout=8)\n            if lab:lab.close()",1)
+ns={}
+exec(compile(source,'R189-recovery-permissions','exec'),ns)
+rows=[]
+for policy in ('provider','close','context','record'):
+    with ns['tempfile'].TemporaryDirectory(prefix='r189-local-scope-') as tmp:
+        rows.append(ns['fixture'](tmp,policy))
+with (dest/'接管权限与扣费.csv').open('w',encoding='utf-8-sig',newline='') as f:
+    w=ns['csv'].writer(f)
+    w.writerow('权限情形 放置文件 放置字节 初始恢复版 核对 关窗 关窗请求版本增量 新读回结果 新扣费 新请求待办 甲待办 原模拟资源调用 接手提供方调用 恢复批准数 恢复请求数'.split())
+    w.writerows(rows)
+print(rows)

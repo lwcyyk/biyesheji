@@ -1,0 +1,83 @@
+from pathlib import Path
+import sys,hashlib,json,copy,csv
+a=Path('持续研究_凭据决策与证据成本')
+d=next(a.glob('R166_*'))
+p=next(a.glob('R165_*/撤回前后投影.txt'))
+assert hashlib.sha256(p.read_bytes()).hexdigest()==json.loads((p.parent/'核对清单.json').read_bytes())[p.name]
+s=p.read_text('utf8')
+exec(s[:s.index('result=[];post=')])
+tests=Path('auth-lifecycle/tests')
+sys.path.insert(0,str(tests.resolve()))
+from test_dsat_authority_read import ReaderSpy
+from test_dsat_authority_read_host import SyntheticReader,hostmod
+from auth_lifecycle.online_state.dsat_authority_read import ReadScope,TrustedReadContext,read_dsat_authority_snapshot
+from auth_lifecycle.online_state.protocol import canonical,digest
+meta=json.loads((tests/'fixtures/dsat_authority_read/METADATA.json').read_bytes())['host_context']
+scopes={k:ReadScope('alpha','fixture',v,v,('v1',)) for k,v in [('甲',('first',)),('乙',('second',)),('合并',('first','second'))]}
+for g in base_state['grants'].values():
+ g.update(handle='fixture_'+g['grant_id'],operations=['issue','refresh','userinfo'])
+for raw in base_state['requests'].values():
+ origin=raw['origin'];gid=origin['grant_id'];op=raw['request']['operation']
+ raw['request'].update({k:origin[k] for k in ['account','task','audience','generation']},handle='fixture_'+gid,rid=raw['rid'],payload={} if op=='issue' else {'source_rid':gid+'_initial'})
+ raw['digest']=digest(dict(caller=origin['caller'],request=raw['request']))
+for x in base_state['disposals'].values():x['origin']=base_state['requests'][x['rid']]['origin']
+rows=[];hostrows=[];stable={};deep={}
+for label in ['UNKNOWN','CLOSED']:
+ state=copy.deepcopy(base_state)
+ state['reconciliation_windows']={'alpha':dict(window_id='window',target_rid='target',active=label=='UNKNOWN',opened_version=12,unknown_creators_at_open=['target'],receipt=dict(claim=label))}
+ for step in (0,1):
+  if step:assert AuthorityStore.revoke(None,state,dict(grant_id='second',revoke_op='withdraw_second'),31)['status']=='LOCAL_REVOKE_COMMITTED'
+  revision=30+step
+  reader=ReaderSpy(state,version=revision)
+  ctx=TrustedReadContext.from_host(reader,scopes['合并'],**meta)
+  hostreader=SyntheticReader(state,revision,dict(codec_key='synthetic',exception='fixture'),[])
+  policy=hostmod.HostReadPolicy('clock:test',lambda:1)
+  info=dict(principal_ref='principal:test',actor='manager',transport_ref='transport:test',expires_ns=1000000)
+  caller=policy.bind_authenticated_caller(**info)
+  host=hostmod.AuthorityReadHost(hostreader,policy,producer_ref='producer:test',locator_ref='authority:test',epoch_ref='clock:test')
+  before=canonical(state)
+  for role,scope in scopes.items():
+   obj=read_dsat_authority_snapshot(reader,scope,ctx)
+   q=obj.to_dict()
+   assert q['status']=='STAGING_READY_WITH_GAPS',q['status']
+   assert q['authority_revision']==revision and q['costs']['source_reads']==1
+   assert not q['global_complete'] and not q['current_native_eligible']
+   claims=[x['legacy_receipt_summary']['claim'] for x in q['windows']]
+   assert claims==([] if role=='乙' else [label])
+   assert ('target' in q['legacy_obligations'])==(role!='乙' and label=='UNKNOWN')
+   act=[int(g['active']) for g in q['grants'] if g['origin']['grant_id']=='second']
+   assert act==([] if role=='甲' else [1-step])
+   core={k:v for k,v in q.items() if k not in ('costs','read_clock','snapshot_digest')}
+   deep[label,step,role]=core
+   rows.append([label,step,role,len(q['grants']),len(q['requests']),len(q['disposals']),len(q['windows']),','.join(claims),*([act[0]] if act else ['']),len(q['legacy_obligations']),len(q['conservative_O_view']),len(canonical(core)),len(obj.to_json())])
+   if role=='合并':
+    count=hostreader.reads
+    try:host.issue_permit(caller,scope)
+    except hostmod.HostReadError as err:assert err.code=='READ_SCOPE_DENIED'
+    else:raise AssertionError('expected singleton')
+    assert hostreader.reads==count
+    continue
+   policy.allow(**info,scope=scope,grant_ref=scope.callers[0],scope_ref='scope:'+scope.callers[0])
+   signatures=[];lens=[]
+   for trial in range(2):
+    permit=host.issue_permit(caller,scope)
+    reply=host.read_summary(host.request_for(permit),caller,permit)
+    u=reply.to_dict()
+    assert u['status']=='STAGING_READY_WITH_GAPS',u['status']
+    assert u['authority_revision']==revision and u['audit']['source_read_count']==1
+    assert not {'grants','windows','legacy_obligations','requests','conservative_O_view'}&u.keys()
+    assert u['audit']['bound_request_count']==len(q['requests'])
+    signatures.append(u['snapshot_digest']);lens.append(len(reply.to_json()))
+    for k in ['observed_at','snapshot_digest','execution_ref']:u.pop(k)
+    u['audit'].pop('elapsed_ns')
+    if trial==0:stable[label,step,role]=u
+    else:assert u==stable[label,step,role]
+   hostrows.append([label,step,role,u['audit']['bound_request_count'],u['authority_revision'],u['source_binding_status'],int(signatures[0]!=signatures[1]),len(canonical(u)),*lens])
+  assert reader.calls==3 and hostreader.reads==4 and before==canonical(state)
+for step in (0,1):
+ assert deep['CLOSED',step,'乙']==deep['UNKNOWN',step,'乙']
+ for role in ('甲','乙'):assert stable['CLOSED',step,role]==stable['UNKNOWN',step,role]
+for file,cols,rs in [('底层读取.csv','给定历史 已撤乙 范围 批准 请求 处置 窗口 摘要 乙活动 旧待办 保守项 固定字段字节 总字节',rows),('主机摘要.csv','给定历史 已撤乙 范围 绑定请求 版本 绑定状态 同状态复读摘要改变 固定字段字节 首次字节 二次字节',hostrows)]:
+ with (d/file).open('w',encoding='utf-8-sig',newline='') as f:
+  w=csv.writer(f);w.writerow(cols.split());w.writerows(rs)
+print(len(rows),len(hostrows))

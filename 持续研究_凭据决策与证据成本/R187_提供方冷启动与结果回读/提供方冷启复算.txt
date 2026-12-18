@@ -1,0 +1,138 @@
+from pathlib import Path
+import hashlib
+import json
+
+a=Path('持续研究_凭据决策与证据成本')
+dest=next(a.glob('R187_*')).resolve()
+old=next(a.glob('R186_*'))
+manifest=json.loads((old/'核对清单.json').read_bytes())
+def checked(name):
+    file=old/name
+    assert hashlib.sha256(file.read_bytes()).hexdigest()==manifest[name]
+    return file.read_text('utf-8')
+checked('控制器进程复测.txt')
+ns={}
+exec(checked('备用结果未登记复测.txt').split('\nscope={}',1)[0],ns)
+source=ns['source']
+source=source.replace('def fixture(temp, durable):','def fixture(temp, durable, detach, relocate):',1)
+source=source.replace("    lab=None\n","    lab=None\n    restored_provider=None\n",1)
+anchor="""            counts=ledger(root)
+            boot=lab.start('controller')"""
+assert source.count(anchor)==1
+source=source.replace(anchor,"""            counts=ledger(root)
+            original_provider_pid=child.pid
+            child.kill()
+            child.wait(timeout=8)
+            inbox=root/'provider'/'native_inbox.jsonl'
+            assert inbox.exists()==durable
+            retained=inbox.with_name('fixture_detached.jsonl')
+            if detach:
+                assert inbox.is_file() and not retained.exists()
+                inbox.rename(retained)
+            host=root
+            copied=[]
+            if relocate:
+                assert durable and not detach
+                import shutil
+                host=path/'second_provider'
+                for folder in ('secure','control','provider'):
+                    (host/folder).mkdir(parents=True,exist_ok=True)
+                conf=json.loads((root/'secure/provider.json').read_text())
+                for k in ('certificate','tls_key'):
+                    src=Path(conf[k])
+                    target=host/'secure'/src.name
+                    if not target.exists():
+                        shutil.copyfile(src,target)
+                        copied.append(target)
+                    conf[k]=str(target)
+                cold_profile=json.loads((root/'secure/native_profile.json').read_text())
+                cold_profile['batch']=str(host)
+                conf['native_profile']=str(host/'secure/native_profile.json')
+                write_json(host/'secure/provider.json',conf)
+                write_json(host/'secure/native_profile.json',cold_profile)
+                copied.extend([host/'secure/provider.json',host/'secure/native_profile.json'])
+                for f in ['secure/provider.key','provider/native_inbox.jsonl',
+                          'BUDGET_AND_AUTHORIZATION.json','secure/http.key']:
+                    shutil.copyfile(root/f,host/f)
+                    assert (root/f).read_bytes()==(host/f).read_bytes()
+                    copied.append(host/f)
+                assert not (host/'authority').exists() and not (host/'native_budget.db').exists()
+            marker=host/'control'/'cold_native_send_attempted'
+            def cold_start():
+                code='\\n'.join([
+                    'import sys',
+                    'from pathlib import Path',
+                    'from auth_lifecycle.online_state.native_http import NativeHTTP',
+                    'from auth_lifecycle.online_state.services import serve',
+                    'def guard(*args,**kwargs):',
+                    '    (Path(sys.argv[1])/"control"/"cold_native_send_attempted").touch()',
+                    '    raise AssertionError("COLD_REMOTE_CALL_DISABLED")',
+                    'NativeHTTP.call=guard',
+                    'serve("provider",Path(sys.argv[1]))'])
+                ready=host/'control'/'provider_ready.json'
+                ready.unlink(missing_ok=True)
+                proc=subprocess.Popen([sys.executable,'-B','-c',code,str(host)],env=env,stdout=stream,stderr=stream,
+                    creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                try:
+                    if host==root:
+                        assert wait_ready(proc,path)==root
+                    else:
+                        for _ in range(500):
+                            if proc.poll() is not None:
+                                raise RuntimeError('separate provider exited')
+                            if ready.exists() and json.loads(ready.read_text())['pid']==proc.pid:break
+                            time.sleep(.025)
+                        else:raise TimeoutError('separate provider not ready')
+                    assert proc.pid!=original_provider_pid
+                except BaseException:
+                    if proc.poll() is None:proc.kill()
+                    proc.wait(timeout=8)
+                    raise
+                return proc
+            restored_provider=cold_start()
+            boot=lab.start('controller')""",1)
+first=source.index("            restored=user.call('deliver'")
+last=source.index("        finally:",first)
+source=source[:first]+"""            restored=user.call('deliver',{'rid':'C_after'})
+            expected=durable and not detach
+            check(restored,'RESULT_AVAILABLE' if expected else 'UNKNOWN')
+            phase=check(user.call('status',{}),'RECOVERED')
+            phase1,=[q['phase'] for q in phase['requests'] if q['rid']=='C_after']
+            finish=check(reconcile('finish','C_after'),'CLOSED' if expected else 'UNKNOWN')
+            first_finish=finish['status']
+            assert ledger(root)==counts and counts['userinfo']==4 and not marker.exists()
+            reattached='NA'
+            if detach:
+                restored_provider.kill()
+                restored_provider.wait(timeout=8)
+                assert retained.exists() and not inbox.exists()
+                retained.rename(inbox)
+                restored_provider=cold_start()
+                check(user.call('deliver',{'rid':'C_after'}),'RESULT_AVAILABLE')
+                finish=check(reconcile('finish','C_after'),'CLOSED')
+                reattached=finish['status']
+            final=check(user.call('status',{}),'RECOVERED')
+            q,=[r for r in final['requests'] if r['rid']=='C_after']
+            assert q['attempt_id']==req['attempt_id'] and q['release_version']==req['release_version']
+            assert ('A1' in final['obligations'])==(not (expected or detach))
+            if finish['status']=='CLOSED':
+                assert old.CHECKER.check(finish['receipt'])['status']=='VALID_CONDITIONAL_CLOSED'
+            assert ledger(root)==counts and not marker.exists()
+            return [int(durable),int(detach),int(relocate),int(child.poll() is not None),int(restored_provider.pid!=original_provider_pid),
+                status['version'],restored['status'],phase1,first_finish,reattached,final['version'],
+                counts['userinfo'],len(final['obligations']),int(ledger(root)==counts),
+                len(copied),sum(f.stat().st_size for f in copied),
+                (host/'provider/native_inbox.jsonl').stat().st_size if durable else 0]
+"""+source[last:]
+source=source.replace("            if lab:lab.close()","            if lab:lab.close()\n            if restored_provider is not None:\n                if restored_provider.poll() is None:restored_provider.kill()\n                restored_provider.wait(timeout=8)",1)
+scope={}
+exec(compile(source,'R187-provider-cold-test','exec'),scope)
+rows=[]
+for durable,detach,relocate in [(False,False,False),(True,False,False),(True,True,False),(True,False,True)]:
+    with scope['tempfile'].TemporaryDirectory(prefix='r187-provider-fixture-') as temp:
+        rows.append(scope['fixture'](temp,durable,detach,relocate))
+with (dest/'提供方重启对照.csv').open('w',encoding='utf-8-sig',newline='') as f:
+    w=scope['csv'].writer(f)
+    w.writerow('持久收件箱 暂不可达 使用独立目录 旧提供方终止 已换提供方进程 恢复版 首次核对 首次核对后阶段 首次关窗 恢复收件箱后关窗 末版 原有模拟资源调用 末待办 无新增服务调用 放置文件数 放置字节 收件箱字节'.split())
+    w.writerows(rows)
+print(rows)

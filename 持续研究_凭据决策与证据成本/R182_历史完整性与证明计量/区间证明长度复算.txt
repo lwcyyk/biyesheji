@@ -1,0 +1,79 @@
+from pathlib import Path
+import csv
+import hashlib
+import json
+import zlib
+
+research=Path('持续研究_凭据决策与证据成本')
+output=next(research.glob('R182_*'))
+archive=next(research.glob('R163_*'))
+loader=archive/'归档读取.txt'
+assert hashlib.sha256(loader.read_bytes()).hexdigest()==json.loads((archive/'核对清单.json').read_bytes())[loader.name]
+exec(loader.read_text('utf-8').replace("json.loads(proj)['state']", "json.loads(proj)"))
+def enc(item):
+    return json.dumps(item,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()
+def tree(start, end, shape):
+    if end-start==1:
+        return [(start,end)]
+    span=end-start
+    k=span//2 if shape=='pad' else 1<<((span-1).bit_length()-1)
+    mid=start+k
+    return [(start,end)]+tree(start,mid,shape)+tree(mid,end,shape)
+def frontier(total, open_set, shape):
+    limit=1<<(total-1).bit_length() if shape=='pad' else total
+    nodes=tree(1,limit+1,shape)
+    def contains_open(span):
+        return any(span[0]<=i<span[1] for i in open_set)
+    cold=[s for s in nodes if s[0]<=total and not contains_open(s)]
+    boundary=[s for s in cold if not any(x<=s[0] and s[1]<=y and (x,y)!=s for x,y in cold)]
+    reconstructed=set(open_set)
+    for x,y in boundary:
+        assert not (set(range(x,min(y,total+1))) & reconstructed)
+        reconstructed.update(range(x,min(y,total+1)))
+    assert reconstructed==set(range(1,total+1))
+    return len(boundary)
+
+rows=[]; counts=[]
+for name, _, final, outcome, receipt, events in cases():
+    if not events:
+        continue
+    total=final['version']
+    by_version={v:(op,data['result']) for v,op,data in events}
+    assert list(by_version)==list(range(1,total+1))
+    first=max(receipt['evidence']['packet']['context']['disposition_versions'])+1
+    last=outcome['closure']['version']
+    witness=outcome.get('B_after_disposal',outcome.get('B_after'))
+    witness=witness.get('result',witness)
+    index=witness['version']
+    assert by_version[index][0]=='record' and by_version[index][1]['rid']==witness['rid']
+    interval=set(range(first,last+1))
+    assert index in interval
+    opened={v for v in interval if by_version[v][0] in ('record','revoke') or v==last}
+    assert opened=={index,last}
+    counts.append([name,total,first,last,len(interval),len(opened),len(interval-opened)])
+    for root_role,cutoff in [('关闭根',last),('末版根',total)]:
+        for shape in ('rfc9162','pad'):
+            for name2,indices in [('单条包含',{index}),('完整区间',interval),('分字段区间',interval)]:
+                hidden=0
+                if name2=='分字段区间':
+                    data=[[i,op,result] if i in opened else [i,op]
+                          for i,(op,result) in sorted(by_version.items()) if i in indices]
+                    hidden=len(interval-opened)
+                else:
+                    data=[[i,*by_version[i]] for i in sorted(indices)]
+                siblings=frontier(cutoff,indices,shape)
+                raw=enc(data)
+                packed=zlib.compress(raw,6)
+                assert zlib.decompress(packed)==raw
+                rows.append([name,root_role,cutoff,shape,name2,len(raw),len(packed),siblings,hidden,
+                             (siblings+hidden)*32+len(raw),(siblings+hidden)*32+len(packed)])
+def save(name, head, rows):
+    with (output/name).open('w',encoding='utf-8-sig',newline='') as f:
+        w=csv.writer(f);w.writerow(head.split());w.writerows(rows)
+save('区间档案.csv','任务 末版 区间首版 关闭版 区间长度 需打开结果 不公开结果',counts)
+save('证明正文核算.csv','任务 根口径 根版本 树形 证明范围 正文字节 压缩正文 兄弟摘要数 内部结果摘要数 未压缩合计 压缩合计',rows)
+assert len(counts)==4
+for scope in ('单条包含','完整区间','分字段区间'):
+    picked=[r for r in rows if r[1]=='末版根' and r[3]=='rfc9162' and r[4]==scope]
+    assert len(picked)==4
+    print(scope,[sum(r[i] for r in picked) for i in range(5,11)])

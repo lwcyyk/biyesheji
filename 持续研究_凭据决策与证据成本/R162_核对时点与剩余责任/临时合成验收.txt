@@ -1,0 +1,70 @@
+from pathlib import Path
+import json,sys,os,tempfile,threading,time,hashlib,secrets,sqlite3
+D=next(Path('持续研究_凭据决策与证据成本').glob('R162_*')).resolve()
+B=Path('凭据管理系统_R153维护版').resolve()
+for k,h in json.loads((B/'manifest.json').read_bytes()).items():assert hashlib.sha256((B/k).read_bytes()).hexdigest()==h
+os.chdir(B/'base');sys.path.insert(0,os.getcwd())
+import maintenance as system,joint
+clock=time.perf_counter_ns
+for no,tag in enumerate(['early','mid','late','late','mid','early'],1):
+ with tempfile.TemporaryDirectory(prefix='r162-observe-') as tmp,(D/f'{no}_{tag}.jsonl').open('x',encoding='utf8') as out:
+  m=system.Manager(Path(tmp)/'profile')
+  def emit(**kw):print(json.dumps(kw,ensure_ascii=False),file=out,flush=True)
+  try:
+   pw=secrets.token_urlsafe(24);i='sample'
+   def body(action,**kw):
+    s=m.state()
+    return dict(action=action,id=i,version=s.get('version'),session=s.get('session'),**kw)
+   def act(a,**kw):return m.api(body(a,**kw))
+   def item():return m.state()['items'][0]
+   act('create',password=pw)
+   i=act('add',name='合成',kind='密码',site='demo.test',account='trial',secret=secrets.token_urlsafe(24))['focus']
+   act('send');act('adopt');act('grant',role='A',budget=4)
+   t0=clock();times=[]
+   def timed(label,fn):
+    t=clock()
+    try:r=fn()
+    except Exception as e:
+     emit(failed=label,kind=type(e).__name__);raise
+    times.append(dict(step=label,start=t-t0,end=clock()-t0))
+    return r
+   timed('observe',lambda:act('execute',role='A',op='observe'))
+   rid=item()['pending'][0]['rid']
+   timed('stage',lambda:act('execute',role='A',op='stage'))
+   timed('grantB',lambda:act('grant',role='B',budget=2))
+   timed('revoke',lambda:act('revoke',role='A'))
+   def lookup():timed('settle',lambda:act('settle',rid=rid))
+   if tag=='early':lookup()
+   timed('review',lambda:joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head))
+   timed('transfer',lambda:act('transfer',confirm=True,ref=item()['joint']['id']))
+   if tag=='mid':lookup()
+   timed('publish',lambda:act('execute',role='B',op='publish'))
+   timed('consume',lambda:act('execute',role='B',op='consume'))
+   if tag=='late':lookup()
+   for row in times:emit(**row)
+   x=item();j=x['joint'];live=m.lab.view();end=clock()-t0
+   assert j['state']=='READ_CONFIRMED' and j['diagnosis']['status']=='COMMITTED'
+   assert j['provider_origin']=='UNVERIFIED' and not j['execution_authorized']
+   assert j['unknown']==int(tag!='early')
+   assert all(j[k]['usedReviewedApproval'] and j[k]['commit']==x['head'] for k in ['publication','consumption'])
+   assert x['pub']==2 and x['head']==x['applied']==system.head(m.repo,i)
+   assert len(x['pending'])==1 and x['pending'][0]['phase']=='QUARANTINED'
+   db=sqlite3.connect((m.lab.main.root/'authority'/'authority.db').as_uri()+'?mode=ro',uri=True)
+   try:events=db.execute('SELECT version,operation,projection FROM authority_events ORDER BY version').fetchall()
+   finally:db.close()
+   assert [v for v,_,_ in events]==list(range(1,live['version']+1))
+   for v,op,proj in events:
+    state=json.loads(proj)['state']
+    A=[q for q in state['requests'] if q['origin']['caller']=='agentA']
+    Bs=[q for q in state['requests'] if q['origin']['caller']=='agentB']
+    if v==live['version']:
+     assert set(state['obligations'])==set(live['obligations'])=={q['rid'] for q in A}
+     assert len(A)==len(Bs)==2 and not state['disposals']
+     assert all(q['phase']=='QUARANTINED' for q in A) and all(q['phase']=='RESULT_AVAILABLE' for q in Bs)
+    emit(v=v,op=op,observe=next((q['phase'] for q in A if q['rid']==rid),None),a=sorted(q['phase'] for q in A),b=sorted(q['phase'] for q in Bs),pending=len(state['obligations']),disposed=len(state['disposals']))
+   emit(step='live',ns=end,state=j['state'],unknown_at_review=j['unknown'],origin=j['provider_origin'],verified_write=True,reviewed_both=True,active=[g['active'] for g in live['approvals']],spent=[g['spent'] for g in live['approvals']])
+   act('lock');act('open',password=pw);y=item()
+   assert y['joint']['state']=='READ_CONFIRMED' and y['head']==y['applied']==x['head'] and y['pending'][0]['phase']=='QUARANTINED'
+   emit(step='reopened',local_only=True,read=True,phase=y['pending'][0]['phase'])
+   print(no,tag,'ok',flush=True)
+  finally:m.lock();m.guard.stream.close()

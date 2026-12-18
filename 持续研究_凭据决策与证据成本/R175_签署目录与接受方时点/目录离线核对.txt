@@ -1,0 +1,37 @@
+from pathlib import Path
+import json,hashlib,datetime,base64,subprocess,collections
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization,hashes
+from cryptography.hazmat.primitives.asymmetric import padding
+d=next(Path('持续研究_凭据决策与证据成本').glob('R175_*')).resolve()
+def read(p):return json.loads(p.read_bytes())
+def sha(b):return hashlib.sha256(b).hexdigest()
+def dec(b):return base64.b64decode(b+b'='*(-len(b)%4),altchars=b'-_',validate=True)
+def ossl(*cmd,body=None):
+ return subprocess.run(['openssl',*cmd],input=body,cwd=d,capture_output=True,check=True).stdout
+info=read(d/'来源.json');ts=datetime.datetime.fromisoformat(info['observed'])
+blob=(d/'mds.jwt').read_bytes()
+assert sha(blob)==info['sha256'] and len(blob)==info['length']
+h,p,s=blob.split(b'.');header=json.loads(dec(h))
+assert header['alg']=='RS256' and len(header['x5c'])==3
+chain=[x509.load_pem_x509_certificate((d/f'cert{i}.pem').read_bytes()) for i in range(3)]
+root=x509.load_der_x509_certificate((d/'rootR3.cer').read_bytes())
+assert root.fingerprint(hashes.SHA1()).hex().upper()=='D69B561148F01C77C54578C10926DF5B856976AD'
+assert root==x509.load_pem_x509_certificate((d/'rootR3.pem').read_bytes())
+assert all(c.public_bytes(serialization.Encoding.DER)==base64.b64decode(x)for c,x in zip(chain,header['x5c']))
+chain.append(root)
+for child,parent in zip(chain,chain[1:]):child.verify_directly_issued_by(parent)
+assert all(c.not_valid_before_utc<=ts<=c.not_valid_after_utc for c in chain)
+assert chain[0].extensions.get_extension_for_class(x509.KeyUsage).value.digital_signature
+body=h+b'.'+p
+chain[0].public_key().verify(dec(s),body,padding.PKCS1v15(),hashes.SHA256())
+args=['verify','-no-CApath','-no-CAstore','-CAfile','rootR3.pem','-untrusted','intermediates.pem','-verify_hostname','mds.fidoalliance.org','-purpose','sslserver','-attime',str(int(ts.timestamp()))]
+assert b'OK' in ossl(*args,'cert0.pem')
+(d/'public.pem').write_bytes(ossl('x509','-in','cert0.pem','-pubkey','-noout'))
+(d/'public_signature.bin').write_bytes(dec(s))
+assert b'Verified OK' in ossl('dgst','-sha256','-verify','public.pem','-signature','public_signature.bin',body=body)
+m=json.loads(dec(p))
+u=datetime.date.fromisoformat(m['nextUpdate'])
+summary=dict(number=m['no'],next_update=u.isoformat(),before_update=ts.date()<u,entries=len(m['entries']),time=info['observed'],chain_sha256=[c.fingerprint(hashes.SHA256()).hex()for c in chain],openssl=ossl('version').decode().strip(),signature_verified=True)
+(d/'签名与时点.json').write_text(json.dumps(summary,indent=2),'utf8')
+print(summary)

@@ -1,0 +1,118 @@
+from pathlib import Path
+import copy
+import csv
+import hashlib
+import json
+import sys
+
+research = Path('持续研究_凭据决策与证据成本')
+output = next(research.glob('R179_*'))
+
+def checked(round_number, name):
+    folder = next(research.glob(f'R{round_number}_*'))
+    p = folder / name
+    assert hashlib.sha256(p.read_bytes()).hexdigest() == json.loads(
+        (folder / '核对清单.json').read_bytes())[name]
+    return p
+
+exec(checked(163, '归档读取.txt').read_text('utf-8'))
+def only(rows):
+    item, = rows
+    return item
+
+def scalars(x):
+    if isinstance(x, dict):
+        for value in x.values():
+            yield from scalars(value)
+    elif isinstance(x, list):
+        for value in x:
+            yield from scalars(value)
+    else:
+        yield x
+
+table = []
+for name, first, final, o, receipt, events in cases():
+    c = o['closure']['version']
+    ctx = receipt['evidence']['packet']['context']
+    tgt = ctx['target']
+    d = max(ctx['disposition_versions'])
+    selected = o.get('B_after_disposal', o.get('B_after'))
+    selected = selected.get('result', selected)
+    assert selected['status']=='RESULT_AVAILABLE'
+    assert d < selected['release_version'] < selected['version'] < c
+    history = dict((v,s) for v,_,s in events)
+    state = history[c-1] if history else final
+    values = set(scalars(receipt))
+    keys = ('rid','attempt_id','digest','release_version')
+    flags = [int(selected[field] in values) for field in keys[:3]]
+    assert flags == [0]*3
+    active = {g['grant_id'] for g in state['approvals'] if g['active']}
+    matching = [q for q in state['requests'] if q['phase']=='RESULT_AVAILABLE'
+                and q['origin']['account']==tgt['origin']['account']
+                and q['origin']['grant_id']!=tgt['origin']['grant_id']
+                and q['release_version']<c]
+    scoped = [q for q in matching if q['origin']['grant_id'] in active]
+    timed = [q for q in scoped if d<q['release_version']]
+    assert len(timed)==1 and all(timed[0][k]==selected[k] for k in (*keys,'origin'))
+    assert len(scoped)==3
+    if history:
+        version=selected['version']
+        assert only(q for q in history[version]['requests'] if q['rid']==selected['rid'])==timed[0]
+    table.append([name,int(bool(history)),d,c,len(matching),len(scoped),len(timed),*flags])
+
+base = Path('凭据管理系统_R153维护版')
+manifest=json.loads((base/'manifest.json').read_bytes())
+code='base/core/src/auth_lifecycle/online_state/storage.py'
+assert hashlib.sha256((base/code).read_bytes()).hexdigest()==manifest[code]
+sys.path.insert(0,str((base/'base/core/src').resolve()))
+from auth_lifecycle.online_state.storage import AuthorityStore,state_projection
+
+def request(label, grant, role, version, phase, method):
+    origin=dict(account='fixture',grant_id=grant,caller=role,generation='one',task='paired',audience='fixture')
+    return dict(rid=label,digest='digest_'+label,attempt_id='attempt_'+label,
+                origin=origin,release_version=version,phase=phase,request={'operation':method},
+                result_material={'kind':'synthetic'})
+
+results=[]
+for b_count in (1,2,4,8):
+    a=request('a','first','agentA',10,'DISPOSED','refresh')
+    requests=[a]+[request(f'b{i}','second','agentB',24+3*i,'RESULT_AVAILABLE','userinfo')
+                  for i in range(b_count)]
+    approvals={r['origin']['grant_id']:dict(r['origin'],active=r is not a,spent=b_count if r is not a else 1,
+                reserved=0,limit=8) for r in requests}
+    state=dict(reconciliation_windows={'fixture':dict(window_id='window',target_rid='a',
+               active=True,opened_version=12,unknown_creators_at_open=['a'],receipt={'claim':'UNKNOWN'})},
+               grants=approvals,requests={r['rid']:r for r in requests},
+               disposals={'a_disposal':dict(rid='a',completed_version=23)})
+    before=copy.deepcopy(state)
+    observed=[AuthorityStore.reconciliation_context(None,state,dict(rid='a',window_id='window',
+              B_rid=r['rid']),24+3*b_count) for r in requests[1:]]
+    assert state==before and all(x['B_preserved_after_disposal'] for x in observed)
+    distinct=len({json.dumps(x,sort_keys=True) for x in observed})
+    assert distinct==1
+    results.append([b_count,distinct,(b_count-1).bit_length()])
+
+def save(name, columns, rows):
+    with (output/name).open('w',encoding='utf-8-sig',newline='') as f:
+        w=csv.writer(f)
+        w.writerow(columns.split())
+        w.writerows(rows)
+save('原归档候选.csv','任务 有关闭前投影 末处置版 关闭版 同账户异批准可用数 再限活动 再限处置后 请求号明示 尝试号明示 摘要明示',table)
+save('多见证对照.csv','合法乙结果数 不同上下文数 选择的定长位数',results)
+apps=[]
+for phase in ('first','cold'):
+    file=checked(153,f'new_{phase}.jsonl')
+    group=[r for r in map(json.loads,file.read_text('utf-8').splitlines()) if r.get('kind')=='projection']
+    assert len(group)==3
+    for r in group:
+        assert r['state']=='READ_CONFIRMED' and r['sameCommit'] and r['actors']
+        assert set(r['readKeys'])=={'actor','at','commit','usedReviewedApproval','worker'}
+        assert r['status']==[[True,True],[True,False],[False,False]][r['k']]
+        apps.append([phase,r['k']+1,int(r['sameCommit']),int(r['status'][1]),int(r['sameSession']),len(r['readKeys'])])
+with checked(77,'本机提交阶段.csv').open(encoding='utf-8-sig') as f:
+    phases=list(csv.DictReader(f))
+fault=[r for r in phases if r['阶段']=='decision']
+assert len(fault)==3 and {r['乙读回'] for r in fault}=={'0','1'}
+assert all(r['权威相等']=='True' and r['乙扣费']=='2' for r in fault)
+save('本机消费字段.csv','观察 条目 同提交 消费沿用原批准 同会话 消费字段数',apps)
+print(len(table),len(results),len(apps))

@@ -1,0 +1,88 @@
+from pathlib import Path
+import os,sys,threading,secrets,tempfile,sqlite3,json,hashlib
+from contextlib import closing
+d=next(Path('持续研究_凭据决策与证据成本').glob('R168_*')).resolve()
+b=Path('凭据管理系统_R153维护版').resolve()
+for k,h in json.loads((b/'manifest.json').read_bytes()).items():assert hashlib.sha256((b/k).read_bytes()).hexdigest()==h
+os.chdir(b/'base');sys.path.insert(0,os.getcwd())
+import maintenance as system,joint
+from auth_lifecycle.online_state.protocol import Client
+mon=sys.monitoring;tool=mon.PROFILER_ID
+mon.use_tool_id(tool,'observe')
+for run in [1,2]:
+ with tempfile.TemporaryDirectory(prefix='r168-') as tmp,(d/f'顺序{run}.jsonl').open('x',encoding='utf8') as log:
+  m=system.Manager(Path(tmp)/'profile')
+  def emit(stage,**kw):print(json.dumps(dict(stage=stage,run=run,**kw),ensure_ascii=False),file=log,flush=True)
+  def item(k):return next(x for x in m.state()['items'] if x['id']==k)
+  def body(k,a,**kw):
+   s=m.state();return dict(action=a,id=k,session=s.get('session'),version=s.get('version'),**kw)
+  def act(k,a,**kw):return m.api(body(k,a,**kw))
+  def obs(stage):
+   x=item(main);y=item(other);g=x['assign']['B'];j=x.get('joint') or {}
+   emit(stage,page=m.state()['version'],local=x['pending'][0]['phase'],background=y['pending'][0]['phase'],B_spent=g['spent'],active=g['active'],joint=j.get('state'),review_unknown=j.get('unknown'),same=x['applied']==x['head'],rpc=len(order))
+  def entry(code,offset):
+   if code is Client.call.__code__:
+    if not order:obs(action+'_before_first_rpc')
+   elif code is system.Manager.consume.__code__:obs('local_reader_entry')
+   elif code is joint.frozen.diagnostic.__code__:obs('P0_entry')
+   elif code is joint.frozen.d2_item.__code__:obs('D2_entry')
+  def leave(code,offset,value):
+   if code is Client.call.__code__:
+    order.append(value['status'])
+    if value['status']=='RECOVERED':
+     observed.append(value)
+    emit(action+'_rpc',status=value['status'],version=value.get('version'))
+   elif code is joint.frozen.diagnostic.__code__:emit('P0_result',status=value.get('status'),profile=value.get('profile'))
+   elif code is joint.frozen.d2_item.__code__:emit('D2_result',minimum=value['minimum'],remaining=value['remaining'],feasible=value['feasible'])
+  functions=[Client.call,system.Manager.consume,joint.frozen.diagnostic,joint.frozen.d2_item]
+  def watch(on):
+   for fn in functions:mon.set_local_events(tool,fn.__code__,mon.events.PY_START|mon.events.PY_RETURN if on else 0)
+  order=[];observed=[];pw=secrets.token_urlsafe(24)
+  try:
+   act('sample','create',password=pw)
+   ids=[]
+   for name in ['other','main']:
+    i=act('sample','add',name=name,kind='密码',site=name+'.test',account='trial',secret=secrets.token_urlsafe(24))['focus']
+    ids.append(i);act(i,'send');act(i,'adopt');act(i,'grant',role='A',budget=1 if name=='other' else 4)
+    act(i,'execute',role='A',op='observe')
+    if name=='main':act(i,'execute',role='A',op='stage');act(i,'grant',role='B',budget=2)
+    act(i,'revoke',role='A')
+   other,main=ids
+   rid=item(main)['pending'][0]['rid']
+   mon.register_callback(tool,mon.events.PY_START,entry)
+   mon.register_callback(tool,mon.events.PY_RETURN,leave)
+   action='review';obs('before_review');watch(True)
+   joint.verification_job(m,body(main,'jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+   watch(False);j=item(main)['joint']
+   assert j['diagnosis']['status']=='COMMITTED' and not j['execution_authorized'] and j['provider_origin']=='UNVERIFIED'
+   act(main,'transfer',confirm=True,ref=j['id'])
+   sw=item(main)['joint']['switch']
+   assert sw['version']==12 and sw['before']==sw['after']
+   def settle(k):act(k,'settle',rid=item(k)['pending'][0]['rid'])
+   for action in ['publish','consume']:
+    order.clear();obs(action+'_before');watch(True)
+    act(main,'execute',role='B',op=action)
+    watch(False);obs(action+'_saved')
+    assert order==['RESULT_AVAILABLE','RECOVERED']
+    if action=='publish':settle(main if run==1 else other)
+   settle(other if run==1 else main);obs('end')
+   x=item(main);j=x['joint']
+   assert j['state']=='READ_CONFIRMED' and all(j[t]['usedReviewedApproval'] for t in ('publication','consumption'))
+   assert x['applied']==x['head']==system.head(m.repo,main)==j['consumption']['commit']==j['publication']['commit']
+   with closing(sqlite3.connect((m.lab.main.root/'authority'/'authority.db').as_uri()+'?mode=ro',uri=True)) as db:
+    events={v:(op,json.loads(raw)['state']) for v,op,raw in db.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')}
+   assert list(events)==list(range(1,21))
+   for full in observed:assert all(full[k]==o for k,o in events[full['version']][1].items())
+   for v,(op,state) in events.items():
+    if v<11:continue
+    main_a=next(q for q in state['requests'] if q['rid']==rid)
+    assert main_a['origin']['account']==main
+    bs=[q for q in state['requests'] if q['origin']['caller']=='agentB']
+    g,=[g for g in state['approvals'] if g['caller']=='agentB']
+    assert all(q['origin']['grant_id']==g['grant_id'] for q in bs)
+    emit('authority',version=v,op=op,main=main_a['phase'],unknown=sum(q['phase']=='DISPATCHED_UNKNOWN' for q in state['requests'] if q['origin']['caller']=='agentA'),reserved=g['reserved'],spent=g['spent'],active=g['active'],limit=g['limit'],B=sorted(q['phase'] for q in bs),pending=len(state['obligations']))
+   act(main,'lock');act(main,'open',password=pw)
+   assert item(main)['joint']['state']=='READ_CONFIRMED' and item(main)['applied']==x['head']
+   emit('reopened',verified=True,status_checks=len(observed));print(run,'ok',flush=True)
+  finally:watch(False);m.lock();m.guard.stream.close()
+mon.free_tool_id(tool)

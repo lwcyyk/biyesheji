@@ -1,0 +1,102 @@
+from pathlib import Path
+import hashlib,json
+
+a=Path('持续研究_凭据决策与证据成本')
+prior=next(a.glob('R194_*'))
+dest=next(a.glob('R195_*')).resolve()
+p=prior/'真实服务联验.txt'
+assert hashlib.sha256(p.read_bytes()).hexdigest()==json.loads((prior/'核对清单.json').read_bytes())[p.name]
+base=p.read_text('utf-8')
+prefix,body=base.split('\nwith tempfile.TemporaryDirectory',1)
+body='with tempfile.TemporaryDirectory'+body
+def replace_once(text,old,new):
+    assert text.count(old)==1,old
+    return text.replace(old,new,1)
+prefix=replace_once(prefix,"dest=next(a.glob('R194_*'))","dest=next(a.glob('R195_*'))")
+point="""    ns=dict(vars(accept))"""
+inject="""    old_line='        outcome["B_after_disposal"] = require(lab.client("agentB", timeout=12).call("call", b_after), "RESULT_AVAILABLE")'
+    assert run.count(old_line)==1
+    patch='''        lab.restart_controller("after_effect")
+        pending_b=lab.async_call("agentB","call",b_after)
+        lab.wait_barrier("after_effect")
+        lab.stop("controller")
+        lost_b=require(pending_b.result(timeout=8),"UNKNOWN")
+        previous=lab.processes["provider"]
+        lab.stop("provider")
+        assert previous.poll() is not None
+        lab.start("provider")
+        assert lab.processes["provider"].pid!=previous.pid
+        lab.start("controller")
+        state=require(user.call("status",{}),"RECOVERED")
+        q,=[row for row in state["requests"] if row["rid"]=="B_after"]
+        assert q["phase"]=="DISPATCHED_UNKNOWN"
+        def original_sends():
+            with closing(sqlite3.connect(Path(profile["batch"])/"native_budget.db")) as db:
+                return db.execute("SELECT COUNT(*) FROM requests WHERE category='method' AND operation='userinfo' AND rid=? AND attempt_id=?",
+                                  (q["rid"],q["attempt_id"])).fetchone()[0]
+        assert original_sends()==1
+        with closing(sqlite3.connect(Path(profile["batch"])/"native_budget.db")) as db:
+            method_status,=db.execute("SELECT http FROM requests WHERE category='method' AND operation='userinfo' AND rid=? AND attempt_id=?",
+                                      (q["rid"],q["attempt_id"])).fetchone()
+        assert method_status==200
+        got=user.call("deliver",{"rid":"B_after"})
+        expected="RESULT_AVAILABLE" if profile["durable_inbox"] else "UNKNOWN"
+        assert got["status"]==expected
+        after=require(user.call("status",{}),"RECOVERED")
+        r,=[row for row in after["requests"] if row["rid"]=="B_after"]
+        assert r["attempt_id"]==q["attempt_id"] and r["release_version"]==q["release_version"]
+        assert original_sends()==1
+        outcome["B_after_disposal"]=got
+        outcome["cold_recovery"]={"provider_replaced":True,"controller_replaced":True,"return_lost":lost_b["status"],
+            "restore":q["phase"],"lookup":got["status"],"after":r["phase"],"exact_original_sends":original_sends(),
+            "inbox_present":(root/"provider/native_inbox.jsonl").is_file(),"original_method_http":method_status}'''
+    run=run.replace(old_line,patch,1)
+    ns=dict(vars(accept),closing=closing)"""
+prefix=replace_once(prefix,point,inject)
+body=replace_once(body,"'durable_inbox':False","'durable_inbox':DURABLE")
+start=body.index("            assert outcome['status']=='OBSERVED'")
+end=body.index("        finally:",start)
+body=body[:start]+"""            assert outcome['status']=='OBSERVED'
+            assert outcome['closure']['status']==('CLOSED' if DURABLE else 'UNKNOWN')
+            truth=outcome['cold_recovery']
+            assert truth['inbox_present']==DURABLE
+            assert truth['lookup']==('RESULT_AVAILABLE' if DURABLE else 'UNKNOWN')
+            assert truth['exact_original_sends']==1
+            closed=outcome['closure']['receipt']
+            assert closed['evidence']['packet']['context']['window']['window_id']==window
+            checker=__import__('runpy').run_path(str(repo/'auth-lifecycle/scripts/check_reconciliation_receipt.py'))['check']
+            verified=checker(closed)['status']
+            assert verified==('VALID_CONDITIONAL_CLOSED' if DURABLE else 'VALID_CONSERVATIVE_UNKNOWN')
+            score_status=None
+            if DURABLE:
+                with (t/'score.stderr').open('wb') as scorer_log:
+                    p=subprocess.run([sys.executable,'-B',str(repo/'auth-lifecycle/scripts/score_reconciliation.py'),
+                                      '--case',str(case_dir)],stdout=scorer_log,stderr=scorer_log,timeout=30)
+                score=json.loads((case_dir/'scorer/result.json').read_bytes())
+                note(score=score['status'])
+                assert not p.returncode and score['status']=='PASS_CLOSED'
+                score_status=score['status']
+                send(app,'consume')
+                consumed=receive(app)
+                assert consumed['consumed'] and consumed['commit']==initial['commit']
+            send(app,'stop')
+            assert app.wait(timeout=20)==0
+            app=start_app('open')
+            reopened=receive(app)
+            assert app.wait(timeout=20)==0
+            assert reopened['consumed']==DURABLE and reopened['commit']==initial['commit']
+            observations=dict(preflight=True,closure=outcome['closure']['status'],native_score=score_status,
+                              checker=verified,cold_recovery=truth,application_consumed=reopened['consumed'],
+                              application_state=reopened['joint'],same_commit=True,application_p0=initial['p0'],
+                              application_source=initial['source'],window_ref_in_receipt=True,
+                              native_obligations=len(outcome['final_state']['obligations']))
+"""+body[end:]
+body=replace_once(body,"    (dest/'真实服务联验结果.json').write_text(json.dumps(observations,ensure_ascii=False,indent=2),'utf-8')",
+    "    (dest/('启用收件箱.json' if DURABLE else '关闭收件箱.json')).write_text(json.dumps(observations,ensure_ascii=False,indent=2),'utf-8')")
+import sys
+assert len(sys.argv)==1 or sys.argv[1:]==['--confirm-disabled']
+if len(sys.argv)==1:
+    exec(compile(prefix+body,'R195-real-provider-test','exec'),{'DURABLE':True})
+else:
+    body=replace_once(body,"else '关闭收件箱.json'","else '关闭收件箱HTTP复核.json'")
+exec(compile(prefix+body,'R195-real-provider-control','exec'),{'DURABLE':False})

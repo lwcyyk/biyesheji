@@ -1,0 +1,122 @@
+from pathlib import Path
+from collections import Counter
+from textwrap import dedent
+import csv
+import hashlib
+import gc
+import inspect
+import os
+import sys
+import tempfile
+import unittest
+
+root=Path.cwd()
+dest=next((root/'持续研究_凭据决策与证据成本').glob('R185_*'))
+testdir=root/'auth-lifecycle/tests'
+sys.path[:0]=[str(root/'auth-lifecycle/src'),str(testdir)]
+import test_reconciliation as base
+entry=base.WindowTests.test_complete_controller_reconciliation_with_synthetic_native_responses
+original=dedent(inspect.getsource(entry))
+assert inspect.getsourcefile(entry) is not None
+original=original.replace('def test_complete_controller_reconciliation_with_synthetic_native_responses(self):','def execute_case(self):',1)
+def replace_once(source, old, new):
+    assert source.count(old)==1,old
+    return source.replace(old,new)
+source=replace_once(original,"    for task in ['A','B']:",
+                    "    for task in (['A','B','C'] if CASE['backup'] else ['A','B']):")
+source=replace_once(source,"'caller':'agent'+task,'task':task",
+                    "'caller':('agentA' if task=='A' else 'agentB'),'task':task")
+source=replace_once(source,"'budget':5,'material':login",
+                    "'budget':CASE['budget'] if task=='C' else 5,'material':login")
+source=replace_once(source,"request(task,task+'0','issue'),'agent'+task",
+                    "request(task,task+'0','issue'),('agentA' if task=='A' else 'agentB')")
+source=replace_once(source,"    closed=controller.call('reconcile',{'rid':'A1','window_id':'w','step':'finish','B_rid':'B_after'},'user')",
+"""    chosen='B_after'
+    if CASE['revoke']:
+        ret=controller.call('revoke',{'revoke_op':'withdraw_primary','grant_id':grants['B']['grant_id']},'user')
+        self.assertEqual(ret['status'],'LOCAL_REVOKE_COMMITTED')
+        primary=controller.call('reconcile',{'rid':'A1','window_id':'w','step':'finish','B_rid':'B_after'},'user')
+        self.assertEqual(primary['status'],'UNKNOWN')
+        self.assertFalse(primary['receipt']['facts']['B_preserved_after_disposal'])
+        if not CASE['backup']:
+            observe(authority,synthetic_calls,'主乙无资格','无备用','UNKNOWN','')
+            return
+        self.assertEqual(authority.call('grant',{'approval_op':'new','caller':'agentB',
+            'task':'new','account':'synthetic_account','audience':'l1-client-0','generation':'g1',
+            'operations':['issue','userinfo'],'budget':2,'material':login})['reason'],
+            'RECONCILIATION_CREATION_PAUSED')
+        ready=controller.call('call',request('C','C_after','userinfo','C0'),'agentB')
+        if CASE['budget']==1:
+            self.assertEqual((ready['status'],ready['reason']),('REJECTED','BUDGET_EXHAUSTED'))
+            observe(authority,synthetic_calls,'主乙无资格','备用额度用尽','UNKNOWN','')
+            return
+        self.assertEqual(ready['status'],'RESULT_AVAILABLE')
+        chosen='C_after'
+    closed=controller.call('reconcile',{'rid':'A1','window_id':'w','step':'finish','B_rid':chosen},'user')""")
+source=replace_once(source,"    self.assertEqual(authority.call('recover',{})['obligations'],[])",
+"""    final=authority.call('recover',{})
+    self.assertNotIn('A1',final['obligations'])
+    if CASE['revoke']:
+        self.assertIn('B0',final['obligations'])
+        self.assertIn('B_after',final['obligations'])
+    else:
+        self.assertEqual(final['obligations'],[])
+    observe(authority,synthetic_calls,'主乙无资格' if CASE['revoke'] else '主乙可用',
+            '备用成功' if CASE['revoke'] else '无需备用',
+            closed['status'],CHECKER.check(closed['receipt'])['status'])
+    if CASE.get('cleanup'):
+        for rid in ('B0','B_after'):
+            r=controller.call('dispose',{'rid':rid,'disposal_op':'cleanup_'+rid},'user')
+            self.assertEqual(r['status'],'KNOWN_UNIT_INACTIVE')
+        self.assertEqual(authority.call('recover',{})['obligations'],[])
+        kept=controller.call('call',request('C','C_confirm','userinfo','C0'),'agentB')
+        self.assertEqual(kept['status'],'RESULT_AVAILABLE')
+        observe(authority,synthetic_calls,'主乙两笔已处置','备用另一次成功',closed['status'],
+                CHECKER.check(closed['receipt'])['status'])""")
+source=replace_once(source,"    def synthetic_native(operation, **kwargs):",
+                    "    synthetic_calls=Counter()\n    def synthetic_native(operation, **kwargs):\n        synthetic_calls[operation]+=1")
+rows=[]
+cases=[
+    dict(name='正常',backup=False,revoke=False,budget=0),
+    dict(name='撤回无备用',backup=False,revoke=True,budget=0),
+    dict(name='撤回备用只够创建',backup=True,revoke=True,budget=1),
+    dict(name='撤回备用余一次',backup=True,revoke=True,budget=2),
+    dict(name='备用后清理并复验',backup=True,revoke=True,budget=3,cleanup=True),
+]
+def evaluate(case):
+    def observe(authority, calls, primary, standby, closed, verified):
+        image=authority.call('recover',{})
+        self_status={q['rid']:q['phase'] for q in image['requests']}
+        rows.append([case['name'],len(image['approvals']),primary,standby,closed,verified,
+            int('A1' in image['obligations']),len(image['obligations']),
+            self_status.get('B_after',''),self_status.get('C_after',''),
+            calls['issue'],calls['userinfo'],calls['revoke'],calls['introspect']])
+    ns=dict(vars(base),CASE=case,observe=observe,Counter=Counter)
+    exec(compile(source,'native_standby_fixture','exec'),ns)
+    item=unittest.FunctionTestCase(lambda:None)
+    try:
+        ns['execute_case'](item)
+    finally:
+        assert item.doCleanups()
+with tempfile.TemporaryDirectory(prefix='native-fixture-r185-') as temp:
+    previous=os.environ.get('NATIVE_TEST_ROOT')
+    try:
+        os.environ['NATIVE_TEST_ROOT']=temp
+        for case in cases:
+            evaluate(case)
+            gc.collect()
+    finally:
+        gc.collect()
+        if previous is None:
+            os.environ.pop('NATIVE_TEST_ROOT',None)
+        else:
+            os.environ['NATIVE_TEST_ROOT']=previous
+assert len(rows)==6
+with (dest/'定点备用结果.csv').open('w',encoding='utf-8-sig',newline='') as f:
+    w=csv.writer(f)
+    w.writerow('情形 批准数 主乙 备用 关窗状态 原检查器 甲目标待办 当前总待办 主使用最终阶段 备用最终阶段 模拟签发 模拟资源检查 模拟吊销 模拟内省'.split())
+    w.writerows(rows)
+ref={'test_sha256':hashlib.sha256(Path(inspect.getsourcefile(entry)).read_bytes()).hexdigest(),
+     'provider_sha256':hashlib.sha256((root/'auth-lifecycle/src/auth_lifecycle/online_state/native_provider.py').read_bytes()).hexdigest()}
+(dest/'部件散列.json').write_text(__import__('json').dumps(ref,indent=2),encoding='utf-8')
+print(rows)

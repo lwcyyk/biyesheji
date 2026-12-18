@@ -1,0 +1,82 @@
+from pathlib import Path
+import csv
+import hashlib
+import json
+import zlib
+
+research = Path('持续研究_凭据决策与证据成本')
+output = next(research.glob('R181_*'))
+previous = next(research.glob('R180_*'))
+p = next(research.glob('R163_*/归档读取.txt'))
+assert hashlib.sha256(p.read_bytes()).hexdigest() == json.loads((p.parent/'核对清单.json').read_bytes())[p.name]
+loader = p.read_text('utf-8')
+assert loader.count("json.loads(proj)['state']")==1
+exec(loader.replace("json.loads(proj)['state']", "json.loads(proj)"))
+def encode(obj):
+    return json.dumps(obj,sort_keys=True,separators=(',',':'),ensure_ascii=True,allow_nan=False).encode()
+def sizes(obj):
+    data=encode(obj)
+    packed=zlib.compress(data,6)
+    assert zlib.decompress(packed)==data
+    return [len(data),len(packed)]
+def single(items):
+    result,=items
+    return result
+
+rows=[]; provenance=[]
+for name, first, final, outcome, receipt, events in cases():
+    if not events:
+        provenance.append([name,'缺逐版投影',0,0,0])
+        continue
+    by_version={v:(op,e) for v,op,e in events}
+    assert list(by_version)==list(range(1,final['version']+1))
+    target=receipt['evidence']['packet']['context']['target']
+    d=max(receipt['evidence']['packet']['context']['disposition_versions'])
+    c=outcome['closure']['version']
+    known=outcome.get('B_after_disposal', outcome.get('B_after'))
+    known=known.get('result',known)
+    assert by_version[c][0]=='save_reconciliation' and by_version[c][1]['result']=={'status':'CLOSED'}
+    selected=[r for r in final['requests'] if r['origin']['account']==target['origin']['account']
+              and r['origin']['grant_id']!=target['origin']['grant_id']
+              and r['release_version'] is not None and d<r['release_version']<c]
+    # The original runner establishes the native operation for the admitted
+    # historical witness. This audit does not infer operation type from phase.
+    assert len(selected)==1 and selected[0]['rid']==known['rid']
+    grants={r['origin']['grant_id'] for r in selected}
+    ids={r['rid'] for r in selected}
+    relevant=[]; success={}; revoked={}
+    before={a['grant_id']:a['active'] for a in by_version[d][1]['state']['approvals']}
+    for version in range(d+1,c):
+        op,event=by_version[version]
+        status=event['result']['status']
+        rid=event['result'].get('rid')
+        grant=event['result'].get('grant_id')
+        if op=='record' and status=='RESULT_AVAILABLE' and rid in ids:
+            assert event['result']['phase']=='RESULT_AVAILABLE'
+            assert rid not in success
+            success[rid]=version
+            relevant.append((version,'record',rid))
+        if op=='revoke' and status=='LOCAL_REVOKE_COMMITTED' and grant in grants:
+            revoked.setdefault(grant,version)
+            relevant.append((version,'revoke',grant))
+    predicted={x['rid'] for x in selected if x['rid'] in success
+               and before.get(x['origin']['grant_id']) is True and x['origin']['grant_id'] not in revoked}
+    prev_state=by_version[c-1][1]['state']
+    snapshot={r['rid'] for r in prev_state['requests'] if r['rid'] in ids and r['phase']=='RESULT_AVAILABLE'
+              and single(g for g in prev_state['approvals'] if g['grant_id']==r['origin']['grant_id'])['active']}
+    assert predicted==snapshot=={known['rid']} and success[known['rid']]==known['version']
+    provenance.append([name,'可逐版核查',c-d,len(selected),len(predicted)])
+    section=[(v,*by_version[v]) for v in range(d+1,c+1)]
+    # Conditional pricing: inputs named in the report are already held.
+    anchor={'from':d,'through':c,'updates':relevant}
+    all_ops=[(v,op,e['result']) for v,op,e in section]
+    for label, obj in [('含状态区间',section),('区间事件结果',all_ops),
+                       ('关闭前完整投影',prev_state),('已授权相关结果',anchor)]:
+        rows.append([name,label,*sizes(obj)])
+def save(name,fields,rows):
+    with (output/name).open('w',encoding='utf-8-sig',newline='') as f:
+        w=csv.writer(f);w.writerow(fields.split());w.writerows(rows)
+save('历史范围.csv','任务 取证口径 区间版本数 需核查请求数 关窗候选数',provenance)
+save('正规JSON计量.csv','任务 载体 字节 zlib6字节',rows)
+for label in dict.fromkeys(row[1] for row in rows):
+    print(label,[sum(row[i] for row in rows if row[1]==label) for i in (2,3)])

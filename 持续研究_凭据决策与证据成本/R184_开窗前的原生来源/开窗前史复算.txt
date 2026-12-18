@@ -1,0 +1,107 @@
+from pathlib import Path
+import csv
+import hashlib
+import json
+
+a=Path('持续研究_凭据决策与证据成本')
+dest=next(a.glob('R184_*'))
+p=next(a.glob('R183_*/批准与来源同域复算.txt'))
+assert hashlib.sha256(p.read_bytes()).hexdigest()==json.loads((p.parent/'核对清单.json').read_bytes())[p.name]
+exec(p.read_text('utf-8').split('rows=[]',1)[0])
+
+def build():
+    state=initial(False)
+    del state['reconciliation_windows']['fixture']
+    old_payload=dict(grant_order('old'),caller='agentA',operations=['issue','refresh'])
+    old=AuthorityStore.grant(None,state,old_payload,1)
+    b=grant(state,'newer',2)
+    for approval, rid in [(old,'seed_a'),(b,'seed_b')]:
+        source(state,approval,rid)
+    # The first B source is absent until the creation in each scenario records.
+    return state, old, b
+def req(s,g,rid,op,prior,version):
+    v=s['grants'][g['grant_id']]
+    payload={'source_rid':prior} if op in ('refresh','userinfo') else {}
+    body=dict(rid=rid,operation=op,payload=payload,
+              **{k:v[k] for k in ('task','account','audience','generation','handle')})
+    r=AuthorityStore.admit(None,s,{'caller':v['caller'],'request':body},version)
+    assert r['status']=='ADMITTED'
+    return dict(caller=v['caller'],rid=rid,digest=r['digest'])
+def release(s,item,v):
+    return AuthorityStore.release(None,s,item,v)
+def record(s,rid,v):
+    raw=s['requests'][rid]
+    body={k:raw[k] for k in ('rid','digest','origin','attempt_id','release_version')}
+    return AuthorityStore.record(None,s,dict(body,material='synthetic_returned',outcome='OK'),v)
+def start(s,v):
+    return AuthorityStore.begin_reconciliation(None,s,{'rid':'a_old','window_id':'case_window'},v)
+
+rows=[]
+for prior in ('已登记创建','排队创建','未登记创建','备用已就绪且另有未登记创建','未登记资源读取'):
+    s,old,b=build()
+    assert release(s,req(s,old,'a_old','refresh','seed_a',3),4)['status']=='RELEASED'
+    assert AuthorityStore.revoke(None,s,{'grant_id':old['grant_id'],'revoke_op':'withdraw_a'},5)['status']=='LOCAL_REVOKE_COMMITTED'
+    operation='userinfo' if prior=='未登记资源读取' else 'issue'
+    if operation=='issue' and not prior.startswith('备用'):
+        del s['requests']['seed_b']
+    br=req(s,b,'b_old',operation,'seed_b',6)
+    if prior!='排队创建':
+        assert release(s,br,7)['status']=='RELEASED'
+    if prior=='已登记创建':
+        assert record(s,'b_old',8)['status']=='RESULT_AVAILABLE'
+    opened=start(s,9)
+    assert opened['status']=='WINDOW_OPEN'
+    unknowns=tuple(opened['window']['unknown_creators_at_open'])
+    outstanding_creation=prior.endswith('未登记创建')
+    assert unknowns==(('a_old','b_old') if outstanding_creation else ('a_old',))
+    assert ('b_old' in opened['window']['unknown_creators_at_open'])==outstanding_creation
+    post='未调用'
+    if prior=='排队创建':
+        r=release(s,br,10)
+        assert r['status']=='REJECTED' and r['reason']=='RECONCILIATION_CREATION_PAUSED'
+        assert s['requests']['b_old']['phase']=='CANCELLED'
+        g=s['grants'][b['grant_id']]
+        assert (g['reserved'],g['spent'])==(0,0)
+        post=r['reason']
+    elif prior.startswith('未登记') or outstanding_creation:
+        post=record(s,'b_old',10)['status']
+        assert post=='RESULT_AVAILABLE'
+    reopen=start(s,11)
+    assert reopen['window']['opened_version']==9
+    assert tuple(reopen['window']['unknown_creators_at_open'])==unknowns
+    different=AuthorityStore.begin_reconciliation(None,s,{'rid':'a_old','window_id':'later_window'},12)
+    assert different['reason']=='WINDOW_CONFLICT'
+    rows.append([prior,opened['status'],len(unknowns),post,len(reopen['window']['unknown_creators_at_open']),different['reason']])
+with (dest/'在途材料判定.csv').open('w',encoding='utf-8-sig',newline='') as f:
+    w=csv.writer(f);w.writerow('乙开窗时状态 初次结果 开窗未知创建数 开窗后处理 重试未知创建数 更换窗口'.split());w.writerows(rows)
+
+orders=[]
+for first in ('甲先登记','乙先登记'):
+    s,old,b=build()
+    del s['requests']['seed_b']
+    assert release(s,req(s,old,'a_old','refresh','seed_a',3),4)['status']=='RELEASED'
+    assert AuthorityStore.revoke(None,s,{'grant_id':old['grant_id'],'revoke_op':'withdraw_a'},5)['status']=='LOCAL_REVOKE_COMMITTED'
+    assert release(s,req(s,b,'b_old','issue',None,6),7)['status']=='RELEASED'
+    rid='a_old' if first=='甲先登记' else 'b_old'
+    stage=record(s,rid,8)['status']
+    ans=start(s,9)
+    if first=='甲先登记':
+        assert stage=='QUARANTINED' and ans.get('reason')=='TARGET_NOT_UNKNOWN_REFRESH'
+    else:
+        assert stage=='RESULT_AVAILABLE' and ans['window']['unknown_creators_at_open']==['a_old']
+    orders.append([first,stage,ans['status'],ans.get('reason','')])
+with (dest/'到达顺序.csv').open('w',encoding='utf-8-sig',newline='') as f:
+    w=csv.writer(f);w.writerow('等待后首个结果 结果阶段 随后开窗 原因'.split());w.writerows(orders)
+print(len(rows),len(orders))
+
+s,old,b=build()
+assert release(s,req(s,old,'a_old','refresh','seed_a',3),4)['status']=='RELEASED'
+assert AuthorityStore.revoke(None,s,{'grant_id':old['grant_id'],'revoke_op':'withdraw_a'},5)['status']=='LOCAL_REVOKE_COMMITTED'
+assert [q['rid'] for q in s['requests'].values() if q['phase']=='DISPATCHED_UNKNOWN']==['a_old']
+assert release(s,req(s,b,'new_issue','issue',None,6),7)['status']=='RELEASED'
+opened=start(s,8)
+assert opened['window']['unknown_creators_at_open']==['a_old','new_issue']
+with (dest/'预检至开窗间隔.csv').open('w',encoding='utf-8-sig',newline='') as f:
+    w=csv.writer(f)
+    w.writerow(['预检时未知创建','随后乙创建放行版','开窗版','开窗未知创建'])
+    w.writerow([1,7,8,2])

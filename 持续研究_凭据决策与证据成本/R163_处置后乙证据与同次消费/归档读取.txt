@@ -1,0 +1,45 @@
+from pathlib import Path
+import hashlib,json,tempfile,sqlite3,shutil,csv,sys
+from contextlib import closing
+D=next(Path('持续研究_凭据决策与证据成本').glob('R163_*'))
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+refs={}
+def source(p):
+ refs[p.as_posix()]=sha(p)
+ return p
+def read(p):return json.loads(p.read_bytes())
+driver=source(Path('auth-lifecycle/scripts/check_reconciliation_receipt.py'))
+assert sha(driver)=='8e23f92ae0e3144106e9bfd11c49af64dd704fdeeac47033f141104677ff0a5e'
+sys.path.insert(0,str(driver.resolve().parent))
+import check_reconciliation_receipt as checker
+assert Path(checker.__file__).resolve()==driver.resolve()
+def cases():
+ for k,rootname in [(3,'reconciliation'),(4,'unidentified'),(6,'isolation')]:
+  root=Path('mainline_native_'+rootname+'_v1')
+  man=source(root/('EVIDENCE_INDEX.json' if k==6 else 'DELIVERY_MANIFEST.json'))
+  ix={x['path']:x['sha256'] for x in read(man)['files']}
+  for j in ([2] if k==6 else [1,2]):
+   name=f'M{k}-0{j}'
+   base=root/'batch01'/name/'trusted' if k==6 else root/'raw/batch01'/name
+   def checked(path):
+    p=source(base/path)
+    assert sha(p)==ix[p.relative_to(root).as_posix()],(name,path)
+    return p
+   o=read(checked('runner/outcome.json'))
+   first=read(checked('runner/initial_visible.json'))
+   last=read(checked('runner/final_visible.json'))
+   receipt=read(checked('runner/closure_receipt.json'))
+   assert last==o['final_state'] and receipt==o['closure']['receipt']
+   assert checker.check(receipt)['status']=='VALID_CONDITIONAL_CLOSED'
+   events=[]
+   if k!=6:
+    with tempfile.TemporaryDirectory(prefix='r163-projection-') as tmp:
+     db=Path(tmp)/'authority.db'
+     for suffix in ('','-wal'):
+      p=checked('authority/authority.db'+suffix)
+      copy=Path(str(db)+suffix)
+      shutil.copyfile(p,copy);assert sha(p)==sha(copy)
+     with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as con:
+      con.execute('pragma query_only=on')
+      events=[(v,op,json.loads(proj)['state']) for v,op,proj in con.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+   yield name,first,last,o,receipt,events

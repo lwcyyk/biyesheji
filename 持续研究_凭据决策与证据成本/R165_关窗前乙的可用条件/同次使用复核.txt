@@ -1,0 +1,91 @@
+from pathlib import Path
+a=Path('持续研究_凭据决策与证据成本')
+prev=next(a.glob('R163_*'));dest=next(a.glob('R165_*'))
+import json,hashlib
+p=prev/'归档读取.txt'
+assert hashlib.sha256(p.read_bytes()).hexdigest()==json.loads((prev/'核对清单.json').read_bytes())[p.name]
+exec(p.read_text('utf8'))
+def unique(seq):
+ x,=seq
+ return x
+def save(file,cols,rows):
+ with (dest/file).open('w',encoding='utf-8-sig',newline='') as f:
+  w=csv.writer(f);w.writerow(cols.split());w.writerows(rows)
+rows=[];ctrl=[];times=[];budgets=[];code=[]
+for name,f,l,o,r,events in cases():
+ root=Path('mainline_native_'+{'3':'reconciliation','4':'unidentified','6':'isolation'}[name[1]]+'_v1')
+ six=name.startswith('M6')
+ base=root/'batch01'/name/'trusted' if six else root/'raw/batch01'/name
+ ix={x['path']:x['sha256'] for x in read(root/('EVIDENCE_INDEX.json' if six else 'DELIVERY_MANIFEST.json'))['files']}
+ def log(file):
+  p=source(base/file);assert sha(p)==ix[p.relative_to(root).as_posix()]
+  return list(map(json.loads,p.read_text('utf8').splitlines()))
+ native=log('provider/native_events.jsonl')
+ cl=log('controller/transport.jsonl')
+ au=[x for x in log('authority/transport.jsonl') if x['operation']!='recover']
+ assert len(au)==l['version']
+ src=root/('source_frozen' if six else 'source_snapshot')/'src/auth_lifecycle/online_state'
+ files={}
+ for fn in ['storage','native_provider',{'3':'reconciliation_acceptance','4':'unidentified_acceptance','6':'native_isolation'}[name[1]]]:
+  p=source(src/(fn+'.py'));key=p.relative_to(root).as_posix()
+  if key in ix:assert sha(p)==ix[key]
+  else:
+   assert six
+   lock=source(root/'SOURCE_LOCK.json')
+   assert sha(lock)==ix['SOURCE_LOCK.json']
+   assert sha(p)=={x['path']:x['sha256'] for x in read(lock)['files']}[p.relative_to(root/'source_frozen').as_posix()]
+  code.append([name,fn,int(key in ix),sha(p)])
+  files[fn]=p.read_text('utf8').replace(' ','')
+ assert all('"'+x+'","userinfo","B0"' in files[fn] for x in ['B_inside','B_after'])
+ assert 'result_material=material' in files['native_provider']
+ store=files['storage']
+ assert store.count('RECONCILIATION_CREATION_PAUSED')>=3
+ assert 'b["release_version"]>last_disposal' in store and 'b["request"]["operation"]=="userinfo"' in store
+ assert 'source["origin"]!=req["origin"]' in store
+ b0,bi,ba=sorted([x for x in l['requests'] if x['origin']['caller']=='agentB'],key=lambda x:x['release_version'])
+ assert [x['rid'] for x in [b0,bi,ba]]==['B0','B_inside','B_after']
+ assert all(x['phase']=='RESULT_AVAILABLE' and x['origin']==b0['origin'] for x in [b0,bi,ba])
+ assert all(x!=y for x,y in zip([b0['attempt_id'],bi['attempt_id']],[bi['attempt_id'],ba['attempt_id']]))
+ assert len(set(x['attempt_id'] for x in (b0,bi,ba)))==3
+ native_rows=[unique(x for x in native if x['event']=='native_response_received' and x['rid']==b['rid'] and x['attempt_id']==b['attempt_id']) for b in (b0,bi,ba)]
+ assert len({x['pid'] for x in native_rows})==1 and all(x['http']==200 for x in native_rows)
+ t0,ti,ta=[x['monotonic_ns'] for x in native_rows];assert t0<ti<ta
+ x=o['B_creation_paused'];x=x.get('result',x)
+ assert x['status']=='REJECTED' and x['reason']=='RECONCILIATION_CREATION_PAUSED'
+ wd=r['evidence']['packet']['context'];win=wd['window']['opened_version'];deny=x['version'];ds=sorted(wd['disposition_versions'])
+ before=bi['release_version'];after=ba['release_version'];z=o['discovery']['version'];c=o['closure']['version']
+ assert b0['release_version']<win<deny<before<before+1<min(ds)<=max(ds)<z<after<after+1<c
+ assert o['discovery']['receipt']['missing']==['B_preserved_after_disposal']
+ assert [au[i-1]['status'] for i in (win,deny,before,before+1,max(ds),z,after,after+1,c)]==['WINDOW_OPEN','REJECTED','RELEASED','RESULT_AVAILABLE','KNOWN_UNIT_INACTIVE','UNKNOWN','RELEASED','RESULT_AVAILABLE','CLOSED']
+ assert len(set(x['pid'] for x in au[win-1:c]))==1
+ def elapsed(v1,v2):return (au[v2-1]['monotonic_ns']-au[v1-1]['monotonic_ns'])/1e6
+ times.append([name,(ti-t0)/1e6,(ta-ti)/1e6,(ta-t0)/1e6,elapsed(win,max(ds)),elapsed(win,after),elapsed(win,after+1),elapsed(win,c),elapsed(after+1,c)])
+ rows.append([name,b0['release_version'],win,deny,before,before+1,max(ds),z,after,after+1,c])
+ if events:
+  states={v:s for v,op,s in events}
+  assert states[win]==states[deny]
+  for v in (win,deny,before-1,before,before+1,z,after-1,after,after+1,c):
+   g=unique(x for x in states[v]['approvals'] if x['caller']=='agentB')
+   assert g['active'] and g['spent']==sum(t<=v for t in [b0['release_version'],before,after])
+   assert g['reserved']==int(v in (before-1,after-1))
+   budgets.append([name,v,g['limit'],g['spent'],g['reserved'],g['limit']-g['spent']-g['reserved']])
+  for b in (bi,ba):assert b in states[b['release_version']+1]['requests']
+ calls=[x for x in cl if x['operation']=='call' and x['identity']=='agentB' and x['status']=='RESULT_AVAILABLE']
+ assert len(calls)==3
+ find,finish=[x for x in cl if x['operation']=='reconcile'][-2:]
+ assert all(x['identity']=='user' for x in cl if x['operation']=='reconcile')
+ assert len({x['pid'] for x in [calls[1],find,calls[2],finish]})==1
+ assert calls[1]['monotonic_ns']<find['monotonic_ns']<calls[2]['monotonic_ns']<finish['monotonic_ns']
+ assert [x['status'] for x in (find,finish)]==['UNKNOWN','CLOSED']
+ def size(x):return len(json.dumps(x,ensure_ascii=True,sort_keys=True,separators=(',',':')).encode())
+ assert size(o['discovery'])==find['response_json_bytes'] and size(o['closure'])==finish['response_json_bytes']
+ for req,reply in [(bi,calls[1]),(ba,calls[2])]:
+  assert size(dict(req,status='RESULT_AVAILABLE',version=req['release_version']+1))==reply['response_json_bytes']
+ ctrl.append([name,calls[1]['response_json_bytes'],find['response_json_bytes'],calls[2]['request_json_bytes'],calls[2]['response_json_bytes'],finish['response_json_bytes'],len([x for x in cl if x['identity']=='agentB' and x['operation']=='reconcile'])])
+save('版本次序.csv','任务 乙来源放行 开窗 暂停创建 早使用放行 早使用结果 最后处置 发现 后使用放行 后使用结果 关闭',rows)
+save('分进程毫秒.csv','任务 来源至早响应 早至后响应 来源至后响应 窗至最后处置 窗至后放行 窗至后结果 窗至关闭 后结果至关闭',times)
+save('角色正文.csv','任务 乙早响应 本人发现响应 乙后请求 乙后响应 本人关闭响应 乙核清调用',ctrl)
+save('乙额度.csv','任务 版本 上限 已用 预留 可用',budgets)
+save('源码范围.csv','任务 文件 列入原索引 SHA256',code)
+(dest/'复算来源.json').write_text(json.dumps(refs,ensure_ascii=False,indent=2),'utf8')
+print(len(rows),len(budgets))

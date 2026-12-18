@@ -1,0 +1,152 @@
+from pathlib import Path
+from textwrap import dedent
+import csv
+import hashlib
+import inspect
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from contextlib import closing
+
+repo=Path.cwd()
+research=repo/'持续研究_凭据决策与证据成本'
+dest=next(research.glob('R186_*'))
+sys.path[:0]=[str(repo/'auth-lifecycle/src'),str(repo/'auth-lifecycle/tests')]
+import test_reconciliation as old
+from auth_lifecycle.online_state.lab import Laboratory
+from auth_lifecycle.online_state.protocol import write_json
+from auth_lifecycle.online_state.native_acceptance import native_request
+
+source=dedent(inspect.getsource(old.WindowTests.test_complete_controller_reconciliation_with_synthetic_native_responses))
+source=source[source.index('    import test_native_casdoor'):source.index('    class AuthorityAdapter:')]
+source=source.replace('    authority = AuthorityStore(root / "authority", root / "secure/authority.key")\n','')
+source=source.replace('    self.addCleanup(authority.connection.close)\n','')
+provider_code='from test_reconciliation import *\nimport auth_lifecycle.online_state.native_provider as provision\nfrom auth_lifecycle.online_state.services import serve\ndef fixture():\n'+source+"""
+    configuration=json.loads((root/'secure/provider.json').read_text())
+    configuration['native_profile']=str(root/'secure/native_profile.json')
+    configuration['permissions']['adapter']+=['dispose','reconcile_query']
+    write_json(root/'secure/provider.json',configuration)
+    provision.CasdoorProvider=lambda root,config: gateway
+    serve('provider',root)
+fixture()
+"""
+def check(response, status):
+    assert response['status']==status,(response['status'],response.get('reason'),status)
+    return response
+def ledger(root):
+    with closing(sqlite3.connect(root/'native_budget.db')) as db:
+        return Counter(dict(db.execute('SELECT operation,COUNT(*) FROM requests GROUP BY operation')))
+def wait_ready(process,parent):
+    for _ in range(500):
+        if process.poll() is not None:
+            raise RuntimeError(f'fixture provider exited {process.returncode}')
+        ready=list(parent.glob('runTest_*/control/provider_ready.json'))
+        if len(ready)==1 and json.loads(ready[0].read_text())['pid']==process.pid:
+            return ready[0].parent.parent
+        time.sleep(.025)
+    raise TimeoutError('fixture provider readyness')
+
+def fixture(temp, after_backup, restart_authority):
+    path=Path(temp)
+    env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1',NATIVE_TEST_ROOT=str(path),
+             PYTHONPATH=os.pathsep.join(str(x)for x in (repo/'auth-lifecycle/src',repo/'auth-lifecycle/tests')))
+    lab=None
+    with (path/'provider.stderr').open('wb') as stream:
+        child=subprocess.Popen([sys.executable,'-B','-c',provider_code],env=env,stdout=stream,stderr=stream,
+              creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        try:
+            root=wait_ready(child,path)
+            profile=json.loads((root/'secure/native_profile.json').read_text())
+            lab=Laboratory(root,create=False)
+            lab.configs['controller']['permissions']['user']+=['dispose','begin_reconciliation','reconcile']
+            lab.configs['controller']['reconciliation_model']=dict(per_send_effect_bound=1,single_open_no_retry=True,
+                external_writers_excluded=True,source_lemma_ref='synthetic-bound',source_files=[])
+            lab.configs['authority']['permissions']['controller']+=['prepare_disposal','record_disposal','begin_reconciliation',
+                'reconciliation_context','save_reconciliation']
+            for role in ('controller','authority'):
+                write_json(root/'secure'/f'{role}.json',lab.configs[role])
+            lab.start('authority')
+            lab.start('controller')
+            user=lab.client(timeout=12)
+            approvals={}
+            def request(task,rid,operation,source=None):
+                return native_request(approvals[task]['handle'],profile,task,'g0' if task=='A' else 'g1',rid,operation,source)
+            def use(task,rid,operation,source=None):
+                return lab.client('agentA' if task=='A' else 'agentB',timeout=12).call('call',request(task,rid,operation,source))
+            for task in ('A','B','C'):
+                login=dict(schema=2,kind='casdoor_login',issuer=profile['base'],client=profile['client_id'],
+                           expected_account=profile['actor']['id'],username=profile['actor']['name'],password=profile['actor']['password'])
+                approvals[task]=check(user.call('grant',dict(approval_op=task,caller='agentA' if task=='A' else 'agentB',
+                    task=task,account=profile['actor']['id'],audience=profile['client_id'],generation='g0' if task=='A' else 'g1',
+                    operations=['issue','refresh','userinfo'],budget=5,material=login)),'GRANTED')
+                check(use(task,task+'0','issue'),'RESULT_AVAILABLE')
+            lab.restart_controller('after_effect')
+            pending=lab.async_call('agentA','call',request('A','A1','refresh','A0'))
+            lab.wait_barrier('after_effect')
+            lab.stop('controller')
+            check(pending.result(timeout=12),'UNKNOWN')
+            lab.start('controller')
+            check(user.call('revoke',dict(revoke_op='withdraw_A',grant_id=approvals['A']['grant_id'])),'LOCAL_REVOKE_COMMITTED')
+            window=dict(rid='A1',window_id='w')
+            check(user.call('begin_reconciliation',window),'WINDOW_OPEN')
+            def reconcile(step,rid=''):
+                return user.call('reconcile',dict(window,step=step,B_rid=rid))
+            discovered=check(reconcile('discover'),'UNKNOWN')
+            assert discovered['receipt']['remaining_creation_bound']==0
+            check(use('B','B_after','userinfo','B0'),'RESULT_AVAILABLE')
+            check(user.call('revoke',dict(revoke_op='withdraw_B',grant_id=approvals['B']['grant_id'])),'LOCAL_REVOKE_COMMITTED')
+            if after_backup:
+                check(use('C','C_after','userinfo','C0'),'RESULT_AVAILABLE')
+            before=check(user.call('status',{}),'RECOVERED')
+            counts=ledger(root)
+            previous=lab.processes['controller']
+            prior_authority=lab.processes['authority']
+            def replace_processes():
+                lab.stop('controller')
+                if restart_authority:
+                    lab.stop('authority')
+                    lab.start('authority')
+                return lab.start('controller')
+            boot=replace_processes()
+            assert previous.poll() is not None and boot['pid']!=previous.pid
+            assert (prior_authority.poll() is not None)==restart_authority
+            if restart_authority:
+                assert lab.processes['authority'].pid!=prior_authority.pid
+            restored=check(user.call('status',{}),'RECOVERED')
+            assert restored==before and ledger(root)==counts
+            if not after_backup:
+                check(use('C','C_after','userinfo','C0'),'RESULT_AVAILABLE')
+            actual=check(reconcile('finish','C_after'),'CLOSED')
+            assert old.CHECKER.check(actual['receipt'])['status']=='VALID_CONDITIONAL_CLOSED'
+            at_close=ledger(root)
+            assert at_close['refresh']==1 and at_close['issue']==3
+            phases={r['rid']:r['phase'] for r in check(user.call('status',{}),'RECOVERED')['requests']}
+            assert phases['A1']=='DISPOSED' and phases['C_after']=='RESULT_AVAILABLE' and phases['B_after']=='QUARANTINED'
+            replace_processes()
+            again=check(reconcile('finish','C_after'),'CLOSED')
+            assert again['receipt']==actual['receipt'] and ledger(root)==at_close
+            status=check(user.call('status',{}),'RECOVERED')
+            assert sorted(status['obligations'])==['B0','B_after']
+            return [int(after_backup), int(restart_authority), before['version'], restored['version'], actual['version'], int(previous.poll() is not None),
+                    int(restored==before), at_close['issue'],at_close['refresh'],at_close['userinfo'],at_close['revoke'],
+                    len(status['obligations']), int(again['receipt']==actual['receipt']),int(ledger(root)==at_close)]
+        finally:
+            if lab:lab.close()
+            if child.poll() is None:child.kill()
+            child.wait(timeout=8)
+
+rows=[]
+for restart_authority in (False,True):
+    for after_backup in (False,True):
+        with tempfile.TemporaryDirectory(prefix='r186-local-fixture-') as temp:
+            rows.append(fixture(temp,after_backup,restart_authority))
+with (dest/'跨进程备用结果.csv').open('w',encoding='utf-8-sig',newline='') as f:
+    w=csv.writer(f)
+    w.writerow('切换前备用已成功 权威也重启 切换前版本 恢复版 关闭版 旧控制器已终止 状态相同 模拟签发 模拟刷新 模拟资源检查 模拟吊销 主乙余待办 关闭后重启收据相同 复核未增加模拟服务调用'.split())
+    w.writerows(rows)
+print(rows)

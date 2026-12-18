@@ -1,0 +1,80 @@
+from pathlib import Path
+import base64
+import collections
+import csv
+import datetime
+import hashlib
+import itertools
+import json
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+
+research = Path('持续研究_凭据决策与证据成本')
+archive = next(research.glob('R175_*'))
+output = next(research.glob('R176_*'))
+manifest = json.loads((archive / '核对清单.json').read_bytes())
+
+def checked(name):
+    data = (archive / name).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == manifest[name]
+    return data
+
+def sha(data):
+    return hashlib.sha256(data).digest()
+
+header, payload, signature = checked('mds.jwt').split(b'.')
+catalog = json.loads(base64.urlsafe_b64decode(payload + b'=' * (-len(payload) % 4)))
+verified = json.loads(checked('签名与时点.json'))
+revocation = json.loads(checked('吊销核对.json'))
+assert verified['signature_verified'] and catalog['no'] == verified['number'] == 311
+assert revocation['openssl'] == 'cert0.pem: OK'
+date = datetime.datetime.fromisoformat(verified['time']).date()
+groups = {mode: collections.defaultdict(list) for mode in ('DER', 'SPKI')}
+counts = collections.Counter()
+ids = set()
+for entry in catalog['entries']:
+    statement = entry.get('metadataStatement', {})
+    identifier = entry.get('aaguid')
+    if not identifier or identifier != statement.get('aaguid') or statement.get('protocolFamily') != 'fido2':
+        continue
+    assert identifier not in ids
+    ids.add(identifier)
+    reports = entry['statusReports']
+    if not reports or not all(datetime.date.fromisoformat(item['effectiveDate']) <= date and
+            (item['status'] == 'FIDO_CERTIFIED' or item['status'].startswith('FIDO_CERTIFIED_L')) for item in reports):
+        continue
+    hints = statement.get('attachmentHint') or []
+    transports = statement.get('authenticatorGetInfo', {}).get('transports') or []
+    if not hints or not transports:
+        continue
+    predicate = ('nfc' in hints, 'nfc' in transports)
+    counts[predicate] += 1
+    roots = [base64.b64decode(item, validate=True) for item in statement.get('attestationRootCertificates', [])]
+    if not roots:
+        continue
+    keys = [x509.load_der_x509_certificate(item).public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo) for item in roots]
+    for mode, values in [('DER', roots), ('SPKI', keys)]:
+        groups[mode][frozenset(map(sha, values))].append(predicate)
+assert sum(counts.values()) == 218
+assert [counts[x] for x in [(True,True),(True,False),(False,True),(False,False)]] == [107,1,13,97]
+with (output / '根集合与字段.csv').open('w', encoding='utf-8-sig', newline='') as out:
+    writer = csv.writer(out)
+    writer.writerow('分组方式 型号数 组数 多型号组数 提示有差异组 传输列有差异组 任一有差异组 同组型号对 提示不同对 传输列不同对 任一不同对'.split())
+    for mode, table in groups.items():
+        members = list(table.values())
+        pairs = [pair for group in members for pair in itertools.combinations(group, 2)]
+        contingency = [collections.Counter(group) for group in members]
+        for index in range(2):
+            from_margins = sum(
+                sum(n for pred, n in cell.items() if pred[index]) *
+                sum(n for pred, n in cell.items() if not pred[index])
+                for cell in contingency)
+            assert from_margins == sum(x[index] != y[index] for x, y in pairs)
+        assert max(map(len, contingency)) == 3
+        row = [mode, sum(map(len, members)), len(members), sum(len(g)>1 for g in members),
+            *[sum(len({x[i] for x in g})>1 for g in members) for i in range(2)],
+            sum(len(set(g))>1 for g in members), len(pairs),
+            *[sum(x[i]!=y[i] for x,y in pairs) for i in range(2)], sum(x!=y for x,y in pairs)]
+        writer.writerow(row)
+        print(row)

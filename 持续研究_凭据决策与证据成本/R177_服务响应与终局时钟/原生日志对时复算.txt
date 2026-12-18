@@ -1,0 +1,121 @@
+from pathlib import Path
+import csv
+import hashlib
+import json
+from scipy.optimize import linprog
+
+research = Path('持续研究_凭据决策与证据成本')
+output = next(research.glob('R177_*'))
+r163 = next(research.glob('R163_*'))
+r165 = next(research.glob('R165_*'))
+
+def checked(directory, filename):
+    path = directory / filename
+    digest = json.loads((directory / '核对清单.json').read_bytes())[filename]
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+    return path
+
+# Use the original manifest-backed reader and receipt checker.
+exec(checked(r163, '归档读取.txt').read_text('utf-8'))
+prior = json.loads(checked(r165, '复算来源.json').read_bytes())
+
+def log(base, relative):
+    path = base / relative
+    raw = path.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == prior[path.as_posix()]
+    return list(map(json.loads, raw.splitlines()))
+
+def unique(records):
+    match, = records
+    return match
+
+rows = []
+bounds = []
+for name, first, final, outcome, receipt, events in cases():
+    root_name = {'3': 'reconciliation', '4': 'unidentified', '6': 'isolation'}[name[1]]
+    root = Path(f'mainline_native_{root_name}_v1')
+    base = root / 'batch01' / name / 'trusted' if name.startswith('M6') else root / 'raw/batch01' / name
+    native = log(base, 'provider/native_events.jsonl')
+    authority = [r for r in log(base, 'authority/transport.jsonl') if r['operation'] != 'recover']
+    assert len(authority) == final['version']
+    close_version = outcome['closure']['version']
+    close_log = authority[close_version - 1]
+    assert (close_log['operation'], close_log['status']) == ('save_reconciliation', 'CLOSED')
+    triples = []
+    for request_id in ('B0', 'B_inside', 'B_after'):
+        req = unique(q for q in final['requests'] if q['rid'] == request_id)
+        assert req['origin']['caller'] == 'agentB' and req['phase'] == 'RESULT_AVAILABLE'
+        release = req['release_version']
+        released, recorded = authority[release - 1:release + 1]
+        assert (released['operation'], released['status']) == ('release', 'RELEASED')
+        assert (recorded['operation'], recorded['status']) == ('record', 'RESULT_AVAILABLE')
+        if events:
+            assert unique(q for q in events[release][2]['requests'] if q['rid'] == request_id) == req
+        response = unique(n for n in native if n['event'] == 'native_response_received'
+                          and n['rid'] == request_id and n['attempt_id'] == req['attempt_id'])
+        assert response['http'] == 200
+        same_epoch = released['pid'] == recorded['pid'] == close_log['pid']
+        lower = released['monotonic_ns'] - response['monotonic_ns']
+        upper = recorded['monotonic_ns'] - response['monotonic_ns']
+        triples.append((request_id, response, same_epoch, lower, upper))
+        rows.append([name, request_id, release, release + 1, close_version, int(same_epoch), lower / 1e6, upper / 1e6])
+    assert len({r['pid'] for _, r, *_ in triples}) == 1
+    assert triples[-1][2] and triples[-2][2]
+    target = triples[-1][1]
+    nominal = close_log['monotonic_ns'] - target['monotonic_ns']
+    eligible = [t for t in triples if t[2]]
+    for epsilon_ms in (0, 8, 12, 16):
+        e = int(epsilon_ms * 1e6)
+        low = max(t[3] for t in eligible) - 2*e
+        high = min(t[4] for t in eligible) + 2*e
+        assert low <= high
+        # The directly ordered authority logs also give a same-clock lower bound.
+        elapsed = close_log['monotonic_ns'] - authority[rows[-1][3]-1]['monotonic_ns']
+        gap_low = max(0, nominal - high - 2*e, elapsed - 2*e)
+        gap_high = nominal - low + 2*e
+        # Avoid counting the target response's own reading error twice. The
+        # other exchanges constrain the offset; the target supplies its bracket.
+        others = [t for t in eligible if t[0] != 'B_after']
+        assert others
+        early = max(triples[-1][3], max(t[3] for t in others) - 2*e) - e
+        late = min(triples[-1][4], min(t[4] for t in others) + 2*e) + e
+        tight_low = max(0, nominal - late - e)
+        tight_high = nominal - early + e
+        assert gap_low <= tight_low <= tight_high <= gap_high
+        # Independent LP check in milliseconds. Variables are the common offset,
+        # three read errors per exchange, and the closure-log read error.
+        width = 2 + 3*len(eligible)
+        matrix, rhs = [], []
+        for i, (_, _, _, lower, upper) in enumerate(eligible):
+            release_error, provider_error, record_error = range(1+3*i, 4+3*i)
+            a = [0]*width
+            a[0], a[release_error], a[provider_error] = -1, 1, -1
+            matrix.append(a)
+            rhs.append(-lower / 1e6)
+            a = [0]*width
+            a[0], a[provider_error], a[record_error] = 1, 1, -1
+            matrix.append(a)
+            rhs.append(upper / 1e6)
+        objective = [0]*width
+        objective[0], objective[-3], objective[-1] = -1, -1, 1
+        domain = [(None, None)]+[(-epsilon_ms, epsilon_ms)]*(width-1)
+        for sign, expected in [(1, tight_low), (-1, tight_high)]:
+            fit = linprog([sign*c for c in objective], A_ub=matrix, b_ub=rhs,
+                          bounds=domain, method='highs')
+            assert fit.success and abs(nominal / 1e6 + sign*fit.fun - expected / 1e6) < 1e-7
+        bounds.append([name, epsilon_ms, len(eligible), low / 1e6, high / 1e6,
+                       tight_low / 1e6, tight_high / 1e6])
+def save(filename, fields, data):
+    with (output / filename).open('w', encoding='utf-8-sig', newline='') as fh:
+        writer = csv.writer(fh)
+        writer.writerow(fields.split())
+        writer.writerows(data)
+
+save('因果包围.csv', '任务 乙动作 放行版 结果版 关闭版 同权威进程 偏移下界毫秒 偏移上界毫秒', rows)
+save('响应至关闭.csv', '任务 单读数误差毫秒 包围数 偏移下界毫秒 偏移上界毫秒 间隔下界毫秒 间隔上界毫秒', bounds)
+for error, expected in [(8, 16), (12, 0), (16, -16)]:
+    group = [r for r in bounds if r[1] == error]
+    gap = min(r[-2] for r in group if r[0].startswith('M4')) - max(
+        r[-1] for r in group if not r[0].startswith('M4'))
+    assert gap == expected
+print(len(rows), len(bounds))

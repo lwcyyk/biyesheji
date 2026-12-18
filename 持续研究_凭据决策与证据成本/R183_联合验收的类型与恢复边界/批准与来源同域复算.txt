@@ -1,0 +1,72 @@
+from pathlib import Path
+import copy
+import csv
+import hashlib
+import json
+import sys
+
+a=Path('持续研究_凭据决策与证据成本')
+dest=next(a.glob('R183_*'))
+base=Path('凭据管理系统_R153维护版')
+manifest=json.loads((base/'manifest.json').read_bytes())
+for f in ['base/core/src/auth_lifecycle/online_state/storage.py','base/core/src/auth_lifecycle/online_state/protocol.py']:
+    assert hashlib.sha256((base/f).read_bytes()).hexdigest()==manifest[f]
+sys.path.insert(0,str((base/'base/core/src').resolve()))
+from auth_lifecycle.online_state.storage import AuthorityStore
+
+def grant_order(task):
+    return dict(approval_op='approve_'+task,caller='agentB',task=task,account='fixture',
+                audience='fixture',generation='gen',operations=['issue','userinfo'],budget=4,
+                material='synthetic_fixture')
+def initial(active):
+    return dict(grants={}, grant_ops={}, revoke_ops={}, requests={},
+                reconciliation_windows={'fixture':dict(active=active)})
+def grant(s,task,v):
+    return AuthorityStore.grant(None,s,grant_order(task),v)
+def source(s, g, rid):
+    v=s['grants'][g['grant_id']]
+    o={k:v[k] for k in ('grant_id','caller','task','account','audience','generation')}
+    # A synthetic authority-state marker for the dictionary shape at release.
+    # The adapter never processes this marker.
+    s['requests'][rid]=dict(rid=rid,phase='RESULT_AVAILABLE',origin=o,
+                           result_material={'kind':'fixture_state_marker'})
+def call(s,g,rid,kind,source_rid):
+    v=s['grants'][g['grant_id']]
+    payload={'source_rid':source_rid} if kind=='userinfo' else {}
+    req={k:v[k] for k in ('task','account','audience','generation','handle')}
+    req.update(rid=rid,operation=kind,payload=payload)
+    admitted=AuthorityStore.admit(None,s,{'caller':'agentB','request':req},20)
+    if admitted['status']!='ADMITTED':
+        return admitted, None
+    released=AuthorityStore.release(None,s,{'caller':'agentB','rid':rid,'digest':admitted['digest']},21)
+    return admitted, released
+
+rows=[]
+for stage in ('open','inactive'):
+    s=initial(False)
+    g1=grant(s,'older',1);assert g1['status']=='GRANTED'
+    source(s,g1,'existing')
+    s['reconciliation_windows']['fixture']['active']=stage=='open'
+    g2=grant(s,'newer',10)
+    assert (g2['status']=='GRANTED')==(stage=='inactive')
+    rows.append([stage,'申请新批准','-',g2['status'],'-',g2.get('reason',''),0])
+    for approval,inherited in [(g1,'existing')]+([(g2,'existing')] if stage=='inactive' else []):
+        t=copy.deepcopy(s)
+        admitted,released=call(t,approval,'read', 'userinfo', inherited)
+        assert admitted['status']=='ADMITTED'
+        same=approval is g1
+        assert (released['status']=='RELEASED')==same
+        assert t['grants'][approval['grant_id']]['reserved']==0
+        assert t['grants'][approval['grant_id']]['spent']==int(same)
+        rows.append([stage,'资源使用','同批准来源' if same else '前一批准的来源',
+                     admitted['status'],released['status'],released.get('reason',''),int(same)])
+    t=copy.deepcopy(s)
+    admitted,released=call(t,g1,'create','issue',None)
+    assert (admitted['status']=='ADMITTED')==(stage=='inactive')
+    rows.append([stage,'创建来源材料','-',admitted['status'],released['status'] if released else '-',
+                 (released or admitted).get('reason',''),int(released is not None)])
+with (dest/'批准与材料边界.csv').open('w',encoding='utf-8-sig',newline='') as f:
+    w=csv.writer(f)
+    w.writerow('窗口 操作 来源归属 受理结果 放行结果 原因 已扣增量'.split())
+    w.writerows(rows)
+print(len(rows))

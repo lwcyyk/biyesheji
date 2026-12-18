@@ -1,0 +1,77 @@
+from pathlib import Path
+import hashlib,json
+
+a=Path('持续研究_凭据决策与证据成本')
+old=next(a.glob('R195_*'))
+p=old/'真实冷恢复复测.txt'
+assert hashlib.sha256(p.read_bytes()).hexdigest()==json.loads((old/'核对清单.json').read_bytes())[p.name]
+script=p.read_text('utf-8')
+ns={}
+exec(script[:script.index('\nimport sys\nassert len(sys.argv)')],ns)
+prefix=ns['prefix']
+body=ns['body']
+def replace_once(text,old,new):
+    assert text.count(old)==1,old
+    return text.replace(old,new,1)
+prefix=replace_once(prefix,"dest=next(a.glob('R195_*'))","dest=next(a.glob('R196_*'))")
+start=prefix.index("    patch='''")
+end=prefix.index("        state=require",start)
+prefix=prefix[:start]+"""    patch='''        lab.stop("provider")
+        marker=root/"control"/"encrypted_not_appended"
+        hook_code=chr(10).join([
+            "import json,sys,time",
+            "from pathlib import Path",
+            "import auth_lifecycle.online_state.native_provider as provider",
+            "from auth_lifecycle.online_state.services import serve",
+            "root=Path(sys.argv[1])",
+            "original=provider.AESGCM",
+            "class ObservedCipher:",
+            "    def __init__(self,key):self._cipher=original(key)",
+            "    def decrypt(self,*args):return self._cipher.decrypt(*args)",
+            "    def encrypt(self,nonce,payload,aad):",
+            "        raw=self._cipher.encrypt(nonce,payload,aad)",
+            '        if aad==b"native-inbox-v1" and json.loads(payload)["rid"]=="B_after":',
+            '            (root/"control"/"encrypted_not_appended").touch()',
+            "            time.sleep(30)",
+            "        return raw",
+            "provider.AESGCM=ObservedCipher",
+            "serve('provider',root)"])
+        ready=root/"control"/"provider_ready.json"
+        ready.unlink(missing_ok=True)
+        output=(root/"control"/"provider_before_append.stderr").open("wb")
+        lab.streams.append(output)
+        env=dict(os.environ,PYTHONDONTWRITEBYTECODE="1",PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+        process=subprocess.Popen([sys.executable,"-B","-c",hook_code,str(root)],env=env,
+            stdout=output,stderr=output,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        lab.processes["provider"]=process
+        wait_file(ready,8)
+        assert json.loads(ready.read_text())["pid"]==process.pid
+        lab.log.emit("started",role="provider",child_pid=process.pid)
+        inbox=root/"provider"/"native_inbox.jsonl"
+        before=inbox.read_bytes()
+        pending_b=lab.async_call("agentB","call",b_after)
+        wait_file(marker,8)
+        assert inbox.read_bytes()==before
+        lab.stop("provider")
+        lost_b=require(pending_b.result(timeout=8),"UNKNOWN")
+        prior_controller=lab.processes["controller"]
+        lab.stop("controller")
+        lab.start("provider")
+        lab.start("controller")
+        assert prior_controller.poll() is not None and process.poll() is not None
+        assert lab.processes["provider"].pid!=process.pid
+        assert lab.processes["controller"].pid!=prior_controller.pid
+        assert inbox.read_bytes()==before
+"""+prefix[end:]
+prefix=replace_once(prefix,'expected="RESULT_AVAILABLE" if profile["durable_inbox"] else "UNKNOWN"', 'expected="UNKNOWN"')
+prefix=replace_once(prefix,'"inbox_present":(root/"provider/native_inbox.jsonl").is_file(),"original_method_http":method_status',
+                      '"inbox_present":inbox.is_file(),"original_method_http":method_status,"inbox_rows_at_cut":len(before.splitlines()),"inbox_unchanged":inbox.read_bytes()==before')
+# The old closing path is the expected conservative branch, while inbox is enabled.
+body=replace_once(body,"'durable_inbox':DURABLE","'durable_inbox':True")
+body=replace_once(body,"assert truth['inbox_present']==DURABLE","assert truth['inbox_present'] and truth['inbox_unchanged']")
+body=replace_once(body,"('启用收件箱.json' if DURABLE else '关闭收件箱.json')","'保存前中断结果.json'")
+env={'DURABLE':False,'os':__import__('os')}
+# run_case executes in the namespace of the frozen module. Supply os only for
+# the fixture launcher, which otherwise uses the original process setup.
+prefix=replace_once(prefix,'ns=dict(vars(accept),closing=closing)','ns=dict(vars(accept),closing=closing,os=os)')
+exec(compile(prefix+body,'R196-before-inbox-write','exec'),env)

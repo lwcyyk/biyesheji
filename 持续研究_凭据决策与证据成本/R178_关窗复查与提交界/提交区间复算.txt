@@ -1,0 +1,119 @@
+from pathlib import Path
+import csv
+import hashlib
+import json
+
+research = Path('持续研究_凭据决策与证据成本')
+output = next(research.glob('R178_*'))
+prior = next(research.glob('R177_*'))
+script = prior / '原生日志对时复算.txt'
+assert hashlib.sha256(script.read_bytes()).hexdigest() == json.loads((prior/'核对清单.json').read_bytes())[script.name]
+exec(script.read_text('utf-8').split('rows = []', 1)[0])
+output = next(research.glob('R178_*'))
+
+def read_indexed(base, root, rel, index):
+    path = base / rel
+    data = path.read_bytes()
+    assert hashlib.sha256(data).hexdigest() == index[path.relative_to(root).as_posix()]
+    return list(map(json.loads, data.splitlines()))
+
+def tick(event):
+    return event['monotonic_ns']
+
+def ms(x):
+    return x / 1000000
+
+results = []
+sweep = []
+for name, first, last, outcome, receipt, events in cases():
+    root_name = {'3': 'reconciliation', '4': 'unidentified', '6': 'isolation'}[name[1]]
+    root = Path(f'mainline_native_{root_name}_v1')
+    base = root / 'batch01' / name / 'trusted' if name.startswith('M6') else root / 'raw/batch01' / name
+    idx = root / ('EVIDENCE_INDEX.json' if name.startswith('M6') else 'DELIVERY_MANIFEST.json')
+    index = {r['path']:r['sha256'] for r in json.loads(idx.read_bytes())['files']}
+    sql = read_indexed(base, root, 'authority/database_ops.jsonl', index)
+    transport = [r for r in read_indexed(base, root, 'authority/transport.jsonl', index)
+                 if r['operation'] != 'recover']
+    native = read_indexed(base, root, 'provider/native_events.jsonl', index)
+    transactions = [sql[i:i+5] for i, r in enumerate(sql) if r['kind'] == 'BEGIN']
+    assert sum(r['kind']=='COMMIT' for r in sql)==len(transactions)==len(transport)==last['version']
+    for tran, response in zip(transactions, transport):
+        assert [r['kind'] for r in tran] == ['BEGIN','SELECT','UPDATE','INSERT','COMMIT']
+        assert len({r['pid'] for r in tran+[response]}) == 1
+        assert [r['number'] for r in tran] == list(range(tran[0]['number'],tran[0]['number']+5))
+        assert list(map(tick, tran+[response])) == sorted(map(tick, tran+[response]))
+    if events:
+        assert [op for _,op,_ in events] == [r['operation'] for r in transport]
+    close = outcome['closure']['version']
+    end = transport[close-1]
+    assert (end['operation'],end['status']) == ('save_reconciliation','CLOSED')
+    _, query, write, _, commit = transactions[close-1]
+    grant_phases = []
+    ref = None
+    for rid in ('B0','B_inside','B_after'):
+        req = unique(q for q in last['requests'] if q['rid']==rid and q['origin']['caller']=='agentB')
+        assert req['origin']['grant_id'] == (ref or req['origin']['grant_id'])
+        ref = req['origin']['grant_id']
+        rel = req['release_version']
+        a,b = transport[rel-1:rel+1]
+        assert (a['operation'],a['status'],b['operation'],b['status']) == ('release','RELEASED','record','RESULT_AVAILABLE')
+        ev = unique(q for q in native if q['event']=='native_response_received' and q['rid']==rid and q['attempt_id']==req['attempt_id'])
+        assert ev['http']==200
+        grant_phases.append((a,b,ev))
+    assert len({z['pid'] for _,_,z in grant_phases}) == 1
+    current = unique(g for g in last['approvals'] if g['grant_id']==ref)
+    assert current['active']
+    a,b,obs = grant_phases[-1]
+    assert a['pid']==b['pid']==end['pid']
+    release = unique(q['release_version'] for q in last['requests'] if q['rid']=='B_after')
+    assert all(r['operation'] not in ('revoke','grant') for r in transport[release-1:close])
+    snapshots = 0
+    for version, _, state in events:
+        if release <= version <= close:
+            assert unique(g for g in state['approvals'] if g['grant_id']==ref)['active']
+            request = unique(q for q in state['requests'] if q['rid']=='B_after')
+            assert request['phase'] == ('DISPATCHED_UNKNOWN' if version==release else 'RESULT_AVAILABLE')
+            snapshots += 1
+    results.append([name,release,close,snapshots,ms(tick(write)-tick(query)),ms(tick(commit)-tick(write)),ms(tick(end)-tick(commit))])
+    anchors = [(l,r,z) for l,r,z in grant_phases[:-1] if l['pid']==r['pid']==end['pid']]
+    assert anchors
+    for eps in (0,8,12,16):
+        e = eps * 1000000
+        low_offset = max(tick(l)-tick(z) for l,r,z in anchors)-2*e
+        high_offset = min(tick(r)-tick(z) for l,r,z in anchors)+2*e
+        p_min = max(tick(a),tick(obs)+low_offset)-e
+        p_max = min(tick(b),tick(obs)+high_offset)+e
+        assert p_min <= p_max
+        endpoints = [(query,write),(commit,end)]
+        spans = [x for lo,hi in endpoints for x in (ms(tick(lo)-e-p_max),ms(tick(hi)+e-p_min))]
+        assert spans[0] <= spans[1] and spans[2] <= spans[3] and spans[0]>0
+        # Remove absolute times for the independent generic LP check.
+        # Variables: adapter offset, true response time, check time, commit time.
+        center=tick(obs)
+        base_bounds = [(ms(low_offset),ms(high_offset)),(ms(tick(a)-center-e),ms(tick(b)-center+e))]
+        base_bounds += [(ms(tick(lo)-center-e),ms(tick(hi)-center+e)) for lo,hi in endpoints]
+        matrix = [[-1,1,0,0],[1,-1,0,0],[0,1,-1,0],[0,0,1,-1]]
+        for i, objective in enumerate(([0,-1,1,0],[0,-1,0,1])):
+            for direction, expected in [(1,spans[2*i]),(-1,spans[2*i+1])]:
+                fit = linprog([direction*x for x in objective], A_ub=matrix, b_ub=[eps,eps,0,0],
+                              bounds=base_bounds,method='highs')
+                assert fit.success and abs(direction*fit.fun-expected)<1e-7
+        sweep.append([name,eps,*spans])
+def write(name, head, rows):
+    with (output/name).open('w',encoding='utf-8-sig',newline='') as f:
+        csvout = csv.writer(f)
+        csvout.writerow(head.split())
+        csvout.writerows(rows)
+write('权威复查取证.csv','任务 乙放行版 关闭版 逐版权威快照数 读前至更新前毫秒 更新前至提交前毫秒 提交前至成功日志毫秒',results)
+write('复查与提交时间界.csv','任务 单读数误差毫秒 响应到复查下界 响应到复查上界 响应到提交下界 响应到提交上界',sweep)
+deadlines = []
+for name, eps, read_low, read_high, commit_low, commit_high in sweep:
+    if eps != 8:
+        continue
+    for end, lo, hi in [('复查',read_low,read_high),('提交',commit_low,commit_high)]:
+        for deadline in (190,210,361,377):
+            result = '期间内' if hi < deadline else '已到期' if lo >= deadline else '无法确定'
+            deadlines.append([name,end,deadline,result])
+assert [r[-1] for r in deadlines if r[0]=='M4-01' and r[2]==361] == ['期间内','无法确定']
+write('期限条件演示.csv','任务 端点 假定期限毫秒 判定',deadlines)
+print(len(results),len(sweep))

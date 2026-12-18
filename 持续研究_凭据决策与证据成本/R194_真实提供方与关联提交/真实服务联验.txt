@@ -1,0 +1,156 @@
+from pathlib import Path
+from textwrap import dedent
+from contextlib import closing
+import hashlib
+import inspect
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+repo=Path.cwd()
+a=repo/'持续研究_凭据决策与证据成本'
+dest=next(a.glob('R194_*'))
+old=next(a.glob('R191_*'))
+appfile=old/'应用正常入口.txt'
+assert hashlib.sha256(appfile.read_bytes()).hexdigest()==json.loads((old/'核对清单.json').read_bytes())[appfile.name]
+app_source=appfile.read_text('utf-8')
+sys.path.insert(0,str(repo/'auth-lifecycle/src'))
+from auth_lifecycle.online_state import reconciliation_acceptance as accept
+
+original=repo/'auth-lifecycle/.runtime/l1'
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+assert sha(original/'downloads/casdoor_Windows_x86_64.zip')=='24457f4383e33639d851514ddbb49fcaac85fca630f4736901c14d13a1114b32'
+source_db=original/'casdoor-l1.db'
+before={name:sha(original/name) for name in ('casdoor-l1.db','casdoor.conf','secrets.json')}
+def note(**kw):
+    print(json.dumps(kw,ensure_ascii=False),flush=True)
+def commit_case(batch,case_dir,profile,model,window_id):
+    run=dedent(inspect.getsource(accept.run_case))
+    run=run.replace('def run_case(batch, root, profile, model, scenario):',
+                    'def run_case(batch, root, profile, model, scenario, window_id):',1)
+    assert '"window_id": "window1"' in run
+    run=run.replace('"window_id": "window1"','"window_id": window_id')
+    ns=dict(vars(accept))
+    exec(compile(run,'R194-input-window','exec'),ns)
+    return ns['run_case'](batch,case_dir,profile,model,'M3-01',window_id)
+
+with tempfile.TemporaryDirectory(prefix='r194-native-fixture-') as td:
+    t=Path(td)
+    runtime=t/'runtime';runtime.mkdir()
+    with socket.socket() as probe:probe.bind(('127.0.0.1',18081))
+    for folder in ('dist','downloads'):(runtime/folder).mkdir()
+    dist=runtime/'dist/casdoor'
+    shutil.copytree(original/'dist/casdoor',dist,ignore=shutil.ignore_patterns('logs','tmp'))
+    for name in ('logs','tmp'):(dist/name).mkdir(exist_ok=True)
+    shutil.copyfile(original/'downloads/casdoor_Windows_x86_64.zip',runtime/'downloads/casdoor_Windows_x86_64.zip')
+    shutil.copyfile(original/'secrets.json',runtime/'secrets.json')
+    with closing(sqlite3.connect(source_db.as_uri()+'?mode=ro',uri=True)) as db1, closing(sqlite3.connect(runtime/'casdoor-l1.db')) as db2:
+        db1.backup(db2)
+    cfg=(original/'casdoor.conf').read_text('utf-8')
+    for key,value in {'dataSourceName':'file:'+(runtime/'casdoor-l1.db').as_posix()+'?cache=shared',
+                      'frontendBaseDir':dist.as_posix()}.items():
+        cfg,n=re.subn(r'(?m)^'+key+r'\s*=.*$',lambda match:f'{key} = {value}',cfg)
+        assert n==1
+    assert re.search(r'(?m)^httpaddr\s*=\s*127\.0\.0\.1\s*$',cfg)
+    (runtime/'casdoor.conf').write_text(cfg,'utf-8')
+    batch=t/'batch'
+    (batch/'secure').mkdir(parents=True)
+    accept.protect_directory(batch/'secure')
+    actor_name='l1-m3-'+secrets.token_hex(5)
+    accept.create_budget(batch,'R194-isolated-local', [actor_name],accept.LIMITS,160,1,1,2400,point_reads=True)
+    case_dir=batch/'case'
+    model=accept.source_model(batch,repo/'auth-lifecycle')
+    env={k:v for k,v in os.environ.items() if not k.lower().startswith('casdoor')}
+    flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    with (t/'provider.stderr').open('wb') as log,(t/'application.stderr').open('wb') as app_log:
+        service=subprocess.Popen([str(dist/'casdoor.exe'),'--config',str(runtime/'casdoor.conf')],cwd=dist,
+                                    env=env,stdout=log,stderr=log,creationflags=flags)
+        app=None
+        admin=template=actor=None
+        cleanup=None
+        try:
+            for _ in range(120):
+                if service.poll() is not None:raise RuntimeError('COLD_ISOLATED_SERVICE_EXITED')
+                try:
+                    with socket.create_connection(('127.0.0.1',18081),.3):break
+                except OSError:time.sleep(.25)
+            else:raise TimeoutError('ISOLATED_LISTENER_TIMEOUT')
+            admin,template,original_settings=accept.preflight(batch,runtime)
+            note(stage='official_release_preflight')
+            apphome=repo/'凭据管理系统_R153维护版/base'
+            app_profile=str(t/'application')
+            password=secrets.token_urlsafe(24)
+            def start_app(mode):
+                p=subprocess.Popen([sys.executable,'-B','-X','utf8','-c',app_source],cwd=apphome,
+                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=app_log,encoding='utf-8',creationflags=flags)
+                send(p,dict(mode=mode,profile=app_profile,password=password))
+                return p
+            def send(p,data):
+                p.stdin.write(json.dumps(data)+'\n')
+                p.stdin.flush()
+            def receive(p):
+                from concurrent.futures import ThreadPoolExecutor
+                pool=ThreadPoolExecutor(max_workers=1)
+                try:
+                    response=pool.submit(p.stdout.readline).result(timeout=100)
+                    assert response,'local app did not report'
+                    return json.loads(response)
+                finally:
+                    pool.shutdown(wait=False,cancel_futures=True)
+            app=start_app('prepare')
+            initial=receive(app)
+            assert not initial['consumed'] and initial['p0']=='COMMITTED'
+            window='app_'+initial['commit']
+            note(stage='application_publication_ready')
+            actor=accept.create_actor(admin,batch,actor_name)
+            profile={**template,'actor':actor,'durable_inbox':False,'identifier_journal':True}
+            outcome=commit_case(batch,case_dir,profile,model,window)
+            note(native_outcome=outcome['status'],closure=outcome.get('closure',{}).get('status'),error=outcome.get('exception_type'))
+            assert outcome['status']=='OBSERVED' and outcome['closure']['status']=='CLOSED'
+            closed=outcome['closure']['receipt']
+            assert closed['evidence']['packet']['context']['window']['window_id']==window
+            with (t/'score.stderr').open('wb') as scorer_log:
+                p=subprocess.run([sys.executable,'-B',str(repo/'auth-lifecycle/scripts/score_reconciliation.py'),
+                                  '--case',str(case_dir)],stdout=scorer_log,stderr=scorer_log,timeout=30)
+            score=json.loads((case_dir/'scorer/result.json').read_bytes())
+            note(score=score['status'])
+            assert not p.returncode and score['status']=='PASS_CLOSED'
+            send(app,'consume')
+            consumed=receive(app)
+            assert consumed['consumed'] and consumed['commit']==initial['commit']
+            send(app,'stop')
+            assert app.wait(timeout=20)==0
+            app=start_app('open')
+            reopened=receive(app)
+            assert app.wait(timeout=20)==0
+            assert reopened['consumed'] and reopened['commit']==initial['commit']
+            observations=dict(preflight=True,closure='CLOSED',native_score=score['status'],
+                              application_state=reopened['joint'],same_commit=True,application_p0=initial['p0'],
+                              application_source=initial['source'],window_ref_in_receipt=True,
+                              native_obligations=len(outcome['final_state']['obligations']))
+        finally:
+            if app is not None and app.poll() is None:
+                app.kill();app.wait(timeout=8)
+            try:
+                if actor is not None:
+                    cleanup=accept.cleanup_actor(admin,batch,{**template,'actor':actor},case_dir)
+                    note(cleaned=cleanup.get('account_absent'),observed_access_rejected=cleanup.get('all_observed_access_rejected'))
+            finally:
+                if service.poll() is None:service.terminate()
+                service.wait(timeout=15)
+    observations['archive_unchanged']=all(sha(original/k)==v for k,v in before.items())
+    assert observations['archive_unchanged']
+    observations['temporary_account_absent']=cleanup['account_absent']
+    observations['observed_access_rejected']=cleanup['all_observed_access_rejected']
+    with closing(sqlite3.connect(batch/'native_budget.db')) as connection:
+        observations['native_count_by_category']=dict(connection.execute('SELECT category,COUNT(*) FROM requests GROUP BY category'))
+    (dest/'真实服务联验结果.json').write_text(json.dumps(observations,ensure_ascii=False,indent=2),'utf-8')
+    note(**observations)

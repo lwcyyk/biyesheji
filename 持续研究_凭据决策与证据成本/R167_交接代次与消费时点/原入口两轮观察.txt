@@ -1,0 +1,86 @@
+from pathlib import Path
+import sys,os,hashlib,json,threading,secrets,tempfile,sqlite3
+from contextlib import closing
+d=next(Path('持续研究_凭据决策与证据成本').glob('R167_*')).resolve()
+b=Path('凭据管理系统_R153维护版').resolve()
+for k,h in json.loads((b/'manifest.json').read_bytes()).items():assert hashlib.sha256((b/k).read_bytes()).hexdigest()==h
+os.chdir(b/'base');sys.path.insert(0,os.getcwd())
+import maintenance as system,joint
+mon=sys.monitoring;tool=mon.PROFILER_ID
+mon.use_tool_id(tool,'observe')
+with tempfile.TemporaryDirectory(prefix='joint-observation-') as tmp,(d/'临时库.jsonl').open('x',encoding='utf8') as log:
+ m=system.Manager(Path(tmp)/'profile')
+ def emit(stage,**kw):
+  print(json.dumps(dict(stage=stage,run=run,**kw),ensure_ascii=False),file=log,flush=True)
+ def body(action,**kw):
+  s=m.state()
+  return dict(action=action,id=i,version=s.get('version'),session=s.get('session'),**kw)
+ def act(action,**kw):return m.api(body(action,**kw))
+ def item():return next(x for x in m.state()['items'] if x['id']==i)
+ def snap(label):
+  v=m.lab.view();x=item();j=x['joint']
+  assert all(g['account']==i for g in v['approvals'])
+  assert all(q['origin']['account']==i for q in v['requests'])
+  A=[q for q in v['requests'] if q['origin']['caller']=='agentA']
+  B=[q for q in v['requests'] if q['origin']['caller']=='agentB']
+  assert set(v['obligations'])=={q['rid'] for q in A}
+  assert all(q['phase']=='RESULT_AVAILABLE' for q in B)
+  assert not v['disposals'] and len(A)==2
+  assert any(q['rid']==rid and q['phase'] in ['DISPATCHED_UNKNOWN','QUARANTINED'] for q in A)
+  emit(label,version=v['version'],worker=m.lab.name,generation=m.lab.generation,approved=len(v['approvals']),unknown=sum(q['phase']=='DISPATCHED_UNKNOWN' for q in A),pending=len(v['obligations']),B_available=len(B),applied=x['applied']==x['head'],state=j['state'],same_session=j['sameSession'],same_worker=j['sameWorker'],confirmed=bool(j.get('consumption')))
+  points[label]=v
+ def entry(code,offset):snap('enter')
+ def leave(code,offset,value):snap('return')
+ mon.register_callback(tool,mon.events.PY_START,entry)
+ mon.register_callback(tool,mon.events.PY_RETURN,leave)
+ records=[];run=0;i='sample';pw=secrets.token_urlsafe(24)
+ try:
+  act('create',password=pw)
+  for run in [1,2]:
+   points={}
+   i=act('add',name='合成'+str(run),kind='密码',site='fixture'+str(run)+'.test',account='trial',secret=secrets.token_urlsafe(24))['focus']
+   act('send');act('adopt');act('grant',role='A',budget=4)
+   act('execute',role='A',op='observe');rid=item()['pending'][0]['rid']
+   act('execute',role='A',op='stage');act('grant',role='B',budget=2);act('revoke',role='A')
+   joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+   j=item()['joint']
+   assert j['diagnosis']['status']=='COMMITTED' and j['unknown']==1 and not j['execution_authorized'] and j['provider_origin']=='UNVERIFIED'
+   snap('review')
+   act('transfer',confirm=True,ref=j['id']);snap('switch')
+   sw=item()['joint']['switch']
+   assert sw['before']==sw['after']==joint.digest(points['review'])==joint.digest(points['switch'])
+   act('execute',role='B',op='publish');snap('publish')
+   if run==1:act('settle',rid=rid);snap('settle')
+   mon.set_local_events(tool,system.Manager.consume.__code__,mon.events.PY_START|mon.events.PY_RETURN)
+   try:act('execute',role='B',op='consume')
+   finally:mon.set_local_events(tool,system.Manager.consume.__code__,0)
+   snap('saved')
+   assert points['enter']==points['return']==points['saved']
+   if run==2:act('settle',rid=rid);snap('settle')
+   snap('end')
+   x=item();j=x['joint'];live=points['end']
+   assert all(j[k]['usedReviewedApproval'] and j[k]['commit']==x['head'] for k in ['publication','consumption'])
+   assert x['pub']==2 and x['head']==x['applied']==system.head(m.repo,i) and j['state']=='READ_CONFIRMED'
+   assert joint.vault_readback(m)
+   root=m.lab.main.root
+   with closing(sqlite3.connect((root/'authority'/'authority.db').as_uri()+'?mode=ro',uri=True)) as db:
+    events={v:json.loads(raw)['state'] for v,raw in db.execute('SELECT version,projection FROM authority_events ORDER BY version')}
+   assert list(events)==list(range(1,live['version']+1))
+   for v in points.values():
+    assert all(v[k]==o for k,o in events[v['version']].items())
+   emit('validated',versions=len(events),projection_checks=len(points),p0=j['diagnosis']['status'],switch_keys=sorted(sw),read_keys=sorted(j['consumption']),switch_verified=True,application_commit=True,local_save=True)
+   if records:
+    prev=records[0];old=next(q for q in m.state()['items'] if q['id']==prev[0]);oj=old['joint']
+    assert not oj['sameSession'] and not oj['sameWorker'] and oj['switch']==prev[1] and oj['state']=='READ_CONFIRMED'
+    keys=['version','generation','sender','receiver','open','grants','requests','charged','reserved','scope','topology','matched']
+    emit('compare',same_fields=[k for k in keys if prev[1][k]==sw[k]],same_digest=prev[1]['after']==sw['after'],same_authority_dir=prev[2]==root,same_item=i==prev[0],old_session=oj['sameSession'],old_worker=oj['sameWorker'],old_application=old['applied']==old['head']==oj['consumption']['commit']==system.head(m.repo,old['id']),live_cases=sum(y['joint']['sameSession'] for y in m.state()['items']),historical_reads=sum(y['joint']['state']=='READ_CONFIRMED' for y in m.state()['items']))
+   records.append((i,sw,root))
+   act('lock');act('open',password=pw)
+   assert m.lab is None
+   for y in m.state()['items']:
+    assert y['joint']['state']=='READ_CONFIRMED' and not y['joint']['sameSession'] and not y['joint']['sameWorker']
+    assert y['head']==y['applied']==y['joint']['consumption']['commit']==system.head(m.repo,y['id'])
+   emit('reopened',retained=len(m.state()['items']),live_authority=False)
+   print(run,'ok',flush=True)
+ finally:
+  m.lock();m.guard.stream.close();mon.free_tool_id(tool)
