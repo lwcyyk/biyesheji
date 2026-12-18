@@ -1,0 +1,77 @@
+from pathlib import Path
+import os,sys,base64,hashlib,json,csv,itertools
+from datetime import datetime,timezone
+sys.path.insert(0,str(Path(os.environ['TEMP'])/'V27-public-ec-20261216-d4ef25'/'xmltools'))
+import xmlsec
+from lxml import etree as et
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding,PublicFormat
+A=Path('持续研究_凭据决策与证据成本')
+D=next(A.glob('R138_*'))
+def sha(b):return hashlib.sha256(b).hexdigest()
+def time(s):
+ t=datetime.fromisoformat(s)
+ assert t.tzinfo
+ return t.astimezone(timezone.utc)
+def emit(name,rows):
+ with (D/name).open('x',encoding='utf-8-sig',newline='') as f:csv.writer(f).writerows(rows)
+summary=[['表','签名数学验证','原件摘要','截止UTC','条目','时间并列','共同记录同类对','状态交叉对','相邻同类双granted','证书双向差','公钥双向差']]
+pairs=[['表','第一序位','第二序位','类型','首次状态UTC','首次状态','相反状态UTC','相反状态']]
+identity=[['表','序位','类型','前起点','后起点','前证书数','后证书数','证书交','前公钥数','后公钥数','公钥交']]
+for ent in json.loads(next(A.glob('R07_*/独立库复核.json')).read_text('utf-8-sig')):
+ c=ent['territory']
+ data=(A/'.aris/public_source_20261216'/(c+'.xml')).read_bytes()
+ assert sha(data)==ent['source_sha256'] and ent['valid']
+ root=et.fromstring(data,et.XMLParser(load_dtd=False,resolve_entities=False,no_network=True))
+ ds='{http://www.w3.org/2000/09/xmldsig#}'
+ sig=root.find(ds+'Signature')
+ certs=[base64.b64decode(x.text) for x in sig.findall(ds+'KeyInfo/'+ds+'X509Data/'+ds+'X509Certificate')]
+ key=next(x for x in certs if sha(x)==ent['certificate_sha256'])
+ assert '' in [x.get('URI') for x in sig.findall(ds+'SignedInfo/'+ds+'Reference')]
+ xmlsec.tree.add_ids(root,['Id','ID'])
+ ctx=xmlsec.SignatureContext()
+ ctx.key=xmlsec.Key.from_memory(key,xmlsec.KeyFormat.CERT_DER,None)
+ ctx.verify(sig)
+ cut=min(time(root.findtext('{*}SchemeInformation/{*}ListIssueDateTime')),time(sig.findtext('.//{*}SigningTime')))
+ items=root.findall('{*}TrustServiceProviderList/{*}TrustServiceProvider/{*}TSPServices/{*}TSPService')
+ history={}
+ amb=double=cdiff=pdiff=eligible=cross=0
+ for i,item in enumerate(items,1):
+  seq=[]
+  for r in [item.find('{*}ServiceInformation')]+item.findall('{*}ServiceHistory/{*}ServiceHistoryInstance'):
+   st=time(r.findtext('{*}StatusStartingTime'))
+   ty=r.findtext('{*}ServiceTypeIdentifier')
+   status=r.findtext('{*}ServiceStatus')
+   certset={base64.b64decode(t.text) for t in r.findall('{*}ServiceDigitalIdentity/{*}DigitalId/{*}X509Certificate')}
+   pub={sha(x509.load_der_x509_certificate(b).public_key().public_bytes(Encoding.DER,PublicFormat.SubjectPublicKeyInfo)) for b in certset}
+   seq.append((st,ty,status.rsplit('/',1)[-1],set(map(sha,certset)),pub))
+  if len(set(x[0] for x in seq))!=len(seq):
+   amb+=1
+   continue
+  h=history[i]=sorted(x for x in seq if x[0]<=cut)
+  for x,y in zip(h,h[1:]):
+   if x[1]!=y[1] or x[2]!='granted' or y[2]!='granted':continue
+   double+=1
+   cdiff+=bool(x[3]-y[3] and y[3]-x[3])
+   pdiff+=bool(x[4]-y[4] and y[4]-x[4])
+   identity.append([c,i,x[1],x[0],y[0]]+[n for k in (3,4) for n in (len(x[k]),len(y[k]),len(x[k]&y[k]))])
+ for i,j in itertools.combinations(history,2):
+  seen={}
+  hit=False
+  for t in sorted({x[0] for z in (i,j) for x in history[z]}):
+   x,y=[next((x for x in reversed(history[z]) if x[0]<=t),None) for z in (i,j)]
+   if not x or not y or x[1]!=y[1]:continue
+   hit=True
+   if (x[2]=='granted')==(y[2]=='granted'):continue
+   side=x[2]=='granted'
+   if (x[1],not side) in seen:
+    pairs.append([c,i,j,x[1],*seen[x[1],not side],t,x[2]+'/'+y[2]])
+    cross+=1
+    break
+   seen.setdefault((x[1],side),(t,x[2]+'/'+y[2]))
+  eligible+=hit
+ summary.append([c,True,sha(data),cut,len(items),amb,eligible,cross,double,cdiff,pdiff])
+ print(c,summary[-1][4:])
+emit('原件统计.csv',summary)
+emit('状态交叉.csv',pairs)
+emit('相邻身份.csv',identity)

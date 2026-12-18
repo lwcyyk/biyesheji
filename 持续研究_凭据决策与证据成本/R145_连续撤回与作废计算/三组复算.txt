@@ -1,0 +1,81 @@
+from pathlib import Path
+import csv,hashlib,json
+D=next(Path('持续研究_凭据决策与证据成本').glob('R145_*'))
+B=Path('凭据管理系统_R116维护版/base')
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def one(rows,**p):
+ r,=[r for r in rows if all(r.get(k)==v for k,v in p.items())]
+ return r
+def ms(x):return round(x/1e6,3)
+def emit(name,rows):
+ with (D/name).open('x',encoding='utf-8-sig',newline='')as f:csv.writer(f).writerows(rows)
+summary=[['条件','背景撤回次数','P0提交','未收录','收录','P0合计毫秒','未收录诊断毫秒','失效后诊断余段毫秒','首项读回毫秒','三项读回毫秒']]
+detail=[['条件','序号','收录','轮内撤回','诊断','WSL','脚本前四段','编译','双方进程','撤回后余段','编译余段下界','双方余段下界','两段保守合计_按99%','命中']]
+cuts=[['条件','背景项','交互起点','提交到按钮消失','显示核验中','处理时间','进入撤回到收到确认后记账']]
+for case,expected in [('same',[2,0,0,0]),('defer',[0,0,0]),('apart',[1,1,0,0,0])]:
+ tag='ui_'+case
+ for mode in ('first','cold'):
+  s=tag+'_'+mode
+  p=json.loads((D/(s+'进程.json')).read_bytes())
+  assert p['entry']==sha(B/'maintenance.py') and p['manifest']==sha(B/'文件清单.sha256')
+  assert p['app_exit']==p['driver_exit']==p['error_bytes']==0
+  if mode=='cold':assert p['core_equal'] and p['stable_equal']
+  data=list(map(json.loads,(D/(s+'.jsonl')).read_bytes().splitlines()))
+  assert data[-1]['kind']=='closed' and all(not x.get('errors') and not x.get('external') for x in data)
+  one(data,kind='complete')
+  if mode=='first':z=data
+  pp=[x for x in data if x['kind']=='projection']
+  assert len(pp)==(6 if mode=='first' else 3)
+  for phase in (['immediate','end']if mode=='first'else['cold']):
+   for k in range(3):
+    x=one(pp,k=k,phase=phase)
+    assert all(x[n]for n in ('pubLine','readLine','matched','p0','version2','sameWrite','sameTicket','sameCommit','originalCommit','actors','readText','uiCount'))
+    assert x['state']=='READ_CONFIRMED' and x['source']=='UNVERIFIED' and not x['auth']
+    assert x['confirm']==x['pub']==x['read']==1 and x['reserved']==0 and x['grants']==6
+    assert x['version']==[20,27,33][k] and x['requests']==x['charged']==4+2*k and x['open']==4
+    assert x['pending']==(['QUARANTINED'] if k==0 else []) and x['unknown']==int(k==0)
+ epoch=one(z,kind='epoch')['ms']
+ discards=[x for x in z if x['kind']=='discard']
+ assert len(discards)==sum(bool(a) for a in expected) and all(not x['transfer']for x in discards)
+ e=list(map(json.loads,(D/(tag+'_first_server.jsonl')).read_bytes().splitlines()))
+ ids=lambda name:sorted({x['entry']for x in e if x['job']==name})
+ def at(i,method,event='return'):return one(e,entry=i,method=method,event=event)['ns']
+ assert len(ids('revoke'))==3 and len(ids('handoff'))==3
+ bg=ids('revoke')[1:]
+ for k,b in enumerate(bg,1):
+  intent=one(z,kind='intent',k=k)['ms'];sub=one(z,kind='submit_cut',k=k)['ms'];ack=one(z,kind='withdrawn',k=k)
+  assert intent<=sub<ack['ms'] and ack['working']==(case!='defer')
+  assert b<=at(b,'revoke','call')<at(b,'record','call')<at(b,'revoke')<=at(b,'do_POST')
+  cuts.append([case,k,round(intent-epoch,1),round(ack['ms']-sub,1),ack['working'],ms(at(b,'do_POST')-b),ms(at(b,'record','call')-at(b,'revoke','call'))])
+ ver=ids('verification_job')
+ assert len(ver)==len(expected)
+ total=waste=tail=0
+ for j,t in enumerate(ver):
+  start=at(t,'diagnostic','call');end=at(t,'diagnostic')
+  res=one(e,entry=t,method='diagnostic',event='return')
+  assert res['committed'] and res['matched']
+  ok=one(e,entry=t,method='accept',event='return')['accepted']
+  assert ok==one(e,entry=t,method='verification_job',event='return')['accepted']
+  during=[b for b in bg if start<b<at(b,'do_POST')<end]
+  assert len(during)==expected[j] and ok==(not during)
+  w=one(e,entry=t,method='wsl')
+  ts=w['marks'];c=w['compile_ns'];p=w['pair_ns'];dur=end-start
+  assert not w['hit'] and len(ts)==8 and ts==sorted(ts)
+  assert start<w['ns']<=end and dur>=w['wsl_ns']>=ts[-1]-ts[0] and ts[5]-ts[4]>=c+p
+  pre=ts[4]-ts[0];total+=dur
+  parts=[None]*4
+  if during:
+   elapsed=at(during[0],'do_POST')-start
+   def rem(rate):
+    a=rate*pre;b=rate*c;f=rate*p
+    return max(0,min(b,a+b-elapsed)),max(0,min(f,a+b+f-elapsed))
+   l,m=rem(1)
+   assert l+m<=dur-elapsed
+   parts=[ms(dur-elapsed),ms(l),ms(m),ms(sum(rem(.99)))]
+   tail+=dur-elapsed;waste+=dur
+  detail.append([case,j+1,ok,len(during),ms(dur),ms(w['wsl_ns']),ms(pre),ms(c),ms(p),*parts,w['hit']])
+ summary.append([case,len(bg),len(ver),len(discards),len(ver)-len(discards),ms(total),ms(waste),ms(tail),*[round(one(z,kind='done',step=f'read-{i}')['ms']-epoch,1) for i in (0,2)]])
+print(summary,cuts,[x for x in detail if x[2]==False],sep='\n')
+emit('读回对照.csv',summary)
+emit('逐轮时间.csv',detail)
+emit('背景撤回.csv',cuts)

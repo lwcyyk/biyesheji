@@ -1,0 +1,78 @@
+from pathlib import Path
+import csv,json,hashlib,sys
+D=next(Path('持续研究_凭据决策与证据成本').glob('R150_*'))
+B=Path('凭据管理系统_R116维护版/base')
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def read(name):return list(map(json.loads,(D/(name+'.jsonl')).read_bytes().splitlines()))
+def unique(items,**k):
+ x,=[x for x in items if all(x.get(a)==b for a,b in k.items())]
+ return x
+def ms(t):return round(t/1e6,4)
+out=[]; timing=[]
+for tag in sys.argv[1:]:
+ base=('v2_' if tag=='audit'else 'ui_')+tag
+ stem=base+'_first'
+ events=read(stem+'_server')
+ def select(method,event):
+  return [e for e in events if e['event']==event and e['method']==method]
+ brackets=select('grant','bracket')
+ assert len(brackets)==len(select('grant','call'))==len(select('grant','return'))==4
+ for x,y,z in zip(select('grant','call'),brackets,select('grant','return')):
+  assert x['ns']<y['left']<y['ns']<z['ns']
+ m=brackets[2]
+ L=m['left']+60*10**9
+ H=m['ns']+60*10**9
+ first,expiry=select('revoke','call')
+ assert first['parent']=='api' and expiry['parent']=='expire_roles'
+ rev=expiry['ns'];rec=select('record','call')[1]['ns'];end=select('revoke','return')[1]['ns']
+ calls=select('expire_roles','call');returns=select('expire_roles','return')
+ check=max((e for e in calls if e['ns']<=rev),key=lambda e:e['ns'])
+ finish=min((e for e in returns if e['ns']>end),key=lambda e:e['ns'])
+ assert check['source']==finish['source']==expiry['source']
+ assert H<check['ns']<rev<rec<end<finish['ns']
+ last=max(e['ns']for e in calls if e['ns']<check['ns'])
+ assert last<L
+ sweeps=[e['ns']for e in calls if e['source']=='sweep']
+ assert len(sweeps)>10
+ times=[ms(y-x)for x,y in zip(sweeps,sweeps[1:])]
+ assert min(times)>=2999
+ diags=select('diagnostic','return')
+ accepts=select('accept','return')
+ assert len(diags)==len(accepts)==len(select('verification_job','return'))
+ lost=0
+ for j,(p,q,r) in enumerate(zip(select('diagnostic','call'),diags,accepts)):
+  assert q['committed'] and q['matched'] and p['ns']<q['ns']<=r['ns']
+  if not r['ok']:
+   lost+=1
+   assert p['ns']<L<H<check['ns']<finish['ns']<q['ns']
+  timing.append([tag,j+1,ms(p['ns']-H),ms(q['ns']-H),ms(q['ns']-p['ns']),r['ok']])
+ assert len(diags)-lost==2 and len(select('handoff','return'))==2
+ for mode in ('first','cold'):
+  name=base+'_'+mode
+  z=read(name)
+  p=json.loads((D/(name+'进程.json')).read_bytes())
+  assert p['entry']==sha(B/'maintenance.py') and p['manifest']==sha(B/'文件清单.sha256')
+  assert p['driver_exit']==p['app_exit']==p['error_bytes']==0
+  if mode=='cold':assert p['core_equal'] and p['stable_equal']
+  assert z[-1]['kind']=='closed' and all(not x.get('errors') and not x.get('external') for x in z)
+  unique(z,kind='complete')
+  pp=[x for x in z if x['kind']=='projection']
+  assert len(pp)==(4 if mode=='first' else 2)
+  for phase in (['immediate','end'] if mode=='first' else ['cold']):
+   for k in (0,1):
+    x=unique(pp,k=k,phase=phase)
+    assert all(x[n]for n in ('pubLine','readLine','matched','p0','version2','sameWrite','sameTicket','sameCommit','originalCommit','actors','readText','uiCount'))
+    assert x['state']=='READ_CONFIRMED' and x['source']=='UNVERIFIED' and not x['auth']
+    assert x['confirm']==x['pub']==x['read']==1 and x['reserved']==0 and x['grants']==4
+    assert x['version']==[14,21][k] and x['requests']==x['charged']==3+2*k and x['open']==3
+    assert x['pending']==(['QUARANTINED']if k==0 else [])
+ z=read(stem)
+ before=unique(z,kind='shown_before_refresh')
+ after=unique(z,kind='shown_after_refresh')
+ assert not after['activeLabel']
+ elapsed=unique(z,kind='planned')['ms']-unique(z,kind='anchor')['ms']
+ out.append([tag,expiry['source'],ms(H-L),ms(last-H),ms(check['ns']-H),ms(rec-H),ms(finish['ns']-H),ms(finish['ns']-L),len(diags),lost,before['activeLabel'],after['activeLabel'],round(elapsed,2),round(.99*elapsed-ms(finish['ns']-m['left']),2)])
+print(out)
+if len(out)==4:
+ for n,h,z in [('到期区间','组 触发来源 期限括宽 前次检查 本次检查 记账开始 处理结束下界 处理结束上界 诊断次数 废弃次数 刷新前撤回按钮 刷新后撤回按钮 计划等待实测 页面晚于处理的条件下界',out),('诊断位置','组 轮次 诊断开始 诊断结束 诊断时长 收录',timing)]:
+  with (D/(n+'.csv')).open('x',encoding='utf-8-sig',newline='')as f:csv.writer(f).writerows([h.split()]+z)

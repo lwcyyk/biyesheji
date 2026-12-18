@@ -1,0 +1,71 @@
+from pathlib import Path
+import hashlib,json,csv
+D=next(Path('持续研究_凭据决策与证据成本').glob('R144_*'))
+B=Path('凭据管理系统_R116维护版/base')
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def load(s):return [json.loads(z)for z in (D/(s+'.jsonl')).read_bytes().splitlines()]
+def single(rows,**p):
+ r,=[r for r in rows if all(r.get(k)==v for k,v in p.items())]
+ return r
+def emit(name,rows):
+ print(name,rows[1:])
+ with (D/name).open('x',encoding='utf-8-sig',newline='')as f:csv.writer(f).writerows(rows)
+front=[['组','空调用','计划至实际偏差','启动交互至提交','提交至按钮消失','按钮消失时仍显示核验','首撤后至首读回','首撤后至次读回','含空调用自空调用起至次读回','页面确认后至废弃提示']]
+back=[['组','处理入口至撤回函数','撤回函数至收到确认后记账','记账至处理返回','入口至处理返回','撤回处理返回至已作废诊断返回','P0提交','收录','废弃','诊断合计']]
+calls=[['组','轮次','诊断耗时','提交','匹配','收录','复核函数耗时']]
+for tag in ['ui_overlap','ui_defer','prior_defer','prior_overlap']:
+ ov=tag.endswith('overlap')
+ for mode in ['first','cold']:
+  s=tag+'_'+mode
+  p=json.loads((D/(s+'进程.json')).read_bytes())
+  assert p['entry']==sha(B/'maintenance.py') and p['manifest']==sha(B/'文件清单.sha256')
+  assert p['app_exit']==p['driver_exit']==p['error_bytes']==0
+  if mode=='cold':assert p['stable_equal'] and p['core_equal']
+  data=load(s)
+  if mode=='first':z=data
+  assert data[-1]['kind']=='closed' and all(not x.get('errors') and not x.get('external') for x in data)
+  single(data,kind='complete')
+  pp=[x for x in data if x['kind']=='projection']
+  assert len(pp)==(4 if mode=='first' else 2)
+  for phase in (['immediate','end']if mode=='first'else['cold']):
+   for k in (0,1):
+    x=single(pp,k=k,phase=phase)
+    assert all(x[n] for n in ('pubLine','readLine','matched','p0','version2','sameWrite','sameTicket','sameCommit','originalCommit','actors','readText','uiCount'))
+    assert x['state']=='READ_CONFIRMED' and x['source']=='UNVERIFIED' and not x['auth']
+    assert x['confirm']==x['pub']==x['read']==1 and x['reserved']==0 and x['grants']==4
+    assert x['version']==[14,21][k] and x['requests']==x['charged']==3+2*k and x['open']==3
+    assert x['pending']==(['QUARANTINED']if k==0 else [])
+ def at(kind,**p):return single(z,kind=kind,**p)['ms']
+ t=at('epoch');intent=at('intent');sub=at('submit_cut');ack=at('withdrawn')
+ assert t<intent<=sub<ack and single(z,kind='withdrawn')['working']==ov
+ if ov:assert not single(z,kind='discard')['transfer'] and at('discard')>ack
+ end=at('done',step='read-1')
+ warm=tag.startswith('prior')
+ front.append([tag,round(at('empty_end')-at('empty_begin'),1) if warm else None,round(intent-t-2500,1),round(sub-intent,1),round(ack-sub,1),ov,round(at('done',step='read-0')-t,1),round(end-t,1),round(end-at('empty_begin'),1) if warm else None,round(at('discard')-ack,1)if ov else None])
+ events=load(tag+'_first_server')
+ groups={}
+ for e in events:groups.setdefault(e['entry'],[]).append(e)
+ def by(job):return sorted(t for t,v in groups.items() if v[0]['job']==job)
+ def ns(t,n,event='return'):return single(groups[t],method=n,event=event)['ns']
+ a,b=by('revoke')
+ assert len(by('handoff'))==2
+ enter=ns(b,'revoke','call');record=ns(b,'record','call');returned=ns(b,'do_POST')
+ assert a<b<=enter<record<ns(b,'revoke')<returned
+ checks=by('verification_job')
+ accepted=[];durations=[]
+ assert len(checks)==2+ov
+ for j,h in enumerate(checks):
+  st=ns(h,'diagnostic','call');en=ns(h,'diagnostic')
+  ok=single(groups[h],method='accept',event='return')['accepted']
+  assert ok==single(groups[h],method='verification_job',event='return')['accepted']==(not ov or j>0)
+  res=single(groups[h],method='diagnostic',event='return')
+  assert res['committed'] and res['matched']
+  assert h<=ns(h,'verification_job','call')<st<en<=ns(h,'accept','call')<=ns(h,'accept')<=ns(h,'verification_job')
+  if not ok:assert st<b<returned<en
+  else:assert st>returned
+  durations.append(en-st);accepted.append(ok)
+  calls.append([tag,j+1,round((en-st)/1e6,3),True,True,ok,round((ns(h,'verification_job')-ns(h,'verification_job','call'))/1e6,3)])
+ back.append([tag,*[round(v/1e6,3) for v in (enter-b,record-enter,returned-record,returned-b)],round((ns(checks[0],'diagnostic')-returned)/1e6,3) if ov else None,len(checks),sum(accepted),len(checks)-sum(accepted),round(sum(durations)/1e6,3)])
+emit('浏览器计时.csv',front)
+emit('服务计时.csv',back)
+emit('复核分段.csv',calls)
