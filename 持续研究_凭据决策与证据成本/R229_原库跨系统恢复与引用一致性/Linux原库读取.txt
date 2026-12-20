@@ -1,0 +1,79 @@
+import base64
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0,sys.argv[1])
+import maintenance as system
+
+os.umask(0o077)
+data=json.load(sys.stdin)
+assert os.getuid()==65534
+expected=[False,True]
+def receive(root,which):
+    path=root/'references.git'
+    bundle=root/'refs.bundle'
+    bundle.write_bytes(base64.b64decode(data[which],validate=True))
+    def run(*args):
+        return subprocess.run(['/usr/bin/git',*args],cwd=root,check=True,capture_output=True,timeout=15,
+            env=dict(PATH='/usr/bin:/bin',GIT_CONFIG_GLOBAL='/dev/null',GIT_CONFIG_NOSYSTEM='1'))
+    run('init','--bare','--quiet',str(path))
+    run('--git-dir='+str(path),'bundle','verify',str(bundle))
+    run('--git-dir='+str(path),'fetch','--quiet',str(bundle),'refs/heads/*:refs/heads/*')
+    run('--git-dir='+str(path),'fsck','--full','--no-dangling')
+
+def examine(which):
+    with tempfile.TemporaryDirectory(prefix='r229-linux-') as tmp:
+        root=Path(tmp)
+        raw=base64.b64decode(data['snapshot'],validate=True)
+        (root/'vault.bin').write_bytes(raw)
+        decoded,_,_=system.unseal(raw,data['pw'])
+        if which!='absent':
+            receive(root,which)
+        manager=system.Manager(root)
+        try:
+            try:
+                manager.api(dict(action='open',password=data['pw']))
+            except ValueError as error:
+                assert which=='absent' and 'Git' in str(error)
+                return dict(snapshot_authenticated=True,opened=False,missing_repository=True)
+            assert which!='absent' and not manager.runtime and manager.lab is None
+            assert decoded['items']==manager.data['items']
+            assert decoded['history']==manager.data['history'][:-1]
+            results=[]
+            for ident in data['ids']:
+                item=manager.data['items'][ident]
+                ref=system.head(manager.repo,ident)
+                reference=json.loads(system.git(manager.repo,'show',ref+':reference.json'))
+                assert reference['item']==ident
+                assert item['head']==item['applied']==item['joint']['publication']['commit']
+                receipt=item['joint'].get('consumption')
+                if receipt:
+                    assert receipt['commit']==item['head'] and receipt['usedReviewedApproval']
+                checked=False
+                try:
+                    manager.check_head(item)
+                    checked=True
+                except ValueError as error:
+                    assert which=='early' and '引用' in str(error)
+                assert checked==(which=='complete')
+                if checked:
+                    assert ref==item['head'] and reference['version']==item['pub']==2
+                    assert reference['write']==item['versions'][1]['write']
+                else:
+                    assert reference['version']==1 and ref!=item['head']
+                results.append(dict(historical_receipt=bool(receipt),joint_state=item['joint']['state'],
+                    recorded_adopted_version=item['pub'],restored_reference_version=reference['version'],
+                    reference_check=checked,original_B_approval_active=manager.active(item['assign']['B'])))
+            assert [x['historical_receipt'] for x in results]==expected
+            assert all(not x['original_B_approval_active'] for x in results)
+            return dict(snapshot_authenticated=True,opened=True,bundle_checked=True,history_rows=len(decoded['history']),
+                        runtime_approvals=len(manager.runtime),items=results)
+        finally:
+            manager.lock()
+            manager.guard.stream.close()
+
+print(json.dumps({k:examine(k) for k in ('absent','early','complete')}))

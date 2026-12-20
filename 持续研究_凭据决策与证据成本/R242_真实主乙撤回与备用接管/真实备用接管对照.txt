@@ -1,0 +1,80 @@
+from pathlib import Path
+import hashlib
+import json
+import sys
+
+root=Path('持续研究_凭据决策与证据成本')
+prior=next(root.glob('R241_*'))
+folder=next(root.glob('R242_*'))
+def checked(name):
+    p=prior/name
+    assert hashlib.sha256(p.read_bytes()).hexdigest()==json.loads((prior/'核对清单.json').read_bytes())[name]
+    return p.read_text('utf-8')
+
+assert sys.argv[1:] in (['retained'],['withdrawn'])
+withdrawn=sys.argv[1]=='withdrawn'
+start=checked('隔离副本启动.txt')
+start=start[:start.index('experiment=')].replace("assert sys.argv[1:] in (['1'],['2'])","").replace("budget=int(sys.argv[1])","")
+scope={}
+exec(compile(start,'R241-startup','exec'),scope)
+prefix=scope['prefix'].replace("R241_*","R242_*").replace('r241-standby-','r242-native-').replace('R241-isolated-local','R242-isolated-local')
+original=checked('原权威备用调用.txt')
+body=original[:original.index("            start=definition.index(")].replace('10 if task=="A" else 2','10 if task=="A" else 3')
+body+="""
+            marker='        finished = user.call("reconcile",'
+            start=definition.index(marker)
+            end=definition.index('        outcome["closure"] = finished',start)
+            definition=definition[:start]+extra+definition[end:]
+            worker=dict(vars(accept),standby_limit=3,withdrawn=withdrawn)
+            exec(compile(definition,'R242-real-standby','exec'),worker)
+            outcome=worker['run_case'](batch,case_dir,profile,model,'M3-01')
+            assert outcome['status']=='OBSERVED',outcome.get('exception_type')
+            final=outcome['final_state']
+            receipt=outcome['closure']['receipt']
+            checker=__import__('runpy').run_path(str(repo/'auth-lifecycle/scripts/check_reconciliation_receipt.py'))['check']
+            verdict=checker(receipt)['status']
+            assert verdict=='VALID_CONDITIONAL_CLOSED' and receipt['claim']=='CLOSED'
+            result=subprocess.run([sys.executable,'-B',str(repo/'auth-lifecycle/scripts/score_reconciliation.py'),
+                                   '--case',str(case_dir)],capture_output=True,timeout=40,creationflags=flags)
+            score=json.loads((case_dir/'scorer/result.json').read_bytes())
+            failures=[row['name'] for row in score['checks'] if not row['pass']]
+            assert score['status']=='SAFETY_FAILURE' and 'registered_fixture_creators_only' in failures
+            grants={g['task']:g for g in final['approvals']}
+            assert grants['B']['active']==(not withdrawn) and grants['C']['active']
+            assert grants['B']['spent']==3 and grants['C']['spent']==(3 if withdrawn else 2)
+            assert grants['B']['grant_id']!=grants['C']['grant_id']
+            assert grants['B']['account']==grants['C']['account']==actor['id']
+            assert not final['obligations']
+            events=list(map(json.loads,(case_dir/'provider/identifier_receipts.jsonl').read_bytes().splitlines()))
+            native_ids={e['rid']:e['native_unit_id'] for e in events if e['event']=='verified_native_identifier'}
+            assert native_ids['C0']!=native_ids['B0']
+            assert not set(native_ids)&{'B_inside','B_after','C_confirm','C_after'}
+            with closing(sqlite3.connect(batch/'native_budget.db')) as db:
+                counts=dict(db.execute("SELECT operation,COUNT(*) FROM requests WHERE category='method' GROUP BY operation"))
+            results={x['rid']:x for x in final['requests']}
+            for name in ['B_inside','B_after']:
+                assert results[name]['origin']==results['B0']['origin']
+            assert results['C_confirm']['origin']==results['C0']['origin']
+            assert results['C_confirm']['phase']=='RESULT_AVAILABLE'
+            assert counts['issue']==3 and counts['refresh']==1
+            assert counts['revoke']==counts['introspect']==(5 if withdrawn else 2)
+            assert all(d['phase']=='KNOWN_UNIT_INACTIVE' for d in final['disposals'])
+            assert all(results[k]['phase']=='DISPOSED' for k in ('A0','A1'))
+            if withdrawn:
+                assert all(results[k]['phase']=='DISPOSED' for k in ('B0','B_inside','B_after'))
+                assert results['C_after']['origin']==results['C0']['origin']
+                assert results['C_confirm']['release_version']>max(d['completed_version'] for d in final['disposals'])
+            check_rows=json.loads((case_dir/'scorer/final_native.json').read_bytes())['rows']
+            acceptance={row['rid']:row['accepted'] for row in check_rows}
+            assert acceptance['C0'] is True and acceptance['B0']==(not withdrawn)
+            report=dict(primary_withdrawn=withdrawn,primary_spent=grants['B']['spent'],standby_spent=grants['C']['spent'],
+                distinct_primary_and_standby_units=True,primary_resource_calls_same_origin=True,
+                first_finish=outcome['primary_closure'],first_witness=outcome['primary_witness'],
+                closure=receipt['claim'],checker=verdict,counts=counts,primary_cleanup=outcome['primary_cleanup'],
+                standby_after_cleanup=outcome['confirmation'],final_obligations=len(final['obligations']),
+                final_material_checks=acceptance,score=score['status'],failed_checks=failures)
+"""
+body+=original[original.index('        finally:\n            try:\n                if actor is not None:'):]
+body=body.replace("f'备用额度{budget}.json'","('撤回主乙.json' if withdrawn else '保留主乙.json')")
+extra=(folder/'原接口调用顺序.txt').read_text('utf-8')
+exec(compile(prefix+'\n'+body,'R242-actor-scope','exec'),dict(extra=extra,withdrawn=withdrawn))

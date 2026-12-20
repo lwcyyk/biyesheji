@@ -1,0 +1,87 @@
+from pathlib import Path
+import hashlib
+import json
+
+root = Path('持续研究_凭据决策与证据成本')
+prior = next(root.glob('R220_*'))
+file = prior/'同次认证重签联验.txt'
+assert hashlib.sha256(file.read_bytes()).hexdigest() == json.loads((prior/'核对清单.json').read_bytes())[file.name]
+base = file.read_text('utf-8')
+scope = {}
+exec(compile(base[:base.index("exec(compile(source,'R220-existing-stack'")],str(file),'exec'),scope)
+control = scope['namespace']
+replace_once = scope['replace_once']
+source = scope['source']
+for old,new in [
+    ("dest=next(a.glob('R220_*'))","dest=next(a.glob('R221_*'))"),
+    ('r220-reissue-','r221-recovery-'),
+    ('R220-isolated-local','R221-isolated-local'),
+    ('同次认证重签结果.json','权威重启与签署中断结果.json'),
+]:
+    source = replace_once(source,old,new)
+
+# This fault switch is local to the synthetic signing fixture. Never change the test key.
+sign_branch = "        if req['mode']=='sign':"
+control['broker_source'] = replace_once(control['broker_source'],sign_branch,
+"""        if req['mode']=='pause_signing':
+            paused=True
+            print(json.dumps({'signing':'PAUSED'}),flush=True)
+            continue
+        if req['mode']=='resume_signing':
+            paused=False
+            print(json.dumps({'signing':'READY'}),flush=True)
+            continue
+        if req['mode']=='sign' and paused:
+            print(json.dumps({'signing':'UNAVAILABLE'}),flush=True)
+            continue
+"""+sign_branch)
+control['broker_source'] = replace_once(control['broker_source'],'    for line in sys.stdin:',
+                                         '    paused=False\n    for line in sys.stdin:')
+obs=control['coordinator']
+point="        trial.act('grant','unchanged_entry',role='B',budget=2)"
+obs=replace_once(obs,point,"""        assert ask(broker,dict(mode='pause_signing'))=={'signing':'PAUSED'}
+        assert ask(broker,dict(mode='sign',context=info))=={'signing':'UNAVAILABLE'}
+        authority=trial.manager.lab.main
+        old_process=authority.processes['authority']
+        restart_start=monotonic_ns()
+        authority.stop('authority')
+        assert old_process.poll() is not None
+        authority.start('authority')
+        assert authority.processes['authority'].pid!=old_process.pid
+        active=trial.manager.lab.client().call('recover',{})
+        assert active['status']=='RECOVERED'
+        post=capture(trial,label,commit)
+        assert post==current and active['version']==current['authority_version']
+        original_again=ask(broker,{**check,'current':post})
+        assert original_again['status']=='VERIFIED'
+        assert original_again['approved_binding_signature_verified']
+        assert original_again['auth_time']==recovered['auth_time']
+        assert 0<=int(time())-recovered['auth_time']<=info['maximum']
+        restart_elapsed=round((monotonic_ns()-restart_start)/1e6,3)
+        started=monotonic_ns()
+"""+point)
+point='        signatures=ask(broker,dict(mode=\'sign\',context=refreshed))'
+obs=replace_once(obs,point,"""        blocked=ask(broker,dict(mode='sign',context=refreshed))
+        assert blocked=={'signing':'UNAVAILABLE'}
+        assert capture(trial,label,commit)==updated and updated['spent']==1
+        blocked_age=int(time())-recovered['auth_time']
+        assert 0<=blocked_age<=info['maximum']
+        assert ask(broker,dict(mode='resume_signing'))=={'signing':'READY'}
+        retry_start=monotonic_ns()
+"""+point)
+obs=replace_once(obs,"        live['rechecked']=updated","""        live['observations']['outage']=dict(
+            signing_calls_blocked=2,authority_process_replaced=True,
+            original_snapshot_equal_after_restart=True,
+            original_signed_binding_after_restart=original_again['status'],
+            restart_and_recheck_ms=restart_elapsed,
+            conflict_auth_age_seconds=blocked_age,
+            target_spent_during_conflict=updated['spent'],signing_restored=True)
+        live['rechecked']=updated""")
+exec(compile(obs,'R221-standard-signing-outage','exec'),control)
+env=scope['env']
+setup=scope['setup']
+exec(compile(source,'R221-authority-restart','exec'),
+     {**setup['parts'],'NATIVE_FUNCTION':setup['runner'],'R212_FOLDER':setup['r212'].name,
+      'R213_FOLDER':env['variant']['r213'].name,'R214_FOLDER':env['prior_state']['r214'].name,
+      'CONTROL':control,
+      **{label+'_FOLDER':setup['parts'][label.lower()].name for label in ('R200','R201','R208')}})

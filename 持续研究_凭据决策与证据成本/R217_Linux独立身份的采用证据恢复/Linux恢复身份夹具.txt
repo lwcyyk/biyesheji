@@ -1,0 +1,99 @@
+from pathlib import Path
+import base64
+import hashlib
+import json
+import os
+import pwd
+import subprocess
+import sys
+import tempfile
+
+source=Path(sys.argv[1])
+reader=pwd.getpwnam('daemon')
+other=pwd.getpwnam('nobody')
+assert reader.pw_uid!=other.pw_uid and min(reader.pw_uid,other.pw_uid)>0
+modules=('auth_lifecycle/__init__.py','auth_lifecycle/online_state/__init__.py',
+         'auth_lifecycle/online_state/materials.py','auth_lifecycle/online_state/protocol.py')
+
+with tempfile.TemporaryDirectory(prefix='r217-cms-custody-') as temporary:
+    root=Path(temporary)
+    root.chmod(0o755)
+    frozen=root/'src'
+    locks={}
+    for name in modules:
+        payload=(source/name).read_bytes()
+        dest=frozen/name
+        dest.parent.mkdir(parents=True,exist_ok=True)
+        dest.write_bytes(payload)
+        dest.chmod(0o444)
+        locks[name]=hashlib.sha256(payload).hexdigest()
+
+    def as_user(user,*args,input=None):
+        return subprocess.run(['runuser','-u',user.pw_name,'--','env','-i','PATH=/usr/bin:/bin',
+                               'PYTHONPATH='+str(frozen),*map(str,args)],cwd=root,
+                               input=input,capture_output=True,timeout=15)
+
+    def make_key(user,name):
+        folder=root/name
+        folder.mkdir(mode=0o700)
+        os.chown(folder,user.pw_uid,user.pw_gid)
+        key=folder/'recipient.key'
+        cert=folder/'recipient.pem'
+        result=as_user(user,'openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1',
+                       '-subj','/CN='+name,'-keyout',key,'-out',cert)
+        assert result.returncode==0
+        assert key.stat().st_uid==user.pw_uid and key.stat().st_mode & 0o777==0o600
+        return key,cert
+
+    key,cert=make_key(reader,'recover')
+    other_key,other_cert=make_key(other,'unrelated')
+    assert as_user(other,'test','-r',key).returncode==1
+    hello=json.loads(sys.stdin.readline())
+    legacy=hello['legacy']
+    before_guard="assert binding['evidence_hash']==hashlib.sha256(Path(binding['closed_outcome']).read_bytes()).hexdigest()"
+    assert legacy.count(before_guard)==1
+    worker_code=legacy[:legacy.index("if __name__=='__main__':")].replace(
+        before_guard,"assert binding['evidence_hash']==observed_native_hash",1)
+    worker_code+='''
+req=json.loads(sys.stdin.readline())
+observed_native_hash=req['observed_native_hash']
+def decrypt(label):
+    result=subprocess.run(['openssl','cms','-decrypt','-binary','-inform','DER',
+                           '-recip',sys.argv[1],'-inkey',sys.argv[2]],check=True,
+                          input=base64.b64decode(req[label],validate=True),capture_output=True,timeout=8)
+    return json.loads(result.stdout)
+packet=decrypt('evidence')
+bound=decrypt('binding') if req['binding'] is not None else None
+if bound is not None and bound['snapshot']!=req['current']:
+    result=verify(packet,None,req['current'])
+    result['status']='SCOPE_CONFLICT'
+else:
+    result=verify(packet,bound,req['current'])
+if result['status']=='VERIFIED':
+    result['access_for_host_live_check']=packet['access_token']
+    result['refresh_for_cleanup']=packet['refresh_token']
+print(json.dumps(result),flush=True)
+'''
+    worker_code='import subprocess\n'+worker_code
+    inbox=root/'inbox.cms'
+    print(json.dumps(dict(public=cert.read_text('ascii'),uid=reader.pw_uid,other_uid=other.pw_uid,
+                          wrong_identity_private_key_read_denied=True,source_hashes=locks)),flush=True)
+    for line in sys.stdin:
+        req=json.loads(line)
+        if req['mode']=='negative':
+            body=base64.b64decode(req['evidence'],validate=True)
+            inbox.write_bytes(body)
+            inbox.chmod(0o444)
+            readable=as_user(other,'openssl','dgst','-sha256','-r',inbox)
+            assert readable.returncode==0 and readable.stdout.split()[0].decode()==hashlib.sha256(body).hexdigest()
+            failure=as_user(other,'openssl','cms','-decrypt','-binary','-inform','DER','-in',inbox,
+                            '-recip',other_cert,'-inkey',other_key)
+            assert failure.returncode!=0 and not failure.stdout
+            print(json.dumps(dict(other_identity_same_ciphertext=True,wrong_recipient_decrypt_denied=True)),flush=True)
+        elif req['mode']=='review':
+            run=as_user(reader,'/usr/bin/python3','-B','-P','-c',worker_code,cert,key,input=json.dumps(req).encode())
+            if run.returncode:
+                raise RuntimeError('Linux verification child failed: '+run.stderr.decode(errors='replace')[-2500:])
+            print(run.stdout.decode('utf-8').strip(),flush=True)
+        else:
+            raise ValueError('unsupported test operation')

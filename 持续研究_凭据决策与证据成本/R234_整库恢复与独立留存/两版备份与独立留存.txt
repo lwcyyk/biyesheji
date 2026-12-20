@@ -1,0 +1,62 @@
+def observe_recovery(data,worker):
+    import sqlite3
+    from contextlib import closing
+
+    trusted=data['reports'][0]['certificate']
+    assert data['reports'][1]['certificate']==trusted
+    samples=[dict(events=events,signature=report['signature']) for events,report in
+             zip((data['events'][:-1],data['events']),data['reports'],strict=True)]
+    with tempfile.TemporaryDirectory(prefix='r234-copies-') as tmp:
+        root=Path(tmp)
+        def create_folder(name):
+            folder=root/name
+            folder.mkdir(mode=0o700)
+            cert=folder/'anchor.pem'
+            cert.write_text(trusted,encoding='ascii')
+            cert.chmod(0o400)
+            return folder
+
+        def invoke(directory,operation,sample):
+            command=[sys.executable,'-I','-B','-c',worker,operation]
+            process=subprocess.run(command,cwd=directory,input=json.dumps(sample)+'\n',
+                                   text=True,capture_output=True,timeout=15,check=True)
+            return json.loads(process.stdout)
+
+        def clone_database(source,name):
+            target=create_folder(name)
+            uri=(source/'observations.sqlite').as_uri()+'?mode=ro'
+            with closing(sqlite3.connect(uri,uri=True)) as reader:
+                with closing(sqlite3.connect(target/'observations.sqlite')) as destination:
+                    reader.backup(destination)
+                    assert destination.execute('PRAGMA integrity_check').fetchall()==[('ok',)]
+            return target
+
+        receiver=create_folder('primary')
+        independent=create_folder('separate')
+        old,new=samples
+        first=invoke(receiver,'seed',old)
+        assert first['committed']
+        early=clone_database(receiver,'early')
+        second=invoke(receiver,'after_commit',new)
+        assert second['committed'] and first['verified']+1==second['verified']
+        late=clone_database(receiver,'late')
+        isolated=invoke(independent,'seed',new)
+        assert isolated['committed'] and isolated['verified']==second['verified']
+
+        # Each child receives only the older signed history. No cutoff or complete source view.
+        views={}
+        for label,store in [('early',early),('late',late),('independent',independent)]:
+            restored=clone_database(store,'cold-'+label)
+            answer=invoke(restored,'read',old)
+            answer.pop('pid')
+            assert answer['candidate_verified'] and answer['candidate']==first['verified']
+            assert answer['below_observed_max']==(label!='early')
+            views[label]=dict(**answer,database_integrity_check=True,
+                              database_bytes=(restored/'observations.sqlite').stat().st_size)
+
+        assert views['early']['stored']==[first['verified']]
+        assert views['late']['stored']==[first['verified'],second['verified']]
+        assert views['independent']['stored']==[second['verified']]
+        return dict(restored=views,old_and_distinct_observer_max=max(
+                    views['early']['stored']+views['independent']['stored']),
+                    same_host=True,independent_storage_is_separate_directory=True)

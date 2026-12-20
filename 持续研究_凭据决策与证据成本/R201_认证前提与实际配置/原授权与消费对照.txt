@@ -1,0 +1,95 @@
+from pathlib import Path
+import hashlib
+import json
+import secrets
+import sys
+import time
+
+def open_control(repo, place):
+    base=repo/'凭据管理系统_R153维护版/base'
+    manifest=json.loads((base.parent/'manifest.json').read_bytes())
+    for name in ('maintenance.py','joint.py','local_reader.py'):
+        assert hashlib.sha256((base/name).read_bytes()).hexdigest()==manifest['base/'+name]
+    sys.path.insert(0,str(base))
+    import maintenance as system
+
+    class Trial:
+        def __init__(self):
+            self.manager=system.Manager(place)
+            self.items={}
+            self.initial={}
+            self.password=secrets.token_urlsafe(24)
+            try:
+                self.act('create',password=self.password)
+                self.manager.backend()
+                for case in ('unchanged_entry','withheld','authenticated'):
+                    self.items[case]=self.act('add',name=case,kind='密码',site=case.replace('_','-')+'.example.test',
+                        account='trial',secret=secrets.token_urlsafe(24))['focus']
+                    self.act('send',case)
+                    self.act('adopt',case)
+                    self.act('stage',case,secret=secrets.token_urlsafe(24))
+                    self.initial[case]=self.projection(case)
+                    assert self.initial[case]==dict(grants=0,spent=0,published=1,pending=2,adopted_published=True)
+            except Exception:
+                self.close()
+                raise
+
+        def act(self,action,case=None,**fields):
+            state=self.manager.state()
+            return self.manager.api(dict(action=action,id=self.items.get(case),session=state.get('session'),
+                                         version=state.get('version'),**fields))
+
+        def intent(self,case):
+            target=self.manager.data['items'][self.items[case]]
+            v=target['versions'][-1]
+            return target['id'],v['n'],v['write'],target['head'],'B',('publish','consume'),2
+
+        def projection(self,case):
+            case_id=self.items[case]
+            visible=self.manager.lab.client().call('status',{})
+            rows=[r for r in visible['approvals'] if r['account']==case_id and r['caller']=='agentB' and r['active']]
+            target=self.manager.data['items'][case_id]
+            assert target['head']==system.head(self.manager.repo,case_id)
+            return dict(grants=len(rows),spent=sum(r['spent'] for r in rows),published=target['pub'],
+                        pending=len(target['versions']),adopted_published=target['head']==target['applied'])
+
+        def existing_calls(self,case):
+            assert self.projection(case)==self.initial[case]
+            t0=time.monotonic_ns()
+            self.act('grant',case,role='B',budget=2)
+            t1=time.monotonic_ns()
+            at_return=int(time.time())
+            grant=self.projection(case)
+            assert grant=={**self.initial[case],'grants':1}
+            self.act('execute',case,role='B',op='publish')
+            self.act('execute',case,role='B',op='consume')
+            final=self.projection(case)
+            assert final==dict(grants=1,spent=2,published=2,pending=2,adopted_published=True)
+            target=self.manager.data['items'][self.items[case]]
+            expected_id,expected_version,expected_write,*_=self.intents[case]
+            committed=json.loads(system.git(self.manager.repo,'show',target['head']+':reference.json'))
+            assert committed==dict(item=expected_id,version=expected_version,write=expected_write)
+            return dict(before=self.initial[case],after_grant=grant,after_use=final,
+                        intended_write_committed_and_adopted=True,grant_call_elapsed_ms=round((t1-t0)/1e6,3),
+                        grant_returned_monotonic_ns=t1,grant_returned_wall_second=at_return)
+
+        def reopen(self):
+            adopted={case:self.manager.data['items'][item]['applied'] for case,item in self.items.items()}
+            self.manager.lock()
+            self.act('open',password=self.password)
+            expected={'withheld':1,'authenticated':2,'unchanged_entry':2}
+            for case,item in self.items.items():
+                target=self.manager.data['items'][item]
+                assert target['pub']==expected[case]
+                assert target['applied']==adopted[case]==target['head']==system.head(self.manager.repo,item)
+            return expected
+
+        def close(self):
+            try:
+                self.manager.lock()
+            finally:
+                self.manager.guard.stream.close()
+
+    trial=Trial()
+    trial.intents={case:trial.intent(case) for case in trial.items}
+    return trial

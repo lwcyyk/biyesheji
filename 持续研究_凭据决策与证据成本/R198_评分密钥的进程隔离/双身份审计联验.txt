@@ -1,62 +1,140 @@
 from pathlib import Path
-import hashlib,json,subprocess,base64
+import base64
+import hashlib
+import json
+import os
+import runpy
+import subprocess
+from types import SimpleNamespace
 
-research=Path('持续研究_凭据决策与证据成本')
-old=next(research.glob('R197_*'))
-dest=next(research.glob('R198_*')).resolve()
-p=old/'封存审计与旧请求复测.txt'
-assert hashlib.sha256(p.read_bytes()).hexdigest()==json.loads((old/'核对清单.json').read_bytes())[p.name]
-source=p.read_text('utf-8')
-state={}
-exec(source[:source.index("env={'DURABLE':True")],state)
-prefix,body=state['prefix'],state['body']
-replace_once=state['replace_once']
-prefix=replace_once(prefix,"dest=next(a.glob('R197_*'))","dest=next(a.glob('R198_*'))")
-body=replace_once(body,'    actor_name=',"""    # Activate the independently generated scorer public key before any sends.
-    actor_name=""")
-body=replace_once(body,'    case_dir=batch/',"""    activated=(batch/'secure/http-audit-public.pem')
+research = Path('持续研究_凭据决策与证据成本')
+old = next(research.glob('R197_*'))
+dest = next(research.glob('R198_*')).resolve()
+prior = old / '封存审计与旧请求复测.txt'
+assert hashlib.sha256(prior.read_bytes()).hexdigest() == json.loads((old/'核对清单.json').read_bytes())[prior.name]
+source = prior.read_text('utf-8')
+state = {}
+exec(source[:source.index("env={'DURABLE':True")], state)
+prefix, body = state['prefix'], state['body']
+replace_once = state['replace_once']
+prefix = replace_once(prefix, "dest=next(a.glob('R197_*'))", "dest=next(a.glob('R198_*'))")
+prefix = replace_once(prefix, 'from auth_lifecycle.online_state import reconciliation_acceptance as accept',
+"""from auth_lifecycle.online_state import reconciliation_acceptance as accept, native_acceptance
+measure=runpy.run_path(str(repo/'auth-lifecycle/scripts/measure_native_casdoor.py'))['observe']
+measure.__globals__['private_http_records']=material_records
+measure.__globals__['sqlite3']=SimpleNamespace(connect=lambda *args, **kwargs: closing(sqlite3.connect(*args, **kwargs)))
+accept.observe=measure
+native_acceptance.observe=measure
+native_acceptance.private_http_records=material_records""")
+body = replace_once(body, '    case_dir=batch/', """    activated=(batch/'secure/http-audit-public.pem')
     assert activated.read_bytes()!=SCORER_PUBLIC
     activated.write_bytes(SCORER_PUBLIC)
-    # Discard the initialization key of the unused local test key pair.
     (batch/'scorer_secret/http-audit-private.pem').unlink()
     case_dir=batch/""")
-body=replace_once(body,"            assert (batch/'scorer_secret/http-audit-private.pem').is_file()\n            auditor=private_http_records(batch)\n            rows=[]",
-"""            assert not (batch/'scorer_secret/http-audit-private.pem').exists()
+body = replace_once(body,
+    "            assert (batch/'scorer_secret/http-audit-private.pem').is_file()\n            auditor=private_http_records(batch)\n            rows=[]",
+    """            assert not (batch/'scorer_secret/http-audit-private.pem').exists()
             assert (batch/'secure/http-audit-public.pem').read_bytes()==SCORER_PUBLIC
             rows=[];audit_packet=[]""")
-start=body.index("                evidence,=[r for r in auditor")
-end=body.index("                journal_count=",start)
-body=body[:start]+"""                audit_packet.append(dict(sequence=sequence,envelope=base64.b64encode(envelope).decode('ascii')))
-"""+body[end:]
-body=replace_once(body,"                    audit_inner_has_attempt_binding=all(k in evidence for k in ('rid','attempt_id','request_digest')),",
-                       "                    sequence=sequence,")
-body=replace_once(body,"            observations['audit_and_authority']=rows",
-"""            SCORER.stdin.write(json.dumps(audit_packet)+'\\n')
-            SCORER.stdin.flush()
-            remote=json.loads(SCORER.stdout.readline())
-            assert remote['operator']['private_key_denied'] and remote['operator']['envelopes']==2
-            assert remote['operator']['uid']==SCORER_META['operator_uid']
-            assert remote['scorer']['uid']==SCORER_META['scorer_uid']
+start = body.index("                evidence,=[r for r in auditor")
+end = body.index("                journal_count=", start)
+body = body[:start] + """                audit_packet.append(dict(sequence=sequence,envelope=base64.b64encode(envelope).decode('ascii')))
+""" + body[end:]
+body = replace_once(body, "audit_inner_has_attempt_binding=all(k in evidence for k in ('rid','attempt_id','request_digest')),",
+                    "sequence=sequence,")
+body = replace_once(body, "            observations['audit_and_authority']=rows",
+"""            remote=exchange('audit',audit_packet)
+            operator=remote['operator']
+            assert operator['private_key_denied'] and len(operator['envelopes'])==2
+            assert operator['frozen_source_read_only'] and operator['uid']==SCORER_META['operator_uid']
             expected=hashlib.sha256(actor['id'].encode()).hexdigest()
             for row in rows:
-                r,=[r for r in remote['scorer']['rows'] if r['sequence']==row.pop('sequence')]
+                sequence=row.pop('sequence')
+                r,=[r for r in remote['scorer']['rows'] if r['sequence']==sequence]
+                direct_hash=hashlib.sha256((batch/'secure/http'/f'{sequence}.aes').read_bytes()).hexdigest()
+                assert r['envelope_hash']==operator['envelopes'][str(sequence)]==direct_hash
+                assert r['category']=='method' and r['transport_ok']
                 assert r['operation']=='userinfo' and r['status']==200 and r['subject_hash']==expected
-                row['audit_inner_has_attempt_binding']=r['audit_has_attempt_binding']
+                assert not r['inner_binding_fields']
+                row['audit_inner_has_attempt_binding']=False
+                row['attempt_binding_source']='native_budget_and_provider_event'
             observations['audit_and_authority']=rows
             observations['linux_scope']=dict(operator_uid=SCORER_META['operator_uid'],
                 scorer_uid=SCORER_META['scorer_uid'],same_envelopes=2,operator_private_key_denied=True,
+                same_envelope_hashes=True,frozen_source_read_only=True,source_hashes=SCORER_META['source_hashes'],
                 scorer_private_key_present_on_windows=False)""")
-body=replace_once(body,"'封存审计对照结果.json'","'双身份审计结果.json'")
-linux_source='/mnt/d/毕业设计/auth-lifecycle/src'
-linux=dest/'Linux评分夹具.txt'
-proc=subprocess.Popen(['wsl.exe','-d','Ubuntu-24.04','-u','root','--','python3','-B','-c',linux.read_text('utf-8'),linux_source],
-                      stdin=subprocess.PIPE,stdout=subprocess.PIPE,encoding='utf-8')
+body = replace_once(body,
+"""                if actor is not None:
+                    cleanup=accept.cleanup_actor(admin,batch,{**template,'actor':actor},case_dir)
+                    note(cleaned=cleanup.get('account_absent'),observed_access_rejected=cleanup.get('all_observed_access_rejected'))""",
+"""                if admin is not None and (actor is not None or (batch/'secure'/f'{actor_name}.json').exists()):
+                    try:
+                        if actor is None:
+                            raise RuntimeError('ACCOUNT_CREATION_UNCERTAIN')
+                        cleanup=accept.cleanup_actor(admin,batch,{**template,'actor':actor},case_dir)
+                        assert cleanup['disable_ok'] and cleanup['delete_ok'] and cleanup['account_absent']
+                    except Exception:
+                        admin.category='cleanup'
+                        organization=admin.policy.get('organization','l1-study')
+                        row=admin.call('get_user',actor=actor_name)
+                        if row['http']==200 and row['body'].get('data') is not None:
+                            payload={'owner':organization,'name':actor_name}
+                            admin.call('disable_user',actor=actor_name,payload={**payload,'isForbidden':True})
+                            admin.call('delete_user',actor=actor_name,payload=payload)
+                        row=admin.call('get_user',actor=actor_name)
+                        note(fallback_account_absent=row['http']==200 and row['body'].get('data') is None)
+                        raise
+                    note(cleaned=cleanup.get('account_absent'),observed_access_rejected=cleanup.get('all_observed_access_rejected'))""")
+body = replace_once(body, "    observations['observed_access_rejected']=cleanup['all_observed_access_rejected']",
+"""    observations['observed_access_rejected']=cleanup['all_observed_access_rejected']
+    checks=json.loads((case_dir/'scorer/cleanup_native.json').read_bytes())
+    initial=json.loads((case_dir/'scorer/initial_native.json').read_bytes())
+    assert {r['rid'] for r in initial['rows']}=={'A0','B0'}
+    assert all(r['accepted'] is True for r in initial['rows'])
+    observations['initial_accepted_materials']=len(initial['rows'])
+    observations['cleanup_observed_materials']=len(checks['rows'])
+    observations['cleanup_revocations']=cleanup['revoke_responses']
+    assert checks['rows'] and cleanup['revoke_responses'] and observations['observed_access_rejected']
+    assert not (batch/'scorer_secret/http-audit-private.pem').exists()""")
+body = replace_once(body, "'封存审计对照结果.json'", "'双身份审计结果.json'")
+
+def exchange(mode, envelopes, actor=None):
+    proc.stdin.write(json.dumps(dict(mode=mode,envelopes=envelopes,actor=actor))+'\n')
+    proc.stdin.flush()
+    response = proc.stdout.readline()
+    if not response:
+        raise RuntimeError('LINUX_SCORER_EOF')
+    records = json.loads(response)
+    assert records['scorer']['uid'] == info['scorer_uid']
+    return records
+
+def material_records(batch):
+    batch = Path(batch)
+    profile = json.loads((batch/'case/secure/native_profile.json').read_bytes())
+    packet = [dict(sequence=int(p.stem),envelope=base64.b64encode(p.read_bytes()).decode('ascii'))
+              for p in (batch/'secure/http').glob('*.aes')]
+    return exchange('material', packet, profile['actor']['name'])['scorer']['rows']
+
+linux = dest/'Linux评分夹具.txt'
+proc = subprocess.Popen(['wsl.exe','-d','Ubuntu-24.04','-u','root','--','python3','-B','-c',
+                         linux.read_text('utf-8'),'/mnt/d/毕业设计/auth-lifecycle/src'],
+                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,encoding='utf-8')
 try:
-    info=json.loads(proc.stdout.readline())
-    assert info['scorer_uid']!=info['operator_uid'] and all(info[x]>0 for x in ('scorer_uid','operator_uid'))
-    env=dict(DURABLE=True,os=__import__('os'),base64=base64,SCORER=proc,SCORER_META=info,SCORER_PUBLIC=info['public'].encode('ascii'))
+    info = json.loads(proc.stdout.readline())
+    assert info['scorer_uid'] != info['operator_uid'] and all(info[k] > 0 for k in ('scorer_uid','operator_uid'))
+    for name, expected in info['source_hashes'].items():
+        assert hashlib.sha256((Path('auth-lifecycle/src')/name).read_bytes()).hexdigest() == expected
+    env = dict(DURABLE=True,os=os,base64=base64,SCORER_META=info,SCORER_PUBLIC=info['public'].encode('ascii'),
+               runpy=runpy,exchange=exchange,material_records=material_records,SimpleNamespace=SimpleNamespace)
     exec(compile(prefix+body,'R198-two-principal-native-run','exec'),env)
-    assert proc.wait(timeout=15)==0
+    proc.stdin.close()
+    assert proc.wait(timeout=15) == 0
 finally:
-    if proc.stdin and not proc.stdin.closed:proc.stdin.close()
-    if proc.poll() is None:proc.wait(timeout=15)
+    if proc.stdin and not proc.stdin.closed:
+        proc.stdin.close()
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)

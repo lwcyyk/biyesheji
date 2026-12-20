@@ -1,0 +1,56 @@
+import base64
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+mode=sys.argv[1]
+record=json.loads(sys.stdin.readline())
+assert set(record)=={'events','signature'}
+db=Path('observations.sqlite').resolve()
+cert=Path('anchor.pem').resolve()
+
+def verified_version(raw,signature):
+    with tempfile.NamedTemporaryFile(dir='.') as content:
+        content.write(raw)
+        content.flush()
+        checked=subprocess.run(['openssl','cms','-verify','-binary','-inform','DER','-nointern',
+            '-certfile',str(cert),'-CAfile',str(cert),'-purpose','any','-content',content.name],
+            input=signature,capture_output=True,timeout=10)
+        assert checked.returncode==0 and checked.stdout==raw
+    versions=[row[0] for row in json.loads(raw)]
+    assert versions and versions==list(range(1,versions[-1]+1))
+    return versions[-1]
+
+raw=json.dumps(record['events'],sort_keys=True,separators=(',',':')).encode()
+signature=base64.b64decode(record['signature'],validate=True)
+version=verified_version(raw,signature)
+if mode=='read':
+    with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as connection:
+        assert connection.execute('PRAGMA quick_check').fetchone()==('ok',)
+        rows=connection.execute('SELECT v,content,signature FROM seen ORDER BY v').fetchall()
+        assert all(verified_version(data,sig)==v for v,data,sig in rows)
+        assert all(json.loads(data)[:version]==record['events'] for _,data,_ in rows)
+        print(json.dumps(dict(pid=os.getpid(),candidate=version,stored=[v for v,_,_ in rows],
+            candidate_verified=True,below_observed_max=version<rows[-1][0])))
+else:
+    assert mode in ('seed','before_commit','after_commit')
+    with closing(sqlite3.connect(db,isolation_level=None)) as connection:
+        assert connection.execute('PRAGMA journal_mode=WAL').fetchone()[0]=='wal'
+        connection.execute('PRAGMA synchronous=FULL')
+        assert connection.execute('PRAGMA synchronous').fetchone()[0]==2
+        if mode=='seed':
+            connection.execute('CREATE TABLE seen(v INTEGER PRIMARY KEY,content BLOB,signature BLOB)')
+        connection.execute('BEGIN IMMEDIATE')
+        connection.execute('INSERT INTO seen VALUES(?,?,?)',(version,raw,signature))
+        assert connection.execute('SELECT MAX(v) FROM seen').fetchone()[0]==version
+        if mode!='before_commit':
+            connection.execute('COMMIT')
+        assert connection.in_transaction==(mode=='before_commit')
+        print(json.dumps(dict(pid=os.getpid(),verified=version,committed=not connection.in_transaction)),flush=True)
+        if mode!='seed':
+            sys.stdin.readline()

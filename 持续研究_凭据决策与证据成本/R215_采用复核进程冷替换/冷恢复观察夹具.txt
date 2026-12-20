@@ -1,0 +1,61 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from cryptography.fernet import Fernet
+
+def prepare(batch,snapshot,nonce,profile,closed_outcome,old_auth_time,maximum):
+    key=Fernet.generate_key()
+    binding=batch/'secure'/'recover-use-binding.fernet'
+    content=dict(snapshot=snapshot,nonce=nonce,issuer=profile['base'],client_id=profile['client_id'],
+                 subject=profile['actor']['id'],maximum=maximum,old_auth_time=old_auth_time,
+                 closed_outcome=str(closed_outcome),
+                 evidence_hash=hashlib.sha256(closed_outcome.read_bytes()).hexdigest())
+    save(binding,Fernet(key),content)
+    return key,binding
+
+def save(path,cipher,content):
+    with path.open('xb') as file:
+        file.write(cipher.encrypt(json.dumps(content).encode()))
+        file.flush()
+        os.fsync(file.fileno())
+
+def review_after_replacement(batch,key,binding,issued,profile,current):
+    root=Path.cwd()
+    dest=next((root/'持续研究_凭据决策与证据成本').glob('R215_*'))
+    reviewer=(dest/'冷启动验签进程.txt').read_text('utf-8')
+    src=root/'auth-lifecycle/src'
+    command=[sys.executable,'-B','-c',"import sys;sys.path.insert(0,sys.argv.pop(1));"+reviewer,str(src)]
+    evidence=batch/'secure'/'recover-use-source.fernet'
+    protected_profile={x:profile[x] for x in ('base','client_id','jwks')}
+    protected_profile['actor']={'id':profile['actor']['id']}
+    save(evidence,Fernet(key),dict(profile=protected_profile,id_token=issued['id_token'],
+                  access_token=issued['access_token'],introspection_active=True,callback_state_verified=True))
+    input_line=json.dumps(dict(key=key.decode(),current=current))+'\n'
+    flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    with subprocess.Popen(command+[str(evidence),str(binding),'hold'],stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf-8',
+                           creationflags=flags) as first:
+        first.stdin.write(input_line)
+        first.stdin.flush()
+        checkpoint=first.stdout.readline()
+        assert checkpoint and json.loads(checkpoint)=={'checkpoint':'verified_before_delivery'}
+        first.kill()
+        first.wait(timeout=6)
+        assert first.stdout.read()=='' and first.returncode!=0
+
+    missing=subprocess.run(command+[str(evidence),'-','return'],input=input_line,text=True,encoding='utf-8',
+                           capture_output=True,timeout=12,creationflags=flags,check=True)
+    negative=json.loads(missing.stdout)
+    assert negative==dict(status='UNBOUND',source_signature_verified=True,scope_decision_available=False)
+    resumed=subprocess.run(command+[str(evidence),str(binding),'return'],input=input_line,text=True,encoding='utf-8',
+                           capture_output=True,timeout=12,creationflags=flags,check=True)
+    recovered=json.loads(resumed.stdout)
+    assert recovered['status']=='VERIFIED' and recovered['live_snapshot_matched']
+    age=recovered.pop('age_at_recovery')
+    return recovered.pop('auth_time'),dict(original_reviewer_terminated_before_final_result=True,
+        no_result_received_from_original_reviewer=True,token_only_control=negative,
+        successor_reverified_source_and_same_snapshot=True,age_after_cold_verification_seconds=age)

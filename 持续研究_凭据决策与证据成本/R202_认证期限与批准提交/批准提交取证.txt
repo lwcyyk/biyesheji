@@ -1,0 +1,100 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+import sqlite3
+import time
+
+def examine(trial,auth_time,limit):
+    age=lambda: int(time.time())-auth_time
+    assert trial.intent('authenticated')==trial.intents['authenticated']
+    assert trial.intent('unchanged_entry')==trial.intents['unchanged_entry']
+    lab=trial.manager.lab.main
+    db_path=lab.root/'authority'/'authority.db'
+    metrics=db_path.with_name('database_ops.jsonl')
+
+    def read_events(case):
+        account=trial.items[case]
+        with closing(sqlite3.connect(db_path.as_uri()+'?mode=ro',uri=True)) as reader:
+            rows=reader.execute("SELECT version,projection FROM authority_events WHERE operation='grant' ORDER BY version").fetchall()
+        found=[]
+        for version,raw in rows:
+            event=json.loads(raw)
+            grant_id=event['result'].get('grant_id')
+            active=[row for row in event['state']['approvals'] if row['account']==account
+                    and row['caller']=='agentB' and row['grant_id']==grant_id]
+            if active:
+                grant,=active
+                assert event['result']['status']=='GRANTED'
+                found.append((version,grant_id,grant))
+        return found
+
+    def invoke(case):
+        before=age()
+        assert 0<=before<=limit
+        trial.act('grant',case,role='B',budget=2)
+        return before,age(),time.monotonic_ns()
+
+    immediate_send,immediate_return,_=invoke('authenticated')
+    assert immediate_send<=immediate_return<=limit
+    immediate_event,=read_events('authenticated')
+
+    while age()<limit-1:
+        time.sleep(0.02)
+    assert limit-1<=age()<=limit
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with closing(sqlite3.connect(db_path,timeout=1,isolation_level=None)) as writer_lock:
+            writer_lock.execute('BEGIN IMMEDIATE')
+            log_size=metrics.stat().st_size
+            future=pool.submit(invoke,'unchanged_entry')
+            try:
+                deadline=time.monotonic()+1.3
+                while True:
+                    with metrics.open('rb') as stream:
+                        stream.seek(log_size)
+                        lines=stream.read().splitlines()
+                    if lines:
+                        records=[json.loads(line) for line in lines]
+                        if any(row.get('kind')=='BEGIN' for row in records):
+                            break
+                    if time.monotonic()>deadline:
+                        raise TimeoutError('Approval did not reach the authority transaction')
+                    time.sleep(0.01)
+                begin_age=age()
+                assert begin_age<=limit and not future.done()
+                assert not read_events('unchanged_entry')
+                while age()<=limit:
+                    time.sleep(0.015)
+                assert not future.done() and not read_events('unchanged_entry')
+                release_age=age()
+                release_time=time.monotonic_ns()
+            finally:
+                writer_lock.rollback()
+        delayed_send,delayed_return,returned_time=future.result(timeout=6)
+    delayed_event,=read_events('unchanged_entry')
+    assert delayed_send<=begin_age<=limit<release_age<=delayed_return
+    assert returned_time>=release_time and delayed_event[0]==immediate_event[0]+1
+
+    assert trial.intent('withheld')==trial.intents['withheld']
+    late_age=age()
+    assert late_age>limit and not read_events('withheld')
+    earlier_pid=lab.processes['authority'].pid
+    lab.stop('authority')
+    lab.start('authority')
+    recovered=trial.manager.lab.client().call('recover',{})
+    assert recovered['status']=='RECOVERED' and lab.processes['authority'].pid!=earlier_pid
+    recovery_ids={grant['grant_id'] for grant in recovered['approvals'] if grant['active']}
+    assert {immediate_event[1],delayed_event[1]}<=recovery_ids
+    assert read_events('authenticated')==[immediate_event]
+    assert read_events('unchanged_entry')==[delayed_event]
+    assert not read_events('withheld')
+    expected_fields={'auth_time','source_issuer','source_nonce','source_audience','oidc_binding'}
+    assert not (expected_fields & set(delayed_event[2]))
+    return dict(max_age_seconds=limit,immediate=dict(approval_submitted_at_age=immediate_send,
+                    approval_returned_at_age=immediate_return,durable_grants=1),
+                delayed=dict(approval_submitted_at_age=delayed_send,authority_begin_attempt_at_age=begin_age,
+                    commit_absent_while_held=True,commit_lower_age_bound=release_age,
+                    commit_upper_age_bound=delayed_return,durable_grants=1,
+                    grant_projection_contains_source_binding=False),
+                recheck_after_wait=dict(rechecked_at_age=late_age,approval_submitted=False,durable_grants=0),
+                cold_authority_restart=True,both_original_grants_recovered=True)

@@ -1,0 +1,83 @@
+from itertools import product
+from collections import Counter
+from pathlib import Path
+import json
+import numpy as np
+from scipy.optimize import milp, LinearConstraint, Bounds
+from scipy.sparse import coo_matrix
+
+def graph(formula,n):
+    width=n+1
+    length=width+1
+    blocks=[['pad_left_'+str(i)] for i in range(length)]
+    row=0
+    for _ in range(n+1):
+        for clause in formula:
+            for offset in range(3):
+                row+=1
+                for i in range(1,n+1):
+                    blocks.append([(i,row-1),(i,row)])
+                if offset==0:
+                    blocks.append([(abs(x),row-1 if x>0 else row+1) for x in clause])
+                else:
+                    blocks.append(['filler_'+str(row)])
+    blocks.extend([['pad_right_'+str(i)] for i in range(length)])
+    return blocks,length
+
+def standard_cover(blocks,length):
+    # Direct integer feasibility: no one-per-block, color-choice or SAT constraints.
+    points=[(i,color) for i,block in enumerate(blocks) for color in block]
+    assert max(Counter(c for _,c in points).values())<=3
+    assert max(map(len,blocks))<=3
+    variables=len(points)
+    rows=[]
+    lower=[]
+    def constraint(terms,value):
+        rows.extend((len(lower),i,k) for i,k in terms)
+        lower.append(value)
+    constraint([(i,-1) for i in range(len(points))],-len(blocks))
+    for start in range(len(blocks)-length+1):
+        colors={}
+        for j,(i,color) in enumerate(points):
+            if start<=i<start+length:
+                colors.setdefault(color,[]).append(j)
+        constraint([(j,1) for indexes in colors.values() for j in indexes],length)
+        seen=[]
+        for indexes in colors.values():
+            seen.append((variables,1))
+            constraint([(j,1) for j in indexes]+[(variables,-1)],0)
+            variables+=1
+        constraint(seen,length)
+    r,c,v=zip(*rows)
+    matrix=coo_matrix((v,(r,c)),shape=(len(lower),variables)).tocsc()
+    result=milp(np.zeros(variables),integrality=np.r_[np.ones(len(points)),np.zeros(variables-len(points))],bounds=Bounds(0,1),
+        constraints=LinearConstraint(matrix,lower,np.inf),options={'time_limit':15})
+    assert result.status in (0,2),result.message
+    if result.status==2:
+        return False
+    selected=[point for point,bit in zip(points,result.x) if bit>0.5]
+    assert len(selected)<=len(blocks)
+    for start in range(len(blocks)-length+1):
+        assert len({c for i,c in selected if start<=i<start+length})>=length
+    return True
+
+def satisfiable(formula,n):
+    return any(all(any(value[abs(x)-1]==(x>0) for x in clause) for clause in formula)
+               for value in product((False,True),repeat=n))
+
+out=[]
+for n in (2,3):
+    all_clauses=list(product(*[(-i,i) for i in range(1,n+1)]))
+    families=[all_clauses]+[all_clauses[:i]+all_clauses[i+1:] for i in range(len(all_clauses))]
+    if n==2:
+        families.extend([[(1,),(-1,)],[(1,),(-1,2),(-2,)],[(1,),(-1,2)]])
+    for formula in families:
+        blocks,length=graph(formula,n)
+        print(n,len(out),len(formula),flush=True)
+        result=standard_cover(blocks,length)
+        assert result==satisfiable(formula,n)
+        out.append(dict(clauses=formula,n=n,blocks=len(blocks),positions=sum(map(len,blocks)),
+                        failure_limit=length-1,feasible=result))
+folder=next(Path('持续研究_凭据决策与证据成本').glob('R240_*'))
+(folder/'区间配置归约复核.json').write_bytes((json.dumps(out,indent=2)+'\n').encode())
+print(len(out),sum(r['feasible'] for r in out))

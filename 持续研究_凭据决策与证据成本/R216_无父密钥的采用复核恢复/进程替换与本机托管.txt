@@ -1,0 +1,72 @@
+from pathlib import Path
+import json
+import runpy
+import sys
+import urllib.request
+
+from auth_lifecycle.online_state.native_http import NativeHTTP
+from auth_lifecycle.online_state.protocol import NoRedirect
+
+mode,fixture,legacy,batch,evidence,binding=sys.argv[1:]
+dpapi=runpy.run_path(fixture)
+verify=runpy.run_path(legacy)['verify']
+batch=Path(batch)
+
+def saved_profile(actor):
+    native=json.loads((batch/'secure/profile_template.json').read_bytes())
+    assert native['base']=='http://127.0.0.1:18081'
+    return {**native,'actor':actor}
+
+def projection(native):
+    return {k:native[k] for k in ('base','client_id','jwks','actor')}
+
+def introspect(native,access_token):
+    return NativeHTTP(batch,'measurement',enabled=True).call('introspect',actor=native['actor']['name'],
+        form=dict(client_id=native['client_id'],client_secret=native['client_secret'],
+                  token=access_token,token_type_hint='access_token'))
+
+def check_active(native,token):
+    result=introspect(native,token)
+    return result['http']==200 and result['body'].get('active') is True
+
+request=json.loads(sys.stdin.readline())
+if mode=='produce':
+    bound=dpapi['read'](binding)
+    native=saved_profile(dict(id=bound['subject'],name=bound['subject_name']))
+    exchange=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+    form=dict(client_id=native['client_id'],client_secret=native['client_secret'],grant_type='authorization_code',
+              code=request['code'],redirect_uri='http://127.0.0.1:18083/callback',code_verifier=request['pkce'])
+    assert request['callback_state_verified'] is True
+    req=urllib.request.Request(native['base']+'/api/login/oauth/access_token',json.dumps(form).encode(),
+                               {'Content-Type':'application/json'},method='POST')
+    with exchange.open(req,timeout=8) as answer:
+        assert answer.status==200
+        tokens=json.load(answer)
+    packet=dict(profile=projection(native),access_token=tokens['access_token'],id_token=tokens['id_token'],
+                refresh_token=tokens['refresh_token'],callback_state_verified=True,
+                introspection_active=check_active(native,tokens['access_token']))
+    result=verify(packet,bound,bound['snapshot'])
+    assert result['status']=='VERIFIED'
+    dpapi['save'](evidence,packet)
+    print(json.dumps({'checkpoint':'protected_inputs_durable_before_decision_delivery'}),flush=True)
+    if sys.stdin.readline().strip()!='release':
+        raise SystemExit(2)
+    raise RuntimeError('Original producer must not deliver a decision in this trial')
+
+packet=dpapi['read'](evidence)
+native=saved_profile(packet['profile']['actor'])
+assert projection(native)==packet['profile']
+bound=None if binding=='-' else dpapi['read'](binding)
+if bound is not None and bound['snapshot']!=request['current']:
+    result=verify(packet,None,request['current'])
+    assert result['status']=='UNBOUND'
+    print(json.dumps({**result,'status':'SCOPE_CONFLICT'}),flush=True)
+else:
+    if bound is not None:
+        packet['introspection_active']=check_active(native,packet['access_token'])
+    result=verify(packet,bound,request['current'])
+    if result['status']=='VERIFIED':
+        assert packet['introspection_active']
+        result['current_introspection_active']=True
+        result['refresh_for_fixture_cleanup']=packet['refresh_token']
+    print(json.dumps(result),flush=True)

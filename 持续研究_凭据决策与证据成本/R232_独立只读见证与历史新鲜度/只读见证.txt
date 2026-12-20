@@ -1,0 +1,35 @@
+from contextlib import closing
+from pathlib import Path
+import base64
+import hashlib
+import json
+import sqlite3
+import subprocess
+import sys
+
+db=Path(sys.argv[1]).resolve()
+folder=Path(sys.argv[2]).resolve()
+key=folder/'r232-witness.key'
+cert=folder/'r232-witness.pem'
+def openssl(*args,raw=None):
+    return subprocess.run(['openssl',*args],input=raw,capture_output=True,timeout=12,
+                          creationflags=subprocess.CREATE_NO_WINDOW,check=True).stdout
+
+if not key.exists():
+    assert not cert.exists()
+    config=folder/'r232-fixture.cnf'
+    config.write_text('[req]\ndistinguished_name=dn\n[dn]\n',encoding='ascii')
+    openssl('req','-config',str(config),'-newkey','rsa:2048','-x509','-days','1','-nodes','-subj','/CN=R232-fixture',
+            '-keyout',str(key),'-out',str(cert))
+with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as reader:
+    reader.execute('BEGIN')
+    version,=reader.execute('SELECT version FROM authority_state WHERE id=1').fetchone()
+    events=[(v,op,json.loads(body)) for v,op,body in reader.execute(
+        'SELECT version,operation,projection FROM authority_events ORDER BY version')]
+    assert [v for v,_,_ in events]==list(range(1,version+1))
+    reader.rollback()
+raw=json.dumps(events,sort_keys=True,separators=(',',':')).encode()
+signature=openssl('cms','-sign','-binary','-md','sha256','-nosmimecap','-outform','DER',
+                  '-signer',str(cert),'-inkey',str(key),raw=raw)
+print(json.dumps(dict(version=version,content_sha256=hashlib.sha256(raw).hexdigest(),
+    certificate=cert.read_text('ascii'),signature=base64.b64encode(signature).decode())))

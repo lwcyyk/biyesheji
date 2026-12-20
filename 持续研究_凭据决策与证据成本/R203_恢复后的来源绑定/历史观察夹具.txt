@@ -1,0 +1,73 @@
+from contextlib import closing
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+
+from cryptography.fernet import Fernet
+
+def capture_intent(trial,case,label,nonce):
+    account,version,write,base,role,operations,budget=trial.intent(case)
+    assert role=='B'
+    return dict(case=label,account=account,pending_version=version,write_ref=write,
+                base_commit=base,caller='agentB',audience='local_project',
+                operations=list(operations),budget=budget,nonce=nonce)
+
+def collect(trial,profile,tokens,intents,batch,dest):
+    lab=trial.manager.lab.main
+    db=lab.root/'authority'/'authority.db'
+    grants=[]
+    for label,case in [('A','unchanged_entry'),('B','authenticated')]:
+        intent,=[i for i in intents if i['case']==label]
+        assert capture_intent(trial,case,label,intent['nonce'])==intent
+        submit=int(time.time())
+        trial.act('grant',case,role='B',budget=2)
+        returned=int(time.time())
+        item=trial.manager.data['items'][trial.items[case]]
+        grant_id=trial.manager.runtime[item['assign']['B']['token']]['grant_id']
+        with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as conn:
+            matches=[]
+            for version,raw in conn.execute("SELECT version,projection FROM authority_events WHERE operation='grant'"):
+                event=json.loads(raw)
+                if event['result'].get('grant_id')==grant_id:
+                    matches.append((version,event))
+        ((version,event),)=matches
+        scope,=[row for row in event['state']['approvals'] if row['grant_id']==grant_id]
+        grants.append(dict(case=label,version=version,grant_id=grant_id,scope=scope,
+            write_ref=item['versions'][-1]['write'],base_commit=item['head'],operations=['publish','consume'],
+            submit_wall_second=submit,return_wall_second=returned))
+
+    key=Fernet.generate_key()
+    envelope=batch/'secure'/'audit-input.fernet'
+    source_scope={name:profile[name] for name in ('base','client_id','jwks')}
+    source_scope['actor']={'id':profile['actor']['id']}
+    raw=dict(profile=source_scope,tokens=sorted(tokens),intents=intents,grants=grants,max_age_seconds=5)
+    with envelope.open('xb') as target:
+        target.write(Fernet(key).encrypt(json.dumps(raw).encode()))
+        target.flush()
+        __import__('os').fsync(target.fileno())
+
+    pid=lab.processes['authority'].pid
+    lab.stop('authority')
+    lab.start('authority')
+    assert pid!=lab.processes['authority'].pid
+    recovered=trial.manager.lab.client().call('recover',{})
+    assert recovered['status']=='RECOVERED'
+    assert {g['grant_id'] for g in grants}<={g['grant_id'] for g in recovered['approvals'] if g['active']}
+
+    command=[sys.executable,'-B','-c',
+             "import sys; sys.path.insert(0,sys.argv.pop(1)); "+(dest/'独立审批复核.txt').read_text('utf-8'),
+             str(Path.cwd()/'auth-lifecycle/src'),str(envelope),str(db)]
+    audit=subprocess.run(command,input=key+b'\n',capture_output=True,timeout=20,
+                         creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if audit.returncode:
+        raise RuntimeError('Independent source audit failed: '+audit.stderr.decode('utf-8',errors='replace').strip())
+    result=json.loads(audit.stdout)
+    result['authority_process_replaced']=True
+    result['original_grants_active_after_recovery']=2
+    result['separate_process_read_encrypted_fixture_archive']=True
+    result['temporary_envelope_sha256']=hashlib.sha256(envelope.read_bytes()).hexdigest()
+    return result

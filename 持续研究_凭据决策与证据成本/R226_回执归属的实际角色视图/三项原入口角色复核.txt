@@ -1,0 +1,121 @@
+from pathlib import Path
+import hashlib
+import json
+import os
+import secrets
+import sys
+import tempfile
+import threading
+
+repo=Path.cwd()
+dest=next((repo/'持续研究_凭据决策与证据成本').glob('R226_*'))
+base=repo/'凭据管理系统_R153维护版/base'
+manifest=json.loads((base.parent/'manifest.json').read_bytes())
+for name in ('maintenance.py','joint.py','local_reader.py','workbench.py'):
+    assert hashlib.sha256((base/name).read_bytes()).hexdigest()==manifest['base/'+name]
+os.chdir(base)
+sys.path.insert(0,str(base))
+import maintenance as system
+import joint
+
+def encoded(value):
+    return json.dumps(value,sort_keys=True,ensure_ascii=True,separators=(',',':')).encode()
+
+def observe(m,ids):
+    full=m.lab.view()
+    agent=m.lab.client('agentB').call('status',{})
+    assert full==m.lab.view() and full['version']==agent['version']
+    visible=m.api({'action':'state'})
+    assert full==m.lab.view()
+    assert agent['approvals']==[g for g in full['approvals'] if g['caller']=='agentB']
+    assert agent['requests']==[r for r in full['requests'] if r['origin']['caller']=='agentB']
+    assert full['status']==agent['status']=='RECOVERED'
+    items=[next(x for x in visible['items'] if x['id']==ident) for ident in ids]
+    for x in items:
+        assert system.head(m.repo,x['id'])==x['head']
+    def stats(view):
+        approvals=view['approvals']
+        requests=view['requests']
+        fields={key for r in requests for key in r}
+        return dict(approvals=len(approvals),requests=len(requests),
+                    bytes_in_canonical_json=len(encoded(view)),request_keys=sorted(fields),
+                    authority_version=view['version'],top_level=sorted(view),
+                    origin_keys=sorted({key for r in requests for key in r['origin']}),
+                    approval_keys=sorted({key for g in approvals for key in g}))
+    audit=dict(manager_revision=visible['version'],generation=visible['generation'],
+               manager_json_bytes=len(encoded(visible)),user=stats(full),agentB=stats(agent),
+               same_worker=[(x.get('joint') or {}).get('sameWorker') for x in items])
+    return full,agent,audit
+
+def receipt_summary(manager,ids):
+    rows=manager.api({'action':'state'})['items']
+    summary=[]
+    for ident in ids:
+        x,=[row for row in rows if row['id']==ident]
+        assert x['applied']==x['head']==system.head(manager.repo,ident) and x['pub']==2
+        j=x['joint']
+        assert j['publication']['commit']==x['head']
+        receipt=j.get('consumption')
+        if receipt:
+            assert receipt['actor']=='智能体乙' and receipt['commit']==x['head'] and receipt['usedReviewedApproval']
+        assert x['assign']['B']['spent']==2
+        summary.append(dict(adopted_version=x['pub'],state=j['state'],receipt=bool(receipt),spent=2))
+    return summary
+
+with tempfile.TemporaryDirectory(prefix='r226-role-views-') as tmp:
+    m=system.Manager(Path(tmp)/'app')
+    try:
+        password=secrets.token_urlsafe(24)
+        def body(action,ident=None,**values):
+            s=m.state()
+            return dict(action=action,id=ident,version=s.get('version'),session=s.get('session'),**values)
+        def act(*args,**kwargs):
+            return m.api(body(*args,**kwargs))
+        act('create',password=password)
+        ids=[]
+        for k in range(3):
+            i=act('add',name=f'fixture-{k}',site=f'item{k}.example.test',kind='密码',
+                  account='trial',secret=secrets.token_urlsafe(24))['focus']
+            ids.append(i)
+            act('send',i)
+            act('adopt',i)
+            act('grant',i,role='A',budget=4)
+            act('execute',i,role='A',op='stage')
+            act('grant',i,role='B',budget=2)
+            act('revoke',i,role='A')
+        milestones=[]
+        for k,i in enumerate(ids):
+            joint.verification_job(m,body('jointCheck',i,mode='separate',profile='P0'),
+                                   threading.RLock(),m.expire_roles,system.head)
+            j=m.data['items'][i]['joint']
+            assert j['state']=='REVIEWED' and j['diagnosis']['status']=='COMMITTED'
+            act('transfer',i,ref=j['id'],confirm=True)
+            act('execute',i,role='B',op='publish')
+            if k==1:
+                user_before,b_before,initial=observe(m,ids)
+                assert initial['same_worker'][k] is True
+                pid=m.lab.active.processes['controller']
+                act('restart')
+                assert pid.poll() is not None and m.lab.active.processes['controller'].pid!=pid.pid
+                user_after,b_after,after=observe(m,ids)
+                assert user_before==user_after and b_before==b_after
+                assert after['same_worker'][k] is False
+                assert initial['generation']+1==after['generation']
+                restart=dict(before=initial,after=after,controller_process_replaced=True,
+                             user_full_response_equal=True,agentB_full_response_equal=True)
+            act('execute',i,role='B',op='consume')
+            print('adopted',k+1,flush=True)
+            milestones.append(observe(m,ids)[2])
+        live=receipt_summary(m,ids)
+        assert [row['receipt'] for row in live]==[True,False,True]
+        assert [row['state'] for row in live]==['READ_CONFIRMED','TRANSFERRED','READ_CONFIRMED']
+        assert milestones[-1]['agentB']['requests']==6
+        act('lock')
+        act('open',password=password)
+        assert live==receipt_summary(m,ids)
+        output=dict(restart=restart,after_each_read=milestones,after_reopen=live)
+    finally:
+        m.lock()
+        m.guard.stream.close()
+(dest/'三项角色观察.json').write_bytes((json.dumps(output,ensure_ascii=False,indent=2)+'\n').encode())
+print('verified three items and original receipts')

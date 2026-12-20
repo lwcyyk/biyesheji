@@ -1,0 +1,68 @@
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+def fixtures():
+    repo=Path.cwd()
+    research=repo/'持续研究_凭据决策与证据成本'
+    here=next(research.glob('R216_*'))
+    prev=next(research.glob('R215_*'))
+    legacy=prev/'冷启动验签进程.txt'
+    assert hashlib.sha256(legacy.read_bytes()).hexdigest()==json.loads((prev/'核对清单.json').read_bytes())[legacy.name]
+    return repo,here,legacy
+
+def prepare(batch,snapshot,nonce,profile,closed_outcome,old_auth_time,maximum):
+    _,here,_=fixtures()
+    writer=runpy.run_path(str(here/'当前用户DPAPI夹具.txt'))
+    binding=batch/'secure'/'r216-use-binding.dpapi'
+    writer['save'](binding,dict(snapshot=snapshot,nonce=nonce,issuer=profile['base'],
+        client_id=profile['client_id'],subject=profile['actor']['id'],subject_name=profile['actor']['name'],
+        maximum=maximum,old_auth_time=old_auth_time,closed_outcome=str(closed_outcome),
+        evidence_hash=hashlib.sha256(closed_outcome.read_bytes()).hexdigest()))
+    return None,binding
+
+def exchange_and_replace(batch,binding,code,pkce,current):
+    repo,here,legacy=fixtures()
+    evidence=batch/'secure'/'r216-credential-evidence.dpapi'
+    worker=(here/'进程替换与本机托管.txt').read_text('utf-8')
+    args=[sys.executable,'-B','-c',"import sys;sys.path.insert(0,sys.argv.pop(1));"+worker,
+          str(repo/'auth-lifecycle/src')]
+    custody=[str(here/'当前用户DPAPI夹具.txt'),str(legacy),str(batch),str(evidence)]
+    flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    with subprocess.Popen(args+['produce',*custody,str(binding)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE,text=True,encoding='utf-8',creationflags=flags) as first:
+        first.stdin.write(json.dumps(dict(code=code,pkce=pkce,callback_state_verified=True))+'\n')
+        first.stdin.flush()
+        checkpoint=first.stdout.readline()
+        if not checkpoint:
+            raise RuntimeError(first.stderr.read()[-2500:])
+        assert json.loads(checkpoint)=={'checkpoint':'protected_inputs_durable_before_decision_delivery'}
+        assert evidence.is_file()
+        first.kill()
+        first.wait(timeout=6)
+        assert not first.stdout.read() and first.returncode!=0
+
+    def recover(scope,path):
+        child=subprocess.run(args+['recover',*custody,path],input=json.dumps(dict(current=scope))+'\n',
+                             text=True,encoding='utf-8',capture_output=True,timeout=12,creationflags=flags)
+        if child.returncode:
+            raise RuntimeError(child.stderr[-2800:])
+        return json.loads(child.stdout)
+
+    unbound=recover(current,'-')
+    assert unbound==dict(status='UNBOUND',source_signature_verified=True,scope_decision_available=False)
+    conflict=recover({**current,'commit':'fixture-other-published-commit'},str(binding))
+    assert conflict==dict(status='SCOPE_CONFLICT',source_signature_verified=True,scope_decision_available=False)
+    recovered=recover(current,str(binding))
+    assert recovered['status']=='VERIFIED' and recovered['live_snapshot_matched']
+    assert recovered['current_introspection_active'] is True
+    return recovered['auth_time'],recovered['refresh_for_fixture_cleanup'],dict(
+        original_exchange_producer_terminated_before_final_result=True,
+        no_decision_received_from_producer=True,sealed_inputs_opened_by_current_user_dpapi=True,
+        no_decryption_key_or_source_token_via_successor_stdin=True,
+        missing_binding_control=unbound,changed_commit_control=conflict,
+        successor_reverified_source_and_same_snapshot=True,current_introspection_active=True,
+        age_after_cold_verification_seconds=recovered['age_at_recovery'])

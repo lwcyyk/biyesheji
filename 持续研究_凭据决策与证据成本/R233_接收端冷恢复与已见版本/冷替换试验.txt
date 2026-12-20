@@ -1,0 +1,36 @@
+def observe_recovery(data,worker):
+    import hashlib
+    anchor=data['reports'][0]['certificate']
+    assert data['reports'][1]['certificate']==anchor
+    entries=[dict(events=events,signature=report['signature']) for events,report in
+             zip((data['events'][:-1],data['events']),data['reports'],strict=True)]
+    results={}
+    for cut in ('before_commit','after_commit'):
+        with tempfile.TemporaryDirectory(prefix='r233-reader-') as tmp:
+            cert=Path(tmp)/'anchor.pem'
+            cert.write_text(anchor,encoding='ascii')
+            cert.chmod(0o400)
+            command=[sys.executable,'-I','-B','-c',worker]
+            def run_once(mode):
+                process=subprocess.run(command+[mode],cwd=tmp,input=json.dumps(entries[0])+'\n',
+                                       text=True,capture_output=True,check=True,timeout=15)
+                return json.loads(process.stdout)
+            first=run_once('seed')
+            with subprocess.Popen(command+[cut],cwd=tmp,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,text=True) as producer:
+                producer.stdin.write(json.dumps(entries[1])+'\n')
+                producer.stdin.flush()
+                line=producer.stdout.readline()
+                if not line:
+                    raise RuntimeError(producer.stderr.read()[-900:])
+                marker=json.loads(line)
+                assert marker['committed']==(cut=='after_commit')
+                producer.kill()
+                assert producer.wait(timeout=5)<0
+            cold=run_once('read')
+            assert cold.pop('pid')!=marker['pid']
+            assert cold['candidate']==first['verified'] and marker['verified']==first['verified']+1
+            assert cold['below_observed_max']==marker['committed']
+            results[cut]=dict(**cold,writer_verified=marker['verified'],commit_completed=marker['committed'],
+                reader_replaced=True,source_cutoff_provided_to_cold_reader=False)
+    return results

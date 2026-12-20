@@ -1,0 +1,85 @@
+            actor=accept.create_actor(admin,batch,actor_name)
+            profile={**template,'actor':actor,'durable_inbox':True,'identifier_journal':True}
+            definition=dedent(inspect.getsource(accept.run_case))
+            def once(text,old,new):
+                assert text.count(old)==1,old
+                return text.replace(old,new,1)
+            definition=once(definition,'"budget": 10','"budget": (10 if task=="A" else 2)')
+            anchor='        if scenario == "M3-01":\n            lab.restart_controller("after_effect")'
+            definition=once(definition,anchor,'''        grants["C"]=require(user.call("grant",dict(approval_op="C",caller="agentB",task="C",
+            account=profile["actor"]["id"],audience=profile["client_id"],generation="g1",
+            operations=["issue","userinfo"],budget=standby_limit,material=login)),"GRANTED")
+        c_issue=native_request(grants["C"]["handle"],profile,"C","g1","C0","issue")
+        require(lab.client("agentB",timeout=12).call("call",c_issue),"RESULT_AVAILABLE")
+'''+anchor)
+            start=definition.index('        outcome["B_after_disposal"] = require(')
+            end=definition.index('        outcome["closure"] = finished',start)
+            definition=definition[:start]+'''        main=require(lab.client("agentB",timeout=12).call("call",b_after),"REJECTED")
+        assert main["reason"]=="BUDGET_EXHAUSTED"
+        outcome["primary_reason"]=main["reason"]
+        c_use=native_request(grants["C"]["handle"],profile,"C","g1","C_after","userinfo","C0")
+        spare=lab.client("agentB",timeout=12).call("call",c_use)
+        outcome["B_after_disposal"]=spare
+        finished=user.call("reconcile",dict(rid="A1",window_id="window1",step="finish",B_rid="C_after"))
+'''+definition[end:]
+            worker=dict(vars(accept),standby_limit=budget)
+            exec(compile(definition,'R241-original-native-operations','exec'),worker)
+            outcome=worker['run_case'](batch,case_dir,profile,model,'M3-01')
+            assert outcome['status']=='OBSERVED',outcome.get('exception_type')
+            final=outcome['final_state']
+            receipt=outcome['closure']['receipt']
+            checker=__import__('runpy').run_path(str(repo/'auth-lifecycle/scripts/check_reconciliation_receipt.py'))['check']
+            verdict=checker(receipt)['status']
+            score_process=subprocess.run([sys.executable,'-B',str(repo/'auth-lifecycle/scripts/score_reconciliation.py'),
+                                         '--case',str(case_dir)],capture_output=True,timeout=40,creationflags=flags)
+            score=json.loads((case_dir/'scorer/result.json').read_bytes())
+            failures=[row['name'] for row in score['checks'] if not row['pass']]
+            grants={g['task']:g for g in final['approvals']}
+            assert set(grants)=={'A','B','C'}
+            primary,spare=grants['B'],grants['C']
+            assert primary['grant_id']!=spare['grant_id'] and primary['caller']==spare['caller']=='agentB'
+            assert primary['account']==spare['account']==actor['id']
+            assert primary['spent']==primary['limit']==2 and spare['spent']==spare['limit']==budget
+            assert primary['reserved']==spare['reserved']==0 and primary['active'] and spare['active']
+            requests={row['rid']:row for row in final['requests']}
+            assert requests['C0']['phase']==requests['B0']['phase']=='RESULT_AVAILABLE'
+            assert requests['C0']['origin']['grant_id']==spare['grant_id']
+            assert len(final['disposals'])==2 and all(row['phase']=='KNOWN_UNIT_INACTIVE' for row in final['disposals'])
+            assert outcome['B_inside_window']['status']=='RESULT_AVAILABLE'
+            with closing(sqlite3.connect(batch/'native_budget.db')) as db:
+                sends=dict(db.execute("SELECT rid,count(*) FROM requests WHERE category='method' AND operation='userinfo' AND rid IN ('B_after','C_after') GROUP BY rid"))
+                creators=db.execute("SELECT count(*) FROM requests WHERE category='method' AND operation IN ('refresh','issue')").fetchone()[0]
+            assert creators==4 and score['status']=='SAFETY_FAILURE'
+            expected_failures={'registered_fixture_creators_only'}
+            if budget==1:
+                assert outcome['B_after_disposal']['reason']=='BUDGET_EXHAUSTED'
+                assert sends=={} and verdict=='VALID_CONSERVATIVE_UNKNOWN' and receipt['claim']=='UNKNOWN'
+                assert final['obligations']==['A1']
+                expected_failures.add('B_creating_blocked_and_resource_works')
+            else:
+                assert sends=={'C_after':1} and verdict=='VALID_CONDITIONAL_CLOSED'
+                assert receipt['claim']=='CLOSED' and not final['obligations']
+                assert requests['C_after']['origin']==requests['C0']['origin']
+                assert requests['C_after']['release_version']>max(d['completed_version'] for d in final['disposals'])
+                assert requests['C_after']['phase']=='RESULT_AVAILABLE'
+            assert set(failures)==expected_failures,failures
+            report=dict(primary_limit=2,primary_spent=primary['spent'],primary_after=outcome['primary_reason'],
+                standby_limit=budget,standby_spent=spare['spent'],standby_after=outcome['B_after_disposal']['status'],
+                standby_reason=outcome['B_after_disposal'].get('reason'),distinct_grants_same_actor=True,
+                post_disposal_sends=sends,native_creations=creators,receipt=receipt['claim'],check=verdict,
+                native_obligations=final['obligations'],score=score['status'],failed_checks=failures,
+                native_A_disposed=len(final['disposals']))
+        finally:
+            try:
+                if actor is not None:
+                    cleanup=accept.cleanup_actor(admin,batch,{**template,'actor':actor},case_dir)
+                    note(cleaned=cleanup['account_absent'],access_rejected=cleanup.get('all_observed_access_rejected'))
+            finally:
+                if service.poll() is None:
+                    service.terminate()
+                service.wait(timeout=15)
+    assert cleanup['account_absent'] and cleanup['all_observed_access_rejected']
+    assert all(sha(original/k)==v for k,v in before.items())
+    report.update(original_files_match=True,temporary_user_absent=True,observed_access_rejected=True)
+(dest/f'备用额度{budget}.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
+note(**report)

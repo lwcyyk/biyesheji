@@ -8,28 +8,50 @@ import subprocess
 import sys
 import tempfile
 
-scorer=pwd.getpwnam('daemon')
-operator=pwd.getpwnam('nobody')
-source=sys.argv[1]
-
-def run_as(user, code, *args):
-    job=subprocess.run(['runuser','-u',user,'--','env','PYTHONPATH='+source,
-                        'python3','-B','-c',code,*args],capture_output=True,check=True)
-    return job.stdout
+scorer = pwd.getpwnam('daemon')
+operator = pwd.getpwnam('nobody')
+source = Path(sys.argv[1])
+source_names = (
+    'auth_lifecycle/__init__.py',
+    'auth_lifecycle/online_state/__init__.py',
+    'auth_lifecycle/online_state/native_http.py',
+    'auth_lifecycle/online_state/protocol.py',
+)
 
 with tempfile.TemporaryDirectory(prefix='r198-scorer-') as tmp:
-    root=Path(tmp)
+    root = Path(tmp)
     root.chmod(0o755)
-    private=root/'scorer_secret'
+    frozen = root / 'src'
+    source_hashes = {}
+    for name in source_names:
+        copied = frozen / name
+        copied.parent.mkdir(parents=True, exist_ok=True)
+        content = (source / name).read_bytes()
+        copied.write_bytes(content)
+        copied.chmod(0o444)
+        source_hashes[name] = hashlib.sha256(content).hexdigest()
+    for directory in (frozen, *[p for p in frozen.rglob('*') if p.is_dir()]):
+        directory.chmod(0o755)
+
+    def run_as(user, code, *args):
+        job = subprocess.run(
+            ['runuser', '-u', user, '--', 'env', '-i', 'PATH=/usr/bin:/bin',
+             'PYTHONPATH='+str(frozen), '/usr/bin/python3', '-B', '-P', '-c', code, *args],
+            cwd=root, capture_output=True, timeout=15,
+        )
+        if job.returncode:
+            raise RuntimeError(f'{user} scorer subprocess exit {job.returncode}')
+        return job.stdout
+
+    private = root / 'scorer_secret'
     private.mkdir(mode=0o700)
-    os.chown(private,scorer.pw_uid,scorer.pw_gid)
-    secure=root/'secure'
+    os.chown(private, scorer.pw_uid, scorer.pw_gid)
+    secure = root / 'secure'
     secure.mkdir()
-    (secure/'http').mkdir()
-    key=private/'http-audit-private.pem'
-    pub=secure/'http-audit-public.pem'
-    public=run_as('daemon', '''import sys,os
-from pathlib import Path
+    envelopes = secure / 'http'
+    envelopes.mkdir()
+    key = private / 'http-audit-private.pem'
+    public = run_as('daemon', '''import sys,os
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 k=rsa.generate_private_key(public_exponent=65537,key_size=2048)
@@ -37,38 +59,64 @@ fd=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
 with os.fdopen(fd,'wb') as f:
     f.write(k.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
 sys.stdout.buffer.write(k.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo))
-''',str(key))
-    pub.write_bytes(public)
-    print(json.dumps(dict(public=public.decode('ascii'),scorer_uid=scorer.pw_uid,
-                          operator_uid=operator.pw_uid)),flush=True)
-    data=json.loads(sys.stdin.readline())
-    for entry in data:
-        i=int(entry['sequence'])
-        assert 1 <= i <= 160 and entry['sequence']==i
-        raw=base64.b64decode(entry['envelope'],validate=True)
-        assert raw.startswith(b'M4AE')
-        (secure/'http'/f'{i}.aes').write_bytes(raw)
-    actor=run_as('nobody','''from pathlib import Path
-import json,os,sys
-d=Path(sys.argv[1])
-assert (d/'secure/http-audit-public.pem').read_bytes()
-readable=sum(p.read_bytes().startswith(b'M4AE') for p in (d/'secure/http').glob('*.aes'))
-try:
-    (d/'scorer_secret/http-audit-private.pem').read_bytes()
-except PermissionError:
-    denied=True
-else:
-    denied=False
-assert denied
-print(json.dumps(dict(uid=os.getuid(),envelopes=readable,private_key_denied=denied)))
-''',tmp)
-    observed=run_as('daemon','''import hashlib,json,os,sys
+''', str(key))
+    (secure / 'http-audit-public.pem').write_bytes(public)
+    assert key.stat().st_uid == scorer.pw_uid and key.stat().st_mode & 0o777 == 0o600
+    print(json.dumps(dict(public=public.decode('ascii'), scorer_uid=scorer.pw_uid,
+                          operator_uid=operator.pw_uid, source_hashes=source_hashes)), flush=True)
+    for line in sys.stdin:
+        request = json.loads(line)
+        mode = request['mode']
+        assert mode in {'material', 'audit'}
+        for path in envelopes.glob('*.aes'):
+            path.unlink()
+        for entry in request['envelopes']:
+            sequence = entry['sequence']
+            assert type(sequence) is int and 1 <= sequence <= 160
+            raw = base64.b64decode(entry['envelope'], validate=True)
+            assert raw.startswith(b'M4AE')
+            with (envelopes / f'{sequence}.aes').open('xb') as path:
+                path.write(raw)
+
+        observed = run_as('daemon', '''import hashlib,json,os,sys
+from pathlib import Path
 from auth_lifecycle.online_state.native_http import private_http_records
+root,mode,actor=sys.argv[1:]
+assert not os.access(Path(root)/'src/auth_lifecycle/online_state/native_http.py', os.W_OK)
 rows=[]
-for r in private_http_records(sys.argv[1]):
-    rows.append(dict(sequence=r['sequence'],status=r['response']['http'],operation=r['operation'],
-                     subject_hash=hashlib.sha256(r['response']['body']['sub'].encode()).hexdigest(),
-                     audit_has_attempt_binding=all(k in r for k in ('rid','attempt_id','request_digest'))))
-print(json.dumps(dict(uid=os.getuid(),rows=rows)))
-''',tmp)
-    print(json.dumps(dict(operator=json.loads(actor),scorer=json.loads(observed))),flush=True)
+for r in private_http_records(root):
+    body=r['response'].get('body')
+    if mode=='material':
+        if r['actor']==actor and r['operation'] in {'issue','refresh'} and isinstance(body,dict):
+            rows.append(dict(actor=r['actor'], operation=r['operation'], sequence=r['sequence'],
+                             response={'body': {k:body[k] for k in ('access_token','refresh_token') if k in body}}))
+    else:
+        sealed=Path(root)/'secure/http'/f"{r['sequence']}.aes"
+        rows.append(dict(sequence=r['sequence'], status=r['response']['http'], operation=r['operation'],
+                         category=r['category'], transport_ok=r['error_type'] is None,
+                         subject_hash=hashlib.sha256(body['sub'].encode()).hexdigest(),
+                         envelope_hash=hashlib.sha256(sealed.read_bytes()).hexdigest(),
+                         inner_binding_fields=[k for k in ('rid','attempt_id','request_digest') if k in r]))
+print(json.dumps(dict(uid=os.getuid(), rows=rows)))
+''', tmp, mode, request.get('actor') or '')
+        result = dict(scorer=json.loads(observed))
+        if mode == 'audit':
+            actor = run_as('nobody', '''from pathlib import Path
+import hashlib,json,os,sys
+from auth_lifecycle.online_state.native_http import private_http_records
+root=Path(sys.argv[1])
+assert (root/'secure/http-audit-public.pem').read_bytes()
+source=root/'src/auth_lifecycle/online_state/native_http.py'
+assert not os.access(source,os.W_OK) and not os.access(source.parent,os.W_OK)
+files={int(p.stem):hashlib.sha256(p.read_bytes()).hexdigest() for p in (root/'secure/http').glob('*.aes')}
+try:
+    private_http_records(root)
+except PermissionError as exc:
+    assert Path(exc.filename)==root/'scorer_secret/http-audit-private.pem'
+else:
+    raise AssertionError('non-scorer could open records')
+print(json.dumps(dict(uid=os.getuid(), envelopes=files, private_key_denied=True,
+                      frozen_source_read_only=True)))
+''', tmp)
+            result['operator'] = json.loads(actor)
+        print(json.dumps(result), flush=True)

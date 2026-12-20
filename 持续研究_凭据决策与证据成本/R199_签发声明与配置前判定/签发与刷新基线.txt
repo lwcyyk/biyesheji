@@ -1,0 +1,120 @@
+from pathlib import Path
+import hashlib
+import json
+
+research = Path('持续研究_凭据决策与证据成本')
+prior = next(research.glob('R194_*'))
+fixture = prior/'真实服务联验.txt'
+assert hashlib.sha256(fixture.read_bytes()).hexdigest() == json.loads((prior/'核对清单.json').read_bytes())[fixture.name]
+source = fixture.read_text('utf-8')
+end = "            note(stage='official_release_preflight')"
+base = source[:source.index(end)+len(end)]
+base = base.replace("dest=next(a.glob('R194_*'))", "dest=next(a.glob('R199_*'))")
+base = base.replace("prefix='r194-native-fixture-'", "prefix='r199-native-fixture-'")
+base = base.replace("'R194-isolated-local'", "'R199-isolated-local'")
+run = '''
+            from auth_lifecycle.online_state.native_http import NativeHTTP
+            from auth_lifecycle.online_state.materials import verified_claims,decode64
+            from auth_lifecycle.online_state.protocol import InvalidInput
+
+            actor=accept.create_actor(admin,batch,actor_name)
+            profile={**template,'actor':actor}
+            (case_dir/'scorer').mkdir(parents=True)
+            http=NativeHTTP(batch,'measurement',enabled=True)
+            common=dict(client_id=template['client_id'],client_secret=template['client_secret'])
+
+            def call(operation,**form):
+                start=time.perf_counter_ns()
+                reply=http.call(operation,actor=actor_name,form={**common,**form})
+                elapsed=round((time.perf_counter_ns()-start)/1_000_000,3)
+                assert reply['http']==200 and reply['error_type'] is None,(operation,reply['http'],reply['error_type'])
+                return reply['body'],elapsed
+
+            def verified(bundle):
+                access=verified_claims(bundle['access_token'],profile)
+                access_header=json.loads(decode64(bundle['access_token'].split('.')[0]))
+                tokens={'access_token':access}
+                for name in ('id_token','refresh_token'):
+                    if bundle.get(name):
+                        tokens[name]=verified_claims(bundle[name],profile,access_header.get('kid'))
+                return tokens
+
+            def projection(tokens):
+                fields=('auth_time','acr','amr','nonce','at_hash','signinMethod','iat','exp','jti')
+                business_fields=('rid','attempt_id','request_digest','task','approval_version',
+                                 'release_version','window_id','generation','scope_digest')
+                return {name:dict(verified_issuer_subject_audience=True,
+                                  present=[key for key in fields if key in claims],
+                                  local_binding_fields=[key for key in business_fields if key in claims],
+                                  lifetime_seconds=(claims['exp']-claims['iat'] if type(claims.get('iat')) is int else None))
+                        for name,claims in tokens.items()}
+
+            issued,issue_ms=call('issue',grant_type='password',username=actor_name,password=actor['password'],scope='openid')
+            before=verified(issued)
+            wrong_audience={**profile,'client_id':'r199-wrong-audience'}
+            try:
+                verified_claims(issued['access_token'],wrong_audience)
+            except InvalidInput:
+                audience_rejected=True
+            else:
+                audience_rejected=False
+            assert audience_rejected
+            time.sleep(2.1)
+            renewed,refresh_ms=call('refresh',grant_type='refresh_token',refresh_token=issued['refresh_token'],scope='openid')
+            after=verified(renewed)
+            temporal={}
+            for name in before.keys() & after.keys():
+                prior_claim,renewed_claim=before[name],after[name]
+                ta,tb=prior_claim.get('auth_time'),renewed_claim.get('auth_time')
+                ia,ib=prior_claim.get('iat'),renewed_claim.get('iat')
+                temporal[name]=dict(auth_time_relation=('both_absent' if ta is None and tb is None
+                    else 'one_absent' if ta is None or tb is None else 'equal' if ta==tb else 'different'),
+                    iat_delta_seconds=(ib-ia if type(ia) is int and type(ib) is int else None))
+            current=renewed['access_token']
+            active_before,pre_ms=call('introspect',token=current,token_type_hint='access_token')
+            assert active_before.get('active') is True
+            _,revoke_ms=call('revoke',token=renewed['refresh_token'],token_type_hint='refresh_token')
+            active_after,post_ms=call('introspect',token=current,token_type_hint='access_token')
+            assert type(active_after.get('active')) is bool
+            assert verified_claims(current,profile)==after['access_token']
+            relogin,relogin_ms=call('issue',grant_type='password',username=actor_name,password=actor['password'],scope='openid')
+            new_signin=verified(relogin)
+            observations=dict(preflight=True,issued=projection(before),refreshed=projection(after),
+                new_password_signin=projection(new_signin),refresh_comparison=temporal,
+                wrong_audience_rejected=audience_rejected,offline_same_access_after_revocation=True,
+                online_access_before_revocation=active_before['active'],online_access_after_revocation=active_after['active'],
+                http_elapsed_ms=dict(issue=issue_ms,refresh=refresh_ms,introspect_before=pre_ms,
+                                     revoke=revoke_ms,introspect_after=post_ms,new_password_signin=relogin_ms))
+        finally:
+            try:
+                record=batch/'secure'/f'{actor_name}.json'
+                if actor is not None or (admin is not None and record.exists()):
+                    if actor is None:
+                        admin.category='cleanup'
+                        organization=admin.policy['organization'] if 'organization' in admin.policy else 'l1-study'
+                        payload={'owner':organization,'name':actor_name}
+                        current=admin.call('get_user',actor=actor_name)
+                        if current['http']==200 and current['body'].get('data') is not None:
+                            admin.call('disable_user',actor=actor_name,payload={**payload,'isForbidden':True})
+                            admin.call('delete_user',actor=actor_name,payload=payload)
+                        check=admin.call('get_user',actor=actor_name)
+                        note(fallback_account_absent=check['http']==200 and check['body'].get('data') is None)
+                    else:
+                        (case_dir/'scorer').mkdir(parents=True,exist_ok=True)
+                        cleanup=accept.cleanup_actor(admin,batch,profile,case_dir)
+                        assert cleanup['disable_ok'] and cleanup['delete_ok'] and cleanup['account_absent']
+            finally:
+                if service.poll() is None:
+                    service.terminate()
+                service.wait(timeout=15)
+    assert all(sha(original/k)==v for k,v in before_original.items())
+    observations['original_runtime_unchanged']=True
+    observations['trial_account_absent']=cleanup['account_absent']
+    observations['cleanup_http']=cleanup['revoke_responses']
+    with closing(sqlite3.connect(batch/'native_budget.db')) as connection:
+        observations['native_count_by_category']=dict(connection.execute('SELECT category,COUNT(*) FROM requests GROUP BY category'))
+dest.joinpath('令牌声明实测.json').write_text(json.dumps(observations,ensure_ascii=False,indent=2)+'\\n',encoding='utf-8')
+note(**observations)
+'''
+base = base.replace("before={name:sha(original/name)", "before_original={name:sha(original/name)")
+exec(compile(base+run,'R199-provider-claims-baseline','exec'),{})

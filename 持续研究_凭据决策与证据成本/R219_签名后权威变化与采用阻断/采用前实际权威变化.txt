@@ -1,0 +1,77 @@
+from pathlib import Path
+import hashlib
+import json
+import time
+
+class HeldAfterRevocation(Exception):
+    pass
+
+def snapshot(trial,label,commit):
+    import maintenance
+    manager=trial.manager
+    item=manager.data['items'][trial.items[label]]
+    app_grant=item['assign']['B']
+    grant=manager.runtime[app_grant['token']]['grant_id']
+    view=manager.lab.client().call('status',{})
+    authoritative,=[row for row in view['approvals'] if row['grant_id']==grant]
+    assert item['head']==commit==maintenance.head(manager.repo,item['id'])
+    assert item['applied']!=commit and item['pub']==2
+    assert item['joint']['publication']['commit']==commit
+    assert not item['joint'].get('consumption')
+    assert authoritative['account']==item['id'] and authoritative['active']==manager.active(app_grant)
+    return dict(account=item['id'],commit=commit,applied=item['applied'],version=item['pub'],write=app_grant['write'],
+                grant=grant,task=authoritative['task'],authority_version=view['version'],
+                spent=authoritative['spent'],limit=authoritative['limit'],
+                application_revision=len(manager.data['history']),
+                active=authoritative['active'],reserved=authoritative['reserved'],
+                adopted_published=item['head']==item['applied'])
+
+def apply(trial,label,commit,auth_time,maximum,native_outcome):
+    keep=hashlib.sha256(native_outcome.read_bytes()).hexdigest()
+    before=snapshot(trial,label,commit)
+    assert before['active'] and before['spent']==1 and before['reserved']==0
+    assert 0<=int(time.time())-auth_time<=maximum
+
+    trial.act('grant','unchanged_entry',role='B',budget=2)
+    other=snapshot(trial,label,commit)
+    differences=lambda old,new:sorted(k for k in old if old[k]!=new[k])
+    unrelated_diff=differences(before,other)
+    assert unrelated_diff==['application_revision','authority_version'] and other['active']
+    assert other['authority_version']>before['authority_version']
+    assert trial.projection('unchanged_entry')['grants']==1
+
+    trial.act('revoke',label,role='B')
+    revoked=snapshot(trial,label,commit)
+    revoke_diff=differences(other,revoked)
+    assert revoke_diff==['active','application_revision','authority_version']
+    assert not revoked['active'] and revoked['spent']==1 and revoked['reserved']==0
+    assert hashlib.sha256(native_outcome.read_bytes()).hexdigest()==keep
+    age=int(time.time())-auth_time
+    assert 0<=age<=maximum
+    return dict(unchanged_before_unrelated_grant=True,unrelated_write_differing_fields=unrelated_diff,
+        original_grant_still_active_after_unrelated=True,full_snapshot_equality_after_unrelated=False,
+        targeted_revocation_differing_fields=revoke_diff,
+        original_grant_active_after_revocation=False,spent_on_revoked_grant=revoked['spent'],
+        target_commit_unchanged=True,native_close_file_unchanged=True,
+        fresh_authentication_age_at_veto=age,consume_submitted=False,published_before_reopen=revoked['version'])
+
+def reopen(trial):
+    import maintenance
+    manager=trial.manager
+    preserved={case:(manager.data['items'][ident]['head'],manager.data['items'][ident]['applied'])
+               for case,ident in trial.items.items()}
+    manager.lock()
+    trial.act('open',password=trial.password)
+    published={}
+    actual={}
+    for case,ident in trial.items.items():
+        item=manager.data['items'][ident]
+        assert preserved[case]==(item['head'],item['applied'])
+        assert item['head']==maintenance.head(manager.repo,ident)
+        ref=json.loads(maintenance.git(manager.repo,'show',item['applied']+':reference.json'))
+        assert ref['item']==ident
+        published[case]=item['pub']
+        actual[case]=ref['version']
+    assert published=={'withheld':1,'authenticated':2,'unchanged_entry':1}
+    assert actual=={'withheld':1,'authenticated':1,'unchanged_entry':1}
+    return actual,published

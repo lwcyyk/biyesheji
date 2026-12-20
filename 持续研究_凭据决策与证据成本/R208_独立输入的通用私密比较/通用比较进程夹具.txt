@@ -1,0 +1,139 @@
+from pathlib import Path
+import hashlib
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+vendor=Path(sys.argv[1])
+vendored_root=vendor.parents[1]
+runtime_hashes=json.loads((vendored_root/'mp_runtime.json').read_bytes())
+for name,expected in runtime_hashes.items():
+    assert hashlib.sha256((vendor/name).read_bytes()).hexdigest()==expected
+configuration=json.load(sys.stdin)
+users=[pwd.getpwnam(name) for name in ('daemon','nobody')]
+assert users[0].pw_uid!=users[1].pw_uid and all(user.pw_uid>0 for user in users)
+
+def command_as(user,*args):
+    return ['runuser','-u',user.pw_name,'--','env','-i','PATH=/usr/bin:/bin',*map(str,args)]
+
+def available_pair():
+    for _ in range(16):
+        with socket.socket() as first,socket.socket() as second:
+            first.bind(('127.0.0.1',0))
+            port=first.getsockname()[1]
+            if port>=65535:
+                continue
+            try:
+                second.bind(('127.0.0.1',port+1))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError('no adjacent local ports')
+
+def checked(cmd,cwd,timeout=25):
+    job=subprocess.run(cmd,cwd=cwd,capture_output=True,timeout=timeout)
+    if job.returncode:
+        tail=job.stderr.decode(errors='replace').splitlines()[-4:]
+        raise RuntimeError(f'{cmd[0]} returned {job.returncode}: {tail}')
+    return job
+
+def metrics(log):
+    def match(pattern,cast):
+        result=re.search(pattern,log,re.M)
+        return cast(result.group(1)) if result else None
+    return dict(global_data_mb=match(r'^Global data sent = ([\d.e+-]+) MB',float),
+                local_total_rounds=match(r'^Data sent = [\d.e+-]+ MB in ~(\d+) rounds',int),
+                runtime_reported_seconds=match(r'^Time = ([\d.e+-]+) seconds',float))
+
+with tempfile.TemporaryDirectory(prefix='r208-generic-mascot-') as temporary:
+    root=Path(temporary)
+    root.chmod(0o755)
+    frozen=root/'mp-spdz'
+    shutil.copytree(vendor,frozen,ignore=shutil.ignore_patterns('__pycache__'))
+    binary=frozen/'bin/Linux-adx/mascot-party.x'
+    binary.chmod(0o755)
+    program_dir=root/'compile'
+    (program_dir/'Programs/Source').mkdir(parents=True)
+    for sub in ['Bytecode','Schedules']:
+        (program_dir/'Programs'/sub).mkdir()
+    program=program_dir/'Programs/Source/standard_age_test.mpc'
+    program.write_text(configuration['program'],encoding='utf-8')
+    start=time.perf_counter_ns()
+    checked(['/usr/bin/python3','-B',str(frozen/'compile.py'),'-E','mascot','standard_age_test'],program_dir)
+    compile_ms=round((time.perf_counter_ns()-start)/1e6,3)
+
+    ssl_root=root/'ssl'
+    ssl_root.mkdir(mode=0o700)
+    start=time.perf_counter_ns()
+    checked(['bash',str(frozen/'Scripts/setup-ssl.sh'),'2',str(ssl_root)],root)
+    tls_fixture_ms=round((time.perf_counter_ns()-start)/1e6,3)
+    party_dirs=[]
+    for i,user in enumerate(users):
+        personal=root/f'party-{i}'
+        personal.mkdir(mode=0o700)
+        data=personal/'Player-Data'
+        data.mkdir(mode=0o700)
+        os.chown(personal,user.pw_uid,user.pw_gid)
+        os.chown(data,user.pw_uid,user.pw_gid)
+        (personal/'Programs').symlink_to(program_dir/'Programs',target_is_directory=True)
+        for cert in ssl_root.glob('*.pem'):
+            shutil.copyfile(cert,data/cert.name)
+        key=data/f'P{i}.key'
+        shutil.copyfile(ssl_root/key.name,key)
+        os.chown(key,user.pw_uid,user.pw_gid)
+        key.chmod(0o600)
+        checked(['openssl','rehash',str(data)],root)
+        for cert in data.glob('*.pem'):
+            cert.chmod(0o444)
+        party_dirs.append(personal)
+
+    rows=[]
+    runs=[(batch,case) for batch in configuration['batches'] for case in configuration['cases']]
+    for batch,case in runs:
+        values=[case['age'],case['maximum']]
+        assert all(type(value) is int and 0<=value<32768 for value in values)
+        inputs=[]
+        for i,user in enumerate(users):
+            path=party_dirs[i]/'Player-Data'/f'Input-P{i}-0'
+            path.write_text(str(values[i])+'\n',encoding='ascii')
+            os.chown(path,user.pw_uid,user.pw_gid)
+            path.chmod(0o600)
+            inputs.append(path)
+        peer_denied=[subprocess.run(command_as(user,'test','-r',inputs[1-i]),cwd=root,
+                                   capture_output=True).returncode==1 for i,user in enumerate(users)]
+        assert all(peer_denied)
+        port=available_pair()
+        processes=[]
+        start=time.perf_counter_ns()
+        try:
+            for i,user in enumerate(users):
+                args=[binary,'-N','2','-p',i,'-h','127.0.0.1','-pn',port,
+                      '-e','-v','-b',batch,'-S','40','-OF','.','standard_age_test']
+                processes.append(subprocess.Popen(command_as(user,*args),cwd=party_dirs[i],
+                                                  stdout=subprocess.PIPE,stderr=subprocess.STDOUT))
+            payload=[process.communicate(timeout=25)[0].decode(errors='replace') for process in processes]
+            assert all(p.returncode==0 for p in processes),[(p.returncode,line.splitlines()[-4:]) for p,line in zip(processes,payload)]
+        finally:
+            for p in processes:
+                if p.poll() is None:
+                    p.kill()
+                p.wait(timeout=5)
+        elapsed=round((time.perf_counter_ns()-start)/1e6,3)
+        source_outputs=re.findall(r'BASELINE_VERDICT=([01])',payload[0])
+        recipient_outputs=re.findall(r'BASELINE_VERDICT=([01])',payload[1])
+        assert not source_outputs and len(recipient_outputs)==1
+        verdict=bool(int(recipient_outputs[0]))
+        assert verdict==(values[0]<=values[1])
+        rows.append(dict(case=case['case'],preprocessing_batch=batch,recipient_bit=int(verdict),source_bit_output=False,
+                         peer_input_read_denied=peer_denied,runtime_wall_ms=elapsed,
+                         source=metrics(payload[0]),recipient=metrics(payload[1])))
+    print(json.dumps(dict(circuit_sha256=hashlib.sha256(program.read_bytes()).hexdigest(),
+        runtime_manifest_entries=len(runtime_hashes),uids=[u.pw_uid for u in users],
+        compile_ms=compile_ms,tls_fixture_ms=tls_fixture_ms,cases=rows)))

@@ -1,0 +1,67 @@
+
+with tempfile.TemporaryDirectory(prefix='r230-linux-') as tmp:
+    root=Path(tmp)
+    receive(root,'complete')
+    raw=base64.b64decode(data['snapshot'],validate=True)
+    (root/'vault.bin').write_bytes(raw)
+    decoded,_,_=system.unseal(raw,data['pw'])
+    manager=system.Manager(root)
+    def act(action,ident=None,**params):
+        s=manager.state()
+        return manager.api(dict(action=action,id=ident,version=s.get('version'),session=s.get('session'),**params))
+    try:
+        act('open',password=data['pw'])
+        assert decoded['items']==manager.data['items'] and not manager.runtime
+        published={}
+        for ident in data['ids']:
+            item=manager.data['items'][ident]
+            manager.check_head(item)
+            published[ident]=system.head(manager.repo,ident)
+            assert item['head']==published[ident]!=item['applied']
+            assert not manager.active(item['assign']['B'])
+        target,control=data['ids']
+        old=decoded['items'][target]
+        pending,=old['pending']
+        assert pending['phase']=='UNKNOWN' and pending['token'] not in manager.runtime
+        act('grant',target,role='B',budget=1)
+        new=manager.data['items'][target]['assign']['B']
+        assert new['token']!=old['assign']['B']['token'] and new['spent']==0
+        assert new['write']==old['versions'][1]['write'] and new['base']==published[target]
+        before=manager.lab.view()
+        assert len(before['approvals'])==1 and not before['obligations'] and not before['requests']
+        assert before['approvals'][0]['caller']=='agentB'
+        act('execute',target,role='B',op='consume')
+        after=manager.lab.view()
+        approval,=after['approvals']
+        entry,=after['requests']
+        assert approval['spent']==1 and approval['limit']==1 and approval['reserved']==0
+        assert entry['phase']=='RESULT_AVAILABLE' and entry['origin']['grant_id']==approval['grant_id']
+        assert entry['origin']['account']==target and entry['origin']['caller']=='agentB'
+        assert not after['obligations']
+        assert manager.data['items'][target]['pending']==old['pending']
+        act('lock')
+        act('open',password=data['pw'])
+        assert not manager.runtime
+        rows=[]
+        for ident in data['ids']:
+            item=manager.data['items'][ident]
+            prior=decoded['items'][ident]
+            assert item['head']==published[ident]==system.head(manager.repo,ident)
+            assert item['joint']==prior['joint'] and not item['joint'].get('consumption')
+            assert item['pending']==prior['pending']
+            assert item['applied']==(published[ident] if ident==target else prior['applied'])
+            applied=json.loads(system.git(manager.repo,'show',item['applied']+':reference.json'))
+            assert applied['item']==ident and applied['version']==(2 if ident==target else 1)
+            b_reads=sum(e['item']==ident and e['action']=='本机测试应用已读取' and e['actor']=='智能体乙'
+                        for e in manager.data['history'])
+            assert b_reads==int(ident==target)
+            rows.append(dict(new_approval=ident==target,adopted_version=applied['version'],published_version=item['pub'],
+                             original_commit_matches=True,original_joint_unchanged=True,
+                             old_receipt_present=False,original_pending_rows=len(item['pending']),B_reads=b_reads))
+        print(json.dumps(dict(linux_uid=os.getuid(),new_authority_obligations_before=len(before['obligations']),
+            new_authority_obligations_after=len(after['obligations']),pending_A_preserved=manager.data['items'][target]['pending']==old['pending'],
+            pending_A_phase=pending['phase'],old_approval_active_at_open=False,
+            new_approval_distinct=True,new_budget=approval['limit'],new_spent=approval['spent'],reopened=rows)))
+    finally:
+        manager.lock()
+        manager.guard.stream.close()

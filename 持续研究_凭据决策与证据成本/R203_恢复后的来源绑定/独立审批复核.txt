@@ -1,0 +1,77 @@
+from contextlib import closing
+from itertools import permutations
+from pathlib import Path
+import json
+import sqlite3
+import sys
+
+from cryptography.fernet import Fernet
+from auth_lifecycle.online_state.materials import verified_claims
+
+def audit(packet,db_path):
+    profile=packet['profile']
+    tokens=packet['tokens']
+    claims=sorted((verified_claims(row,profile) for row in tokens),key=lambda assertion: assertion['auth_time'])
+    assert len(claims)==2 and claims[0]['nonce']!=claims[1]['nonce']
+    assert claims[0]['auth_time']<claims[1]['auth_time']
+    grants=packet['grants']
+    intents=packet['intents']
+    fixed_scope=('caller','task','account','audience','generation','limit')
+    with closing(sqlite3.connect(db_path.as_uri()+'?mode=ro',uri=True)) as db:
+        for expected in grants:
+            operation,raw=db.execute('SELECT operation,projection FROM authority_events WHERE version=?',
+                                     (expected['version'],)).fetchone()
+            assert operation=='grant'
+            event=json.loads(raw)
+            record,=[row for row in event['state']['approvals'] if row['grant_id']==expected['grant_id']]
+            assert event['result']['grant_id']==expected['grant_id'] and event['result']['status']=='GRANTED'
+            assert record['active'] and all(record[k]==expected['scope'][k] for k in fixed_scope)
+            assert not set(record)&{'auth_time','source_nonce','source_issuer','source_audience','oidc_binding'}
+
+    def classify(claim,grant):
+        low=grant['submit_wall_second']
+        high=grant['return_wall_second']
+        assert claim['iat']<=low<=high<claim['exp']
+        assert claim.get('nbf',0)<=low
+        assert claim['auth_time']<=claim['iat']
+        if high-claim['auth_time']<=packet['max_age_seconds']:
+            return 'WITHIN_LIMIT'
+        if low-claim['auth_time']>packet['max_age_seconds']:
+            return 'AFTER_LIMIT'
+        return 'CROSSES_LIMIT'
+
+    possible=[]
+    for assignment in permutations(claims):
+        verdict=dict(zip((g['case'] for g in grants),(classify(c,g) for c,g in zip(assignment,grants))))
+        possible.append(verdict)
+    assert len(possible)==2 and possible[0]!=possible[1]
+
+    by_nonce={c['nonce']:c for c in claims}
+    by_case={row['case']:row for row in intents}
+    bound={}
+    bounds={}
+    for grant in grants:
+        intent=by_case[grant['case']]
+        assert grant['scope']['account']==intent['account']
+        assert grant['scope']['generation']==f"v{intent['pending_version']}"
+        assert grant['scope']['caller']==intent['caller']
+        assert grant['scope']['audience']==intent['audience']
+        assert grant['scope']['limit']==intent['budget']
+        assert grant['write_ref']==intent['write_ref'] and grant['base_commit']==intent['base_commit']
+        assert grant['operations']==intent['operations']
+        claim=by_nonce[intent['nonce']]
+        bound[grant['case']]=classify(claim,grant)
+        bounds[grant['case']]=[grant[key]-claim['auth_time'] for key in ('submit_wall_second','return_wall_second')]
+    assert bound=={'A':'AFTER_LIMIT','B':'WITHIN_LIMIT'}
+    assert bound in possible
+    return dict(verified_source_assertions=2,original_durable_grant_events=2,
+                admissible_verdicts_without_request_binding=possible,
+                verdict_with_trusted_request_binding=bound,
+                commit_age_bounds_with_binding=bounds,
+                authentication_time_separation_seconds=claims[1]['auth_time']-claims[0]['auth_time'])
+
+if __name__=='__main__':
+    evidence,db=map(Path,sys.argv[1:])
+    cipher=Fernet(sys.stdin.buffer.readline().strip())
+    packet=json.loads(cipher.decrypt(evidence.read_bytes()))
+    print(json.dumps(audit(packet,db)))

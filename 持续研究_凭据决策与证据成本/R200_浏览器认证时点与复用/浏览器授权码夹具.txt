@@ -1,0 +1,80 @@
+'use strict';
+const {chromium} = require('playwright');
+const assert = require('node:assert/strict');
+let currentPhase = 'setup';
+
+(async () => {
+  let input = '';
+  for await (const chunk of process.stdin) input += chunk;
+  const settings = JSON.parse(input);
+  const provider = new URL(settings.provider);
+  const redirect = new URL(settings.redirect);
+  assert.equal(provider.origin, 'http://127.0.0.1:18081');
+  assert.equal(redirect.href, 'http://127.0.0.1:18083/callback');
+  const browser = await chromium.launch({channel:'chrome', headless:true,
+    args:['--disable-background-networking','--disable-sync','--no-first-run']});
+  const observations = [];
+  try {
+    const context = await browser.newContext({locale:'en-US', serviceWorkers:'block'});
+    await context.route('**/*', route => {
+      const url = new URL(route.request().url());
+      if (url.origin===redirect.origin && url.pathname===redirect.pathname) {
+        return route.continue();
+      }
+      if (url.origin===provider.origin || url.protocol==='data:') return route.continue();
+      return route.abort();
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(9000);
+    const password = page.locator('input[type=password]:visible').first();
+    const username = page.locator('input[name=username]:visible,input#username:visible,input[autocomplete=username]:visible').first();
+    const submit = page.locator('button[type=submit]:visible').first();
+    const atCallback = () => {
+      const url = new URL(page.url());
+      return url.origin===redirect.origin && url.pathname===redirect.pathname;
+    };
+    for (const [index, phase] of settings.phases.entries()) {
+      currentPhase = phase.case;
+      if (index!==0) await new Promise(resolve => setTimeout(resolve,2200));
+      const url = new URL('/login/oauth/authorize',provider);
+      url.search = new URLSearchParams(phase.parameters);
+      const start = performance.now();
+      await page.goto(url.href,{waitUntil:'domcontentloaded'});
+      let passwordSubmitted = false;
+      if (phase.expectPassword) {
+        await password.waitFor();
+        if (await username.isVisible()) await username.fill(settings.username);
+        await password.fill(settings.password);
+        await submit.click();
+        passwordSubmitted = true;
+      } else if (!phase.expectedError) {
+        await page.waitForURL(target => target.origin===redirect.origin, {timeout:6000}).catch(() => {});
+        if (!atCallback()) {
+          assert.equal(await password.isVisible(), false, 'reuse requested interactive password');
+          const confirm = page.getByRole('button',{name:/sign in|log in|continue|authorize/i}).first();
+          await confirm.click({timeout:4000});
+        }
+      }
+      await page.waitForURL(target => target.origin===redirect.origin && target.pathname===redirect.pathname);
+      const result = new URL(page.url());
+      assert.equal(result.searchParams.get('state'),phase.parameters.state);
+      const code = result.searchParams.get('code');
+      if (phase.expectedError) {
+        assert.equal(code,null,'error callback should not contain an authorization code');
+        assert.equal(result.searchParams.get('error'),phase.expectedError);
+        observations.push({case:phase.case,error:phase.expectedError,passwordSubmitted:false,
+          browserElapsedMs:Math.round(performance.now()-start)});
+        continue;
+      }
+      assert.ok(code,'callback lacked an authorization code');
+      observations.push({case:phase.case,code,passwordSubmitted,browserElapsedMs:Math.round(performance.now()-start)});
+    }
+    process.stdout.write(JSON.stringify({observations,browser:browser.version(),playwright:require('playwright/package.json').version}));
+  } finally {
+    await browser.close();
+  }
+})().catch(error => {
+  // Browser traces can contain the callback URL. Keep the error classification only.
+  process.stderr.write(currentPhase+': '+error.name+' '+String(error.message).split('\n')[0].replace(/https?:\/\/\S+/g,'[loopback URL]')+'\n');
+  process.exitCode = 1;
+});

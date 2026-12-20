@@ -1,0 +1,132 @@
+import atexit
+import base64
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+from auth_lifecycle.online_state.native_http import NativeHTTP
+
+ACTIVE={}
+
+def fixtures():
+    repo=Path.cwd()
+    root=repo/'持续研究_凭据决策与证据成本'
+    here=next(root.glob('R217_*'))
+    r216=next(root.glob('R216_*'))
+    r215=next(root.glob('R215_*'))
+    for folder,name in [(r216,'进程替换与本机托管.txt'),(r215,'冷启动验签进程.txt')]:
+        manifest=json.loads((folder/'核对清单.json').read_bytes())
+        assert hashlib.sha256((folder/name).read_bytes()).hexdigest()==manifest[name]
+    return repo,here,r216,r215
+
+def ask(proc,packet):
+    proc.stdin.write(json.dumps(packet)+'\n')
+    proc.stdin.flush()
+    line=proc.stdout.readline()
+    if not line:
+        raise RuntimeError('Linux recovery broker stopped')
+    return json.loads(line)
+
+def stop(proc):
+    if proc.stdin and not proc.stdin.closed:
+        proc.stdin.close()
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=6)
+    if proc.stdout:
+        proc.stdout.close()
+
+def prepare(batch,snapshot,nonce,profile,closed_outcome,old_auth_time,maximum):
+    repo,here,_,r215=fixtures()
+    src=str(repo/'auth-lifecycle/src')
+    linux_src='/mnt/'+src[0].lower()+src[2:].replace('\\','/')
+    broker=subprocess.Popen(['wsl.exe','-d','Ubuntu-24.04','-u','root','--','python3','-B','-c',
+        (here/'Linux恢复身份夹具.txt').read_text('utf-8'),linux_src],
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,encoding='utf-8',
+        creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    atexit.register(stop,broker)
+    try:
+        meta=ask(broker,dict(legacy=(r215/'冷启动验签进程.txt').read_text('utf-8')))
+        assert meta['uid']==1 and meta['other_uid']==65534 and meta['wrong_identity_private_key_read_denied']
+        for name,expected in meta['source_hashes'].items():
+            assert hashlib.sha256((Path(src)/name).read_bytes()).hexdigest()==expected
+        (batch/'secure'/'r217-recovery-public.pem').write_text(meta['public'],encoding='ascii')
+        info=dict(snapshot=snapshot,nonce=nonce,issuer=profile['base'],client_id=profile['client_id'],
+                  subject=profile['actor']['id'],subject_name=profile['actor']['name'],
+                  maximum=maximum,old_auth_time=old_auth_time,closed_outcome=str(closed_outcome),
+                  evidence_hash=hashlib.sha256(closed_outcome.read_bytes()).hexdigest())
+        binding=batch/'secure'/'r217-use-binding.cms'
+        runpy.run_path(str(here/'CMS公钥封存夹具.txt'))['save'](binding,info)
+        ACTIVE[binding]=(broker,info,meta)
+    except Exception:
+        stop(broker)
+        atexit.unregister(stop)
+        raise
+    return None,binding
+
+def exchange_and_replace(batch,binding,code,pkce,current):
+    repo,here,r216,r215=fixtures()
+    broker,info,meta=ACTIVE.pop(binding)
+    try:
+        evidence=batch/'secure'/'r217-credential-evidence.cms'
+        source=(r216/'进程替换与本机托管.txt').read_text('utf-8')
+        start=source.index('    bound=dpapi[')
+        end=source.index('    native=saved_profile',start)
+        source=source[:start]+"    bound=request['expected_binding']\n"+source[end:]
+        source=source.replace("sealed_inputs_opened_by_current_user_dpapi","unused_baseline")
+        args=[sys.executable,'-B','-c',"import sys;sys.path.insert(0,sys.argv.pop(1));"+source,
+              str(repo/'auth-lifecycle/src')]
+        custody=[str(here/'CMS公钥封存夹具.txt'),str(r215/'冷启动验签进程.txt'),str(batch),str(evidence)]
+        flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+        with subprocess.Popen(args+['produce',*custody,str(binding)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE,text=True,encoding='utf-8',creationflags=flags) as first:
+            first.stdin.write(json.dumps(dict(code=code,pkce=pkce,callback_state_verified=True,
+                                              expected_binding=info))+'\n')
+            first.stdin.flush()
+            checkpoint=first.stdout.readline()
+            if not checkpoint:
+                raise RuntimeError(first.stderr.read()[-2500:])
+            assert json.loads(checkpoint)=={'checkpoint':'protected_inputs_durable_before_decision_delivery'}
+            assert evidence.is_file()
+            first.kill()
+            first.wait(timeout=6)
+            assert not first.stdout.read() and first.returncode!=0
+
+        def encode(path):
+            return base64.b64encode(path.read_bytes()).decode('ascii')
+
+        sealed=encode(evidence)
+        negative=ask(broker,dict(mode='negative',evidence=sealed))
+        assert negative==dict(other_identity_same_ciphertext=True,wrong_recipient_decrypt_denied=True)
+        current_hash=hashlib.sha256(Path(info['closed_outcome']).read_bytes()).hexdigest()
+        check=dict(mode='review',evidence=sealed,binding=encode(binding),current=current,
+                   observed_native_hash=current_hash)
+        unbound=ask(broker,{**check,'binding':None})
+        assert unbound==dict(status='UNBOUND',source_signature_verified=True,scope_decision_available=False)
+        conflict=ask(broker,{**check,'current':{**current,'commit':'fixture-other-commit'}})
+        assert conflict==dict(status='SCOPE_CONFLICT',source_signature_verified=True,scope_decision_available=False)
+        recovered=ask(broker,check)
+        assert recovered['status']=='VERIFIED' and recovered['live_snapshot_matched']
+        native=json.loads((batch/'secure/profile_template.json').read_bytes())
+        amp=NativeHTTP(batch,'measurement',enabled=True).call('introspect',actor=info['subject_name'],
+              form=dict(client_id=native['client_id'],client_secret=native['client_secret'],
+                        token=recovered.pop('access_for_host_live_check'),token_type_hint='access_token'))
+        assert amp['http']==200 and amp['body'].get('active') is True
+        return recovered['auth_time'],recovered['refresh_for_cleanup'],dict(
+            original_exchange_producer_terminated_before_final_result=True,
+            no_decision_received_from_producer=True,linux_private_key_uid=meta['uid'],
+            unrelated_linux_uid=meta['other_uid'],wrong_identity_private_key_read_denied=True,
+            recipient_public_key_only_at_producer=True,**negative,
+            missing_binding_control=unbound,changed_commit_control=conflict,
+            successor_reverified_source_and_same_snapshot=True,
+            current_introspection_active=True,introspection_ran_in_windows=True,
+            age_after_cold_verification_seconds=recovered['age_at_recovery'])
+    finally:
+        stop(broker)
+        atexit.unregister(stop)

@@ -1,0 +1,54 @@
+            from contextlib import closing
+            from time import perf_counter_ns
+            def snapshot():
+                state=require(user.call('status',{}),'RECOVERED')
+                with closing(sqlite3.connect((Path(batch)/'native_budget.db').as_uri()+'?mode=ro',uri=True)) as reader:
+                    counts=dict(reader.execute("SELECT operation,COUNT(*) FROM requests WHERE category='method' GROUP BY operation"))
+                return state,counts
+
+            def observe_action(mode,rid):
+                before,c0=snapshot()
+                start=perf_counter_ns()
+                if mode=='status':
+                    answer=require(user.call('status',{}),'RECOVERED')
+                    assert answer==before
+                else:
+                    answer=user.call('dispose',dict(rid=rid,disposal_op='cleanup_'+rid))
+                    assert answer['status']=='KNOWN_UNIT_INACTIVE'
+                elapsed=round((perf_counter_ns()-start)/1e6,3)
+                after,c1=snapshot()
+                change={op:c1[op]-c0.get(op,0) for op in c1 if c1[op]!=c0.get(op,0)}
+                is_new=mode=='new'
+                assert change==({'revoke':1,'userinfo':1,'introspect':1} if is_new else {})
+                expected=set(before['obligations'])-({rid} if is_new else set())
+                assert expected==set(after['obligations'])
+                changed=sorted(k for k in before if before[k]!=after[k])
+                if mode=='repeat':
+                    assert changed==['version'] and answer['send'] is False
+                if mode=='status':
+                    assert changed==[]
+                with closing(sqlite3.connect((root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as reader:
+                    rows=reader.execute("SELECT operation,projection FROM authority_events WHERE version>? AND version<=? ORDER BY version",
+                        (before['version'],after['version'])).fetchall()
+                ops=[op for op,_ in rows]
+                assert ops=={'new':['prepare_disposal','record_disposal'],'repeat':['prepare_disposal'],'status':[]}[mode]
+                assert after['version']-before['version']==len(ops)
+                if rows:
+                    assert json.loads(rows[-1][1])['state']['obligations']==after['obligations']
+                return dict(action=mode,rid=rid,reply=answer['status'],changed_fields=changed,
+                    version_delta=len(ops),transactions=ops,additional_method_calls=change,
+                    remaining=len(expected),elapsed_ms=elapsed)
+            trace=[]
+            trace.append(observe_action('new','B0'))
+            trace.append(observe_action('status','B0'))
+            trace.append(observe_action('repeat','B0'))
+            prior_state,_=snapshot()
+            previous=lab.processes['authority']
+            lab.stop('authority')
+            lab.start('authority')
+            assert previous.poll() is not None and previous.pid!=lab.processes['authority'].pid
+            assert require(user.call('recover',{}),'RECOVERED')==prior_state
+            trace.append(observe_action('repeat','B0'))
+            for rid in ('B_inside','B_after'):
+                trace.append(observe_action('new',rid))
+            outcome['primary_cleanup']=trace
