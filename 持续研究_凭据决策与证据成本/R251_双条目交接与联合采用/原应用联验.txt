@@ -1,0 +1,104 @@
+from pathlib import Path
+import sys,json,time,hashlib,threading,secrets,tempfile
+assert sys.argv[1:] in (['serial'],['switch'],['between'])
+mode=sys.argv[1]
+d=next(Path('持续研究_凭据决策与证据成本').glob('R251_*'))
+base=Path('凭据管理系统_R153维护版/base').resolve()
+manifest=json.loads((base.parent/'manifest.json').read_bytes())
+for name in ('maintenance.py','joint.py','local_reader.py','existing_models.py','联合研究/pscd_local.py'):
+    assert hashlib.sha256((base/name).read_bytes()).hexdigest()==manifest['base/'+name],name
+sys.path.insert(0,str(base))
+import maintenance as app
+import joint
+report=dict(mode=mode,reviews=[],switches=[],stale_rejected=False)
+with tempfile.TemporaryDirectory(prefix='r251-joint-') as tmp:
+    m=app.Manager(Path(tmp)/'profile')
+    password=secrets.token_urlsafe(24)
+    ids={}
+    lock=threading.RLock()
+    def body(action,key=None,**fields):
+        s=m.state()
+        return dict(action=action,id=ids.get(key),session=s.get('session'),version=s.get('version'),**fields)
+    def call(*args,**kw):
+        return m.api(body(*args,**kw))
+    def item(k):return m.data['items'][ids[k]]
+    def public(k):return next(x for x in m.state()['items'] if x['id']==ids[k])
+    def review(k):
+        t=time.perf_counter()
+        joint.verification_job(m,body('jointCheck',k,mode='separate',profile='P0'),lock,lambda:None,app.head)
+        j=item(k)['joint']
+        r=j['diagnosis']
+        assert j['state']=='REVIEWED' and r['status']=='COMMITTED' and r['owner_match']
+        assert r['fields']==17 and r['public_status_hidden']
+        assert j['provider_origin']=='UNVERIFIED' and j['execution_authorized'] is False
+        report['reviews'].append(dict(item=k,seconds=round(time.perf_counter()-t,3),generation=j['generation'],
+            revision=j['revision'],profile=j['profile'],fields=r['fields'],status=r['status'],origin=j['provider_origin']))
+        return j['id']
+    def transfer(k,ref):
+        before=m.lab.view()
+        call('transfer',k,confirm=True,ref=ref)
+        x=item(k)['joint']['switch']
+        assert x['matched'] and x['before']==x['after'] and before==m.lab.view()
+        report['switches'].append(dict(item=k,**{f:x[f] for f in ('sender','receiver','generation','scope','matched')}))
+    def use(k,op):
+        call('execute',k,role='B',op=op)
+        a=item(k)
+        assert a['pub']==2 and a['head']==app.head(m.repo,a['id'])
+        if op=='consume':
+            assert a['applied']==a['head']
+        else:
+            assert a['joint']['publication']['commit']==a['head'] and a['applied']!=a['head']
+    def snapshot(k):
+        x=item(k)
+        j=x['joint']
+        assert x['head']==app.head(m.repo,x['id'])==x['applied'] and x['pub']==2
+        receipt=j.get('consumption')
+        return dict(state=j['state'],actual_read=True,version=x['pub'],receipt=bool(receipt),
+            publication_matches=j['publication']['commit']==x['head'],publication_approval=j['publication'].get('usedReviewedApproval'),
+            receipt_matches=bool(receipt and receipt['commit']==x['head']),receipt_approval=(receipt or {}).get('usedReviewedApproval'),
+            budget=x['assign']['B']['limit'],spent=x['assign']['B']['spent'])
+    try:
+        call('create',password=password)
+        m.backend()
+        for k in ('X','Y'):
+            ids[k]=call('add',name='item'+k,kind='密码',site=k.lower()+'.example.test',account='trial',secret=secrets.token_urlsafe(24))['focus']
+            call('send',k);call('adopt',k)
+            assert item(k)['pub']==1 and item(k)['head']==item(k)['applied']
+            call('grant',k,role='A',budget=1)
+            call('execute',k,role='A',op='stage')
+            call('revoke',k,role='A')
+            call('grant',k,role='B',budget=2)
+        transfer('X',review('X'))
+        use('X','publish')
+        if mode=='serial':use('X','consume')
+        ref=review('Y')
+        if mode=='between':
+            use('X','consume')
+            assert not public('Y')['jointCurrent']
+            try:transfer('Y',ref)
+            except ValueError as exc:
+                assert '操作记录已变化' in str(exc)
+                report['stale_rejected']=True
+            else:raise AssertionError('unexpected transfer')
+            ref=review('Y')
+        transfer('Y',ref)
+        if mode=='switch':
+            report['before_X_read']={k:public('X')['joint'][k] for k in ('sameSession','sameWorker')}
+            use('X','consume')
+        use('Y','publish');use('Y','consume')
+        report['live']={k:snapshot(k) for k in ids}
+        live=m.lab.view()
+        for k in ids:
+            grants=[g for g in live['approvals'] if g['account']==ids[k]]
+            assert sorted((g['caller'],g['active'],g['spent']) for g in grants)==[('agentA',False,1),('agentB',True,2)]
+        report['authority_checked']=True
+        m.lock()
+        call('open',password=password)
+        assert report['live']=={k:snapshot(k) for k in ids}
+        report['reopened_equal']=True
+    finally:
+        m.lock()
+        m.guard.stream.close()
+report['temporary_removed']=not Path(tmp).exists()
+(d/(mode+'.json')).write_text(json.dumps(report,indent=2)+'\n',encoding='utf8')
+print(json.dumps(report))

@@ -1,0 +1,107 @@
+import json,random,zlib,statistics,sys
+from compression import zstd
+from collections import Counter
+from pathlib import Path
+d=next(Path('持续研究_凭据决策与证据成本').glob('R256_*'))
+def load(k):return json.loads((d/(k+'.json')).read_bytes())
+a,b=map(load,['together','apart'])
+def enc(x):return json.dumps(x,sort_keys=True,separators=(',',':')).encode('ascii')
+def check(a):
+ assert a['matched_events']==len(a['templates'])==len(a['views'])==28
+ assert a['authority_checked'] and a['reopened_equal'] and a['temporary_removed']
+ assert all(x['status']=='COMMITTED' and x['fields']==17 and x['origin']=='UNVERIFIED' for x in a['reviews'])
+ assert all(x['actual_read'] and x['receipt_matches'] and x['publication_approval'] and x['receipt_approval'] for x in a['live'].values())
+ assert [x['epoch'] for x in a['views']]==[i+(j>=4) for i in range(4) for j in range(7)]
+ for j,(v,t) in enumerate(zip(a['views'],a['templates'])):
+  assert t['version']==v['version'] and v['task']=='WUXZ'[j//7]
+  assert v['open']==sum(phase=='QUARANTINED' for phase,_ in t['requests'].values())
+ return sum(x[2]+x[3] for r in a['rpc'].values() for x in r)
+assert check(a)-check(b)==705
+for j,(x,y) in enumerate(zip(a['templates'],b['templates'])):
+ assert x.keys()==y.keys() and x['requests'].keys()==y['requests'].keys()
+ assert x['version']-y['version']==int(j//7==2)
+ assert x['grants'].keys()==y['grants'].keys()
+ for label,g in x['grants'].items():
+  if label=='UB' and j//7==2:
+   assert g==[False,2,0,2] and y['grants'][label]==[True,2,0,2]
+  else:assert g==y['grants'][label]
+ for label,(ph,r) in x['requests'].items():
+  q,s=y['requests'][label]
+  assert r-s==int(label[:2]=='XB')
+  if label[:2]=='UB' and j//7==2:assert (ph,q)==('QUARANTINED','RESULT_AVAILABLE')
+  else:assert ph==q
+def labels(seed):
+ rng=random.Random(seed)
+ def val(n):return rng.randbytes(n//2).hex()
+ users={k:val(24) for k in 'WUXZ'}
+ grants={k:dict(account=users[k[0]],caller='agent'+k[-1],generation='v2',grant_id='grant_'+val(24),task=k[-1]+val(24),audience='local_project') for k in sorted(a['templates'][-1]['grants'])}
+ return grants,{k:dict(origin=grants[k[:2]],rid=k[1]+val(24),attempt_id='attempt_'+val(32),digest=val(64)) for k in sorted(a['templates'][-1]['requests'])}
+def render(t,ids):
+ g,r=ids
+ gs=[dict(g[k],active=v[0],limit=v[1],reserved=v[2],spent=v[3]) for k,v in t['grants'].items()]
+ rs=[dict(r[k],phase=v[0],release_version=v[1]) for k,v in t['requests'].items()]
+ return enc(dict(approvals=sorted(gs,key=lambda x:x['grant_id']),requests=sorted(rs,key=lambda x:x['rid']),
+     obligations=sorted(x['rid'] for x in rs if x['phase']=='QUARANTINED'),disposals=[],version=t['version'],status='RECOVERED'))
+def sizes(codec,raw,old):
+ if codec=='zstd':
+  obj=zstd.ZstdDict(old,is_raw=True) if old else None
+  stream=zstd.compress(raw,zstd_dict=obj)
+  assert zstd.decompress(stream,zstd_dict=obj)==raw
+ elif old:
+  comp=zlib.compressobj(int(codec),zdict=old)
+  stream=comp.compress(raw)+comp.flush()
+  dec=zlib.decompressobj(zdict=old)
+  assert dec.decompress(stream)+dec.flush()==raw and dec.eof and not dec.unused_data
+ else:
+  stream=zlib.compress(raw,int(codec))
+  assert zlib.decompress(stream)==raw
+ return len(stream)
+def bill(case,ids,codec,fees):
+ rows=[render(t,ids) for t in case['templates']]
+ assert [len(x) for x in rows]==[v['size'] for v in case['views']]
+ prices={f:[] for f in fees}
+ cache={}
+ for leg in ['outer','inner']:
+  seq=[]
+  for j,r in enumerate(rows):
+   pair=(case['views'][j]['epoch'],r)
+   if leg=='inner' and j%7==4:seq.append(pair)
+   seq.append(pair)
+  last=None
+  sums={f:0 for f in fees}
+  for epoch,raw in seq:
+   old=last[1] if last and epoch==last[0] else None
+   last=(epoch,raw)
+   if (raw,None) not in cache:cache[raw,None]=sizes(codec,raw,None)
+   if old and (raw,old) not in cache:cache[raw,old]=sizes(codec,raw,old)
+   for fee in fees:
+    sums[fee]+=min(cache[raw,None],cache[raw,old]+fee if old else 10**8,32 if raw==old else 10**8)
+  for fee in fees:prices[fee].append(sums[fee])
+ return prices
+def stats(v):
+ return dict(n=len(v),min=min(v),max=max(v),mean=round(statistics.mean(v),4),median=statistics.median(v),
+  negative=sum(x<0 for x in v),zero=v.count(0),positive=sum(x>0 for x in v))
+rawrows={}
+summary={}
+for codec in ['6','1','9','zstd']:
+ fees=[32,0,16,64] if codec=='6' else [32]
+ runs=[]
+ for seed in range(256):
+  ids=labels(seed)
+  runs.append([bill(c,ids,codec,fees) for c in (a,b)])
+ rawrows[codec]=runs
+ for fee in fees:
+  for start in [0,128]:
+   rows=runs[start:start+128]
+   t=[sum(x[0][fee]) for x in rows]
+   u=[sum(x[1][fee]) for x in rows]
+   delta=[x-y for x,y in zip(t,u)]
+   outer=[x[0][fee][0]-x[1][fee][0]+376 for x in rows]
+   if fee==32:assert all(x[side][fee][1]-x[side][fee][0]==128 for x in rows for side in (0,1))
+   group=dict(both=stats(delta),outer_only=stats(outer),
+     offset=stats([t[i]-u[(i+1)%128] for i in range(128)]),
+     same_plan=stats([t[i]-t[(i+1)%128] for i in range(128)]))
+   summary[f'{codec}_{fee}_{start}']=group
+   print(codec,fee,start,group['both'],flush=True)
+(d/'配对统计.json').write_text(json.dumps(dict(python=sys.version,zlib=zlib.ZLIB_RUNTIME_VERSION,zstd=zstd.zstd_version,summary=summary),indent=2)+'\n',encoding='utf8')
+(d/'逐份价格.json').write_bytes(enc(rawrows)+b'\n')

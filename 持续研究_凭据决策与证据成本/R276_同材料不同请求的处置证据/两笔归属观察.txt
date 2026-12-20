@@ -1,0 +1,45 @@
+        checkpoint(finished,'B_after')
+        assert read_request['payload']['source_rid']==request2['payload']['source_rid']=='A0'
+        require(user.call('deliver',dict(rid='A_other')),'QUARANTINED')
+        snap('delivered_second')
+        base=view()
+        first=row(base,'A_read')
+        second=row(base,'A_other')
+        assert first['origin']==second['origin']==row(base,'A0')['origin']
+        assert first['phase']==second['phase']=='QUARANTINED' and first['attempt_id']!=second['attempt_id']
+        assert first['digest']!=second['digest']
+        lab.restart_controller('after_effect')
+        ids=['A_read','A_other']
+        ops=['audit_aa','audit_bbb' if mode=='long' else 'audit_b']
+        selected=0 if mode=='left' else 1
+        gate=root/'controller'
+        jobs=[]
+        for rid,op in zip(ids,ops):
+            jobs.append(lab.async_call('user','dispose',dict(rid=rid,disposal_op=op)))
+            wait_file(gate/(op+'.wait'),5)
+        (gate/(ops[selected]+'.go')).touch()
+        lab.wait_barrier('after_effect')
+        worker=lab.processes['controller']
+        lab.stop('controller')
+        assert [j.result(timeout=5)['status'] for j in jobs]==['UNKNOWN','UNKNOWN']
+        logs=list(map(json.loads,(gate/'events.jsonl').read_bytes().splitlines()))
+        rows=[x for x in logs if x['pid']==worker.pid and x['event']=='rpc' and x['operation'] in ('prepare_disposal','dispose','record_disposal')]
+        assert [x['status'] for x in rows]==['DISPOSAL_RELEASED']*2+['DISPOSAL_RESPONSE']
+        assert all(x['monotonic_ns']<=rows[-1]['monotonic_ns']-rows[-1]['elapsed_ns'] for x in rows[:-1])
+        lab.start('controller')
+        assert worker.poll() is not None and worker.pid!=lab.processes['controller'].pid
+        state=view()
+        old_rows=sorted([x['release_version'],x['rid'],x['disposal_op'],x['phase']] for x in state['disposals'] if x['disposal_op'] in ops)
+        assert len(old_rows)==2 and all(x[-1]=='DISPOSAL_UNKNOWN' for x in old_rows)
+        projection=dict(releases=[first['release_version'],second['release_version']],same_origin=True,
+            same_source_rid=True,distinct_attempts=True,old_rows=old_rows,version=state['version'],pending=sorted(state['obligations']),
+            rpc=[[x['operation'],x['status'],x['request_json_bytes'],x['response_json_bytes']] for x in rows])
+        for name,op in zip(ids,ops):
+            assert require(user.call('dispose',dict(rid=name,disposal_op=op)),'DISPOSAL_UNKNOWN')['send'] is False
+        for name in ids:
+            require(user.call('dispose',dict(rid=name,disposal_op='new_'+name)),'KNOWN_UNIT_INACTIVE')
+        fourth()
+        finished=again('B_four')
+        checkpoint(finished,'B_four')
+        outcome['order_audit']=receipts
+        outcome['measure']=dict(selected=selected,projection=projection)

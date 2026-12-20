@@ -1,0 +1,104 @@
+from pathlib import Path
+import json
+from fractions import Fraction as Q
+from itertools import combinations
+from math import comb
+from scipy.optimize import linprog
+from scipy.sparse import coo_matrix
+import numpy as np
+dest=next(Path('持续研究_凭据决策与证据成本').glob('R272_*'))
+def audit(rows,bounds,objective):
+ N=len(objective)
+ I,J,V=zip(*[(i,j,v) for i,row in enumerate(rows) for j,v in row])
+ mat=coo_matrix((V,(I,J)),shape=(len(rows),N)).tocsr()
+ sol=linprog(objective,A_ub=mat,b_ub=list(map(float,bounds)),bounds=(0,None),method='highs')
+ assert sol.success
+ for den in (10000,1000000,100000000):
+  frac=lambda y:Q(float(y)).limit_denominator(den)
+  x=list(map(frac,sol.x));y=list(map(frac,sol.ineqlin.marginals))
+  if min(x)<0 or max(y)>0:continue
+  dual=[Q(0)]*N
+  for row,bound,u in zip(rows,bounds,y):
+   if sum(v*x[j] for j,v in row)>bound:break
+   if u:
+    for j,v in row:dual[j]+=u*v
+  else:
+   if all(v<=bound for v,bound in zip(dual,objective)) and x[0]==sum(u*z for u,z in zip(y,bounds)):return x[0]
+ raise ValueError('exact certificate unavailable')
+def raw(n,k,c,d,r,H,eps=None,limit=None):
+ # Extensive form. A failed path remains liable for every arrival in the horizon.
+ keys={'value':0,'unit':1}
+ rows=[[(1,1)],[(1,-1)]];bounds=[1,-1]
+ flow=set()
+ def ix(key):
+  if key not in keys:keys[key]=len(keys)
+  return keys[key]
+ for z in range(k+1):
+  for hits in combinations(range(n),z):
+   fail=[];debt=[]
+   def visit(i,picks,parent):
+    history=tuple(j for j in hits if j<i)
+    if i==n or len(picks)==r or c*len(history)+len(picks)>=H:
+     fail.append((parent,1))
+     if c*z+len(picks)>H:debt.append((parent,1))
+     return
+    if history and i-history[-1]<=d:
+     visit(i+1,picks,parent)
+     return
+    skip=ix((i,history,picks,0));pick=ix((i,history,picks,1))
+    flow.add((parent,skip,pick))
+    visit(i+1,picks,skip)
+    if i in hits:visit(i+1,picks+(i,),pick)
+   visit(0,(),1)
+   if eps is not None:
+    rows.extend([fail+[(0,-1)],debt]);bounds.extend([0,eps])
+   else:
+    rows.extend([fail,debt+[(0,-1)]]);bounds.extend([limit,0])
+ for parent,skip,pick in sorted(flow):
+  for a in (1,-1):
+   rows.append([(parent,a),(skip,-a),(pick,-a)]);bounds.append(0)
+ return audit(rows,bounds,[1]+[0]*(len(keys)-1))
+def two(M,eps):
+ # Independent inequalities for the k=2 frontier, after removing the tail slots.
+ rows=[[(j,a) for j in range(1,M+1)] for a in (1,-1)]
+ bounds=[1,-1]
+ for i in range(1,M):
+  L=M-i
+  rows.append([(i,1),(0,-1)]);bounds.append(0)
+  for t in range(1,L+1):
+   rows.append([(j,1) for j in range(i,M+1)]+[(i,t-1),(0,-L)])
+   bounds.append(eps*t*(t-1)/2)
+ return audit(rows,bounds,[1]+[0]*M)
+if __name__=='__main__':
+ hard=[];peak=[];curves=[]
+ for n in range(2,9):
+  for k in range(1,min(3,n-1)+1):
+   for c in [1,3]:
+    for d in (0,1):
+     M=n-k*d
+     for r in sorted({1,k}):
+      for surplus in (0,1,2):
+       v=raw(n,k,c,d,r,c*k+surplus,eps=Q(0))
+       b=min(r,surplus)
+       pred=Q(1) if M<=k or not b else Q(comb(k,b),comb(M,b))
+       assert v==pred,(n,k,c,d,r,surplus,v,pred)
+       hard.append([n,k,c,d,r,surplus,str(v)])
+     if M>k>=2 and c>=k-1:
+      F=Q(1,M-k+1)
+      p=raw(n,k,c,d,k,c*k+1,limit=F)
+      assert p==F
+      peak.append([n,k,c,d,str(p)])
+     if k==2 and M>k:
+      for eps in sorted({Q(0),Q(1,20),Q(1,10),Q(1,5),Q(1,M-1),Q(1)}):
+       v=raw(n,k,c,d,2,c*k+1,eps=eps)
+       assert v==two(M,eps),(n,c,d,eps,v,two(M,eps))
+       curves.append([n,c,d,str(eps),str(v)])
+  print(n,len(hard),len(peak),len(curves),flush=True)
+ for eps in [Q(0),Q(1,3)]:
+  result=raw(10,4,3,1,4,13,eps=eps)
+  assert result==Q(2,3)-eps
+  print('peak case',eps,result,flush=True)
+ assert raw(10,4,3,1,4,13,limit=Q(1,3))==Q(1,3)
+ print('peak debt verified',flush=True)
+ print([x for x in curves if x[0:3]==[6,3,1]])
+ (dest/'全树结果.json').write_text(json.dumps(dict(hard=hard,critical=peak,two=curves,peak=['2/3','1/3','1/3']),separators=(',',':'))+'\n',encoding='utf8')

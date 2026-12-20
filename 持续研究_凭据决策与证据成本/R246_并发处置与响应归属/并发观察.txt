@@ -1,0 +1,47 @@
+            lab.restart_controller('after_effect')
+            initial,c0=snapshot()
+            old=lab.processes['controller']
+            names=['interrupted_B0_a','interrupted_B0_b','interrupted_B0_ccc']
+            chosen=post
+            gate=root/'controller'
+            jobs=[]
+            for name in names:
+                jobs.append(lab.async_call('user','dispose',dict(rid='B0',disposal_op=name)))
+                wait_file(gate/(name+'.waiting'),5)
+            (gate/(names[chosen]+'.go')).touch()
+            lab.wait_barrier('after_effect')
+            lab.stop('controller')
+            replies=[j.result(timeout=5)['status'] for j in jobs]
+            assert replies==['UNKNOWN']*3
+            logs=list(map(json.loads,(gate/'events.jsonl').read_bytes().splitlines()))
+            rows=[e for e in logs if e['pid']==old.pid and e['event']=='rpc' and e['operation'] in ('prepare_disposal','dispose','record_disposal')]
+            assert [e['status'] for e in rows]==['DISPOSAL_RELEASED']*3+['DISPOSAL_RESPONSE']
+            base=rows[0]['monotonic_ns']
+            rpc=[dict(op=e['operation'],status=e['status'],sent=e['request_json_bytes'],received=e['response_json_bytes'],end_ns=e['monotonic_ns']-base,elapsed_ns=e['elapsed_ns']) for e in rows]
+            request=rpc[-1]
+            eligible=[j for j,r in enumerate(rpc[:-1]) if r['end_ns']<=request['end_ns']-request['elapsed_ns']]
+            matches=[j for j in eligible if rpc[j]['received']==request['sent']]
+            assert eligible==[0,1,2] and matches==([2] if chosen==2 else [0,1])
+            lab.start('controller')
+            assert old.poll() is not None and old.pid!=lab.processes['controller'].pid
+            state,c1=snapshot()
+            delta={k:v-c0.get(k,0) for k,v in c1.items() if v!=c0.get(k,0)}
+            assert delta==dict(revoke=1,userinfo=1,introspect=1)
+            assert state['version']==initial['version']+3 and state['requests']==initial['requests']
+            assert sorted(state['obligations'])==sorted(initial['obligations'])
+            def pending_rows(view):
+                return sorted((x['release_version'],x['disposal_op'],x['phase']) for x in view['disposals'] if x['disposal_op'] in names)
+            released=pending_rows(state)
+            assert released==[(initial['version']+j+1,n,'DISPOSAL_UNKNOWN') for j,n in enumerate(names)]
+            previous=lab.processes['authority']
+            lab.stop('authority')
+            lab.start('authority')
+            assert previous.poll() is not None and previous.pid!=lab.processes['authority'].pid
+            assert require(user.call('recover',{}),'RECOVERED')==state
+            trace=[observe_action('new',rid) for rid in ('B0','B_inside','B_after')]
+            end_state,_=snapshot()
+            assert pending_rows(end_state)==released
+            outcome['interruption']=dict(chosen=chosen,rpc=rpc,eligible=eligible,matches=matches,original_replies=replies,
+                recovered_rows=released,old_rows_preserved=True,controller_replaced=True,authority_recovered_equal=True,
+                method_calls=delta,remaining_requests=sorted(state['obligations']))
+            outcome['primary_cleanup']=trace
