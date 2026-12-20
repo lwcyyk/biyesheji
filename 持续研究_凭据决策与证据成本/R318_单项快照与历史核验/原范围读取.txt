@@ -1,0 +1,50 @@
+        from auth_lifecycle.online_state.storage import AuthorityStore
+        from auth_lifecycle.online_state.dsat_authority_read import ReadScope,TrustedReadContext,read_dsat_authority_snapshot
+        from auth_lifecycle.online_state import dsat_authority_read_host as host
+        sys.path.insert(0,str(Path('auth-lifecycle/tests').resolve()))
+        from test_dsat_authority_read_host import SyntheticReader
+        for role in ('controller','provider','authority'):
+            lab.stop(role)
+            assert lab.processes[role].poll() is not None
+        def history():
+            db=lab.root/'authority/authority.db'
+            with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as con:
+                return [(v,op,json.loads(body)) for v,op,body in con.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+        initial=history()
+        full_size=len(json.dumps(initial,sort_keys=True,separators=(',',':')).encode())
+        results={};jobs=[]
+        store=AuthorityStore(lab.root/'authority',lab.root/'secure/authority.key')
+        try:
+            version,state=store.read_state()
+            assert version==live['version']==10
+            for label,account in ids.items():
+                grant,=[g for g in live['approvals'] if g['account']==account]
+                scope=ReadScope(account,grant['audience'],(grant['task'],),(grant['caller'],),(grant['generation'],))
+                roster=dict(scope=scope.to_dict(),ids=[q['rid'] for q in data['items'][account]['pending']])
+                ref=dict(certificate=env['cert'].read_text('ascii'),roster=roster)
+                stage_worker=start(ref);summary_worker=start(ref)
+                ctx=TrustedReadContext.from_host(store,scope,principal_ref='audit:'+label,producer_ref='fixture',authority_locator_ref='lab',clock_epoch_ref='clock',source_kind='SYNTHETIC_ONLY')
+                n=store.operations
+                stage=read_dsat_authority_snapshot(store,scope,ctx)
+                assert stage.to_dict()['status']=='STAGING_READY_WITH_GAPS',stage.to_dict()['status']
+                delta=store.operations-n
+                reader=SyntheticReader(state,version,dict(codec_key='synthetic',exception='fixture'),[])
+                policy=host.HostReadPolicy('clock',lambda:1)
+                info=dict(principal_ref='audit:'+label,actor='manager',transport_ref='fixture',expires_ns=1000)
+                caller=policy.bind_authenticated_caller(**info)
+                policy.allow(**info,scope=scope,grant_ref=grant['grant_id'],scope_ref='scope:'+label)
+                h=host.AuthorityReadHost(reader,policy,producer_ref='fixture',locator_ref='lab',epoch_ref='clock')
+                permit=h.issue_permit(caller,scope)
+                summary=h.read_summary(h.request_for(permit),caller,permit)
+                assert summary.to_dict()['status']=='STAGING_READY_WITH_GAPS',summary.to_dict()['status']
+                foreign=next(g for g in live['approvals'] if g['account']!=account)
+                excluded=[foreign[k] for k in ('account','grant_id','task')]+[q['rid'] for q in data['items'][foreign['account']]['pending']]
+                for w,obj,kind in [(stage_worker,stage,'stage'),(summary_worker,summary,'summary')]:
+                    payload=obj.to_json()
+                    assert all(x.encode() not in payload for x in excluded)
+                    assert all(x['handle'].encode() not in payload for x in state['grants'].values())
+                    jobs.append((w,sign(env,payload),label,kind))
+                results[label]=dict(source=[x['phase'] for x in per[label]['obs']],stage_sql=delta,summary_mock_reads=reader.reads,identifiers_excluded=len(excluded),preloaded=True)
+            assert store.read_state()==(version,state)
+        finally:store.connection.close()
+        assert history()==initial

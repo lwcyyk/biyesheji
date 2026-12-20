@@ -1,0 +1,41 @@
+import sys,json,subprocess,tempfile,base64
+from pathlib import Path
+data=json.load(sys.stdin)
+assert data['pin']==data['reports'][0]['certificate']
+v=check_signed_history(data)
+def size(o):return len(json.dumps(o,sort_keys=True,separators=(',',':')).encode())
+records=data['events']
+ans=[]
+for cut in [records[:-1],records]:
+    n,op,body=cut[-1]
+    state=body['state']
+    assert op=='revoke'
+    rows={r['rid']:r for r in state['requests']}
+    grants={g['account']:g for g in state['approvals']}
+    observed={}
+    for key,entry in data['roster'].items():
+        g=grants[entry['item']]
+        phases=[]
+        for rid in entry['requests']:
+            history=[(v,action,r) for v,action,s in cut for r in s['state']['requests'] if r['rid']==rid]
+            if rid not in rows:
+                assert not history
+                phases.append('ABSENT')
+                continue
+            row=rows[rid]
+            assert history[0][1]=='admit' and history[0][2]['phase']=='QUEUED'
+            assert all(r['origin']==row['origin'] and r['digest']==row['digest'] for _,_,r in history)
+            assert [v for v,_,_ in history]==list(range(history[0][0],n+1))
+            assert all(row['origin'][field]==g[field] for field in ('account','caller','grant_id','task','generation','audience'))
+            if row['phase'] in ('QUEUED','CANCELLED'):
+                assert all(r['attempt_id'] is None and r['release_version'] is None for _,_,r in history)
+                if row['phase']=='CANCELLED':
+                    assert not g['active'] and next(act for _,act,r in history if r['phase']=='CANCELLED')=='revoke'
+            else:
+                assert row['phase']=='DISPATCHED_UNKNOWN'
+                assert any(act=='release' and v==row['release_version'] and r['attempt_id']==row['attempt_id'] for v,act,r in history)
+            phases.append(row['phase'])
+        observed[key]=dict(phases=phases,active=g['active'],reserved=g['reserved'],spent=g['spent'])
+    ans.append(dict(version=n,history_bytes=size(cut),state_bytes=size(state),observed=observed))
+print(json.dumps(dict(versions=ans,verified=v['valid_signatures'],cross=v['mismatched_content_accepted'],
+   signature_bytes=v['signature_bytes'],controls=v['lower_bound_controls'],roster_bytes=size(data['roster']),uid=__import__('os').getuid())))

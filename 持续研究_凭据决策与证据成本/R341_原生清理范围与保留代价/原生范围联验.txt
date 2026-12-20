@@ -1,0 +1,48 @@
+from pathlib import Path
+import sys,inspect,json
+from unittest.mock import patch
+d=Path(__file__).parent
+b=Path('全生命周期密码与凭据管理系统_业务验收版').resolve()
+sys.path.insert(0,str(b))
+import sc_scenario as sc,sc_identity as identity
+tag=sys.argv[1]
+assert tag in ('xy','yx')
+dest=d/(tag+'.json')
+assert not dest.exists()
+order=['publisher','reader'] if tag=='xy' else ['reader','publisher']
+service=identity.local_request
+traffic=[];points=[]
+def observe(url,*args,**kw):
+    result=service(url,*args,**kw)
+    for name in ('/revoke','/introspect'):
+        if url.endswith(name):traffic.append([name,result.status_code])
+    return result
+def check_state(label,realm,lab):
+    offset=len(traffic)
+    active={}
+    for role in ('publisher','reader'):
+        active[role]=[realm.inspect(role,v).get('active') for v in realm.sessions[role]]
+    view=lab.view()
+    points.append(dict(label=label,active=active,extra=traffic[offset:],version=view['version'],worker=lab.name,
+        pending=sorted(view['obligations']),grants=sorted([x['task'],x['active'],x['spent'],x['limit']] for x in view['approvals'])))
+def retire(r,cid):
+    start=len(traffic)
+    facts=r.retire(cid)
+    points.append(dict(label='stop_'+cid,actions=traffic[start:],result=facts))
+    return facts
+src=inspect.getsource(sc.run)
+for original,replacement in [
+    ("facts=r.retire('publisher')","check_state('before',r,lab)\n            facts=retire(r,'publisher')\n            check_state('after',r,lab)"),
+    ("verify('reader_cleanup',all(r.retire('reader').values()))","verify('reader_cleanup',all(retire(r,'reader').values()))\n            check_state('end',r,lab)")]:
+    assert src.count(original)==1
+    src=src.replace(original,replacement)
+env=dict(vars(sc),check_state=check_state,retire=retire)
+exec(compile(src,'R341-existing-scenario','exec'),env)
+with patch.object(identity,'local_request',observe):
+    a=env['run'](list(sc.APPROVALS),lambda line:print(line,flush=True),test_order=order)
+report=dict(order=order,points=points,checks=a['checks'],status=a['status'],cleaned=a.get('cleaned'),error=a.get('error'),stage=a.get('failed_at'))
+if a['status']=='PASS':
+    report.update(issuer=a['issuer']['type'],choice=a['planning']['branch']['selected'],p0=a['pscd']['mode'],
+        observed={k:a['observed'][k] for k in ('A_old_access_http','B_update_http','notes','closure_scope')})
+with dest.open('x',encoding='utf8') as w:json.dump(report,w,ensure_ascii=False,indent=2)
+print(tag,a['status'],len(a['checks']),report['error'],flush=True)

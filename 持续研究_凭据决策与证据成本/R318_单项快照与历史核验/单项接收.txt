@@ -1,0 +1,41 @@
+import sys,os,json,base64,subprocess,tempfile
+from pathlib import Path
+ref=json.loads(sys.stdin.readline())
+print('ready',flush=True)
+a=json.loads(sys.stdin.readline())
+assert set(a)=={'body','signature'}
+raw=base64.b64decode(a['body'],validate=True)
+sig=base64.b64decode(a['signature'],validate=True)
+with tempfile.TemporaryDirectory(prefix='r318-') as t:
+    cert=Path(t)/'pinned.pem'
+    cert.write_text(ref['certificate'],encoding='ascii')
+    content=Path(t)/'data.json'
+    content.write_bytes(raw)
+    v=subprocess.run(['openssl','cms','-verify','-binary','-inform','DER','-nointern','-certfile',str(cert),'-CAfile',str(cert),'-purpose','any','-content',str(content)],input=sig,capture_output=True,timeout=10,check=True)
+    assert v.stdout==raw
+z=json.loads(raw)
+assert not z['global_complete'] and not z['current_native_eligible'] and not z['math_ready']
+assert z['authority_write_action']=='NONE'
+r=dict(uid=os.getuid(),verified=True,version=z['authority_revision'],status=z['status'],size=len(raw),signature_bytes=len(sig),
+       roster_bytes=len(json.dumps(ref['roster'],sort_keys=True,separators=(',',':')).encode()),
+       global_complete=z['global_complete'],operational=z['current_native_eligible'],instance=z.get('authority_instance'))
+if 'requests' in z:
+    roster=ref['roster']
+    assert z['scope']==roster['scope'] and len(z['grants'])==1
+    g=z['grants'][0]
+    assert g['origin']['account']==roster['scope']['account'] and not g['active']
+    rows={u['rid']:u for u in z['requests']}
+    assert len(rows)==len(z['requests'])==2 and set(rows)<=set(roster['ids'])
+    assert all(u['origin']==g['origin'] for u in rows.values())
+    assert all(u['outcome']=='MATCHED_AT_TRUSTED_SOURCE' and u['request_digest']==rows[u['rid']]['request_digest'] for u in z['request_verifications'])
+    assert len(z['request_verifications'])==2
+    for u in rows.values():
+        if u['phase']=='CANCELLED':assert u['attempt_id'] is None and u['release_version'] is None
+        else:assert u['phase']=='DISPATCHED_UNKNOWN' and u['attempt_id'] and u['release_version']<=r['version']
+    r.update(phases=[rows[k]['phase'] if k in rows else 'NO_ROW_IN_SCOPE' for k in roster['ids']],source=z['source']['source_kind'],
+             bound=len(rows),legacy=len(z['legacy_obligations']),gap_count=len(z['gap_codes']))
+else:
+    assert not ({'requests','grants','legacy_obligations','request_verifications'} & z.keys())
+    assert all(k.encode() not in raw for k in ref['roster']['ids'])
+    r.update(phases=None,bound=z['audit']['bound_request_count'],binding=z['source_binding_status'])
+print(json.dumps(r))

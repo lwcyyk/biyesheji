@@ -1,0 +1,70 @@
+        act('grant',role='A',budget=3)
+        lab=m.lab.main
+        def stop_at(point):
+            lab.restart_controller(point)
+            old=lab.processes['controller']
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                fut=pool.submit(act,'execute',role='A',op='observe')
+                lab.wait_barrier(point)
+                m.lab.restart_controller()
+                fut.result(timeout=12)
+            assert old.poll() is not None
+        stop_at('after_admit')
+        if case=='held':act('execute',role='A',op='observe')
+        else:stop_at('after_admit' if case=='cancel' else 'before_admit')
+        ids=[r['rid'] for r in item()['pending']]
+        assert len(ids)==2
+        report=dict(case=case,reviews=[],answers=[],rpc=[])
+        def measure():
+            live=m.lab.view()
+            grant=next(r for r in live['approvals'] if r['caller']=='agentA')
+            rows={r['rid']:r for r in live['requests']}
+            return dict(version=live['version'],local=[r['phase'] for r in item()['pending']],
+                phases=[rows[k]['phase'] if k in rows else 'ABSENT' for k in ids],
+                binding=[rows[k]['origin']['grant_id']==grant['grant_id'] if k in rows else None for k in ids],
+                release=[rows[k]['release_version'] if k in rows else None for k in ids],
+                owed=[k in live['obligations'] for k in ids],open=len(live['obligations']),
+                A=[grant[k] for k in ('active','limit','reserved','spent')],B=item()['assign']['B']['spent'])
+        def review():
+            joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+            j=item()['joint']
+            report['reviews'].append(dict(state=j['state'],unknown=j['unknown'],model_ok=j['model_ok'],
+                feasible=j['allocation']['feasible'],diagnosis=j.get('diagnosis',{}).get('status'),
+                reason=j['reason'],events=j.get('model',{}).get('events',[]),origin=j['provider_origin']))
+            return j
+        act('execute',role='A',op='stage')
+        act('grant',role='B',budget=2)
+        report['before']=measure()
+        act('revoke',role='A')
+        report['revoked']=measure()
+        review()
+        pathlog=lab.root/'controller/events.jsonl'
+        for rid in ids:
+            offset=len(pathlog.read_bytes().splitlines())
+            report['answers'].append(act('settle',rid=rid)['message'])
+            report['rpc'].append([[r['operation'],r['status']] for r in map(json.loads,pathlog.read_bytes().splitlines()[offset:]) if r['event']=='rpc'])
+        report['checked']=measure()
+        j=review()
+        if j['state']=='REVIEWED':
+            act('transfer',confirm=True,ref=j['id'])
+            for op in ['publish','consume']:act('execute',role='B',op=op)
+        x=item();j=x['joint']
+        report.update(worker=m.lab.name,state=j['state'],final=measure(),
+            applied=x['pub']==2 and x['head']==x['applied']==j['publication']['commit']==j['consumption']['commit']==system.head(m.repo,i))
+        with contextlib.closing(sqlite3.connect((lab.root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as con:
+            events=[(v,op,json.loads(raw)['state']) for v,op,raw in con.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+        report['history']=[]
+        hits=list(map(json.loads,(lab.root/'provider/truth.jsonl').read_bytes().splitlines()))
+        for rid in ids:
+            changes=[]
+            for v,op,state in events:
+                row=next((r for r in state['requests'] if r['rid']==rid),None)
+                if row and (not changes or changes[-1][-1]!=row['phase']):changes.append([v,op,row['phase']])
+            report['history'].append(changes)
+        report['effects']=[sum(h['rid']==k for h in hits) for k in ids]
+        saved=m.data['items'][i]
+        act('lock');m.guard.stream.close()
+        m=system.Manager(path)
+        m.api(dict(action='open',password=pw))
+        report['same_saved_item']=saved==m.data['items'][i]
+        report['reopened']=[[r['phase'],r['present']] for r in item()['pending']]

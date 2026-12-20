@@ -1,0 +1,53 @@
+from pathlib import Path
+import inspect,time,sys,json
+from unittest.mock import patch
+d=Path(__file__).parent
+sys.path.insert(0,str(Path('全生命周期密码与凭据管理系统_业务验收版').resolve()))
+import sc_scenario as sc
+case=sys.argv[1]
+assert case in ('xy','yx')
+out=d/(case+'.json')
+assert not out.exists()
+order=['publisher','reader'] if case=='xy' else ['reader','publisher']
+start=time.monotonic_ns()
+def ms():return round((time.monotonic_ns()-start)/1e6,3)
+original=sc.Realm.inspect
+fields=('active','sub','iss','scope','sid','client_id')
+last={};calls=[];checkpoints=[];compared={}
+def observe(self,cid,access):
+    caller=sys._getframe(1).f_code.co_name
+    if caller=='<dictcomp>':caller=sys._getframe(2).f_code.co_name
+    t=ms()
+    result=original(self,cid,access)
+    finish=ms()
+    calls.append([caller,cid,t,finish])
+    if caller=='exchange':
+        last[cid]=(finish,{k:result.get(k) for k in fields})
+    if caller=='observed_path':
+        at,previous=last[cid]
+        compared[cid]=dict(age_at_start_ms=round(t-at,3),age_at_end_ms=round(finish-at,3),
+            same_session_input=access==self.sessions[cid][0],equal={k:result.get(k)==previous[k] for k in fields},
+            prior_keys_present=all(previous[k] for k in fields),updates='updates.read' in previous['scope'].split())
+    return result
+def checkpoint(label,realm,lab):
+    facts=[v[1] for v in last.values()]
+    checkpoints.append(dict(label=label,at_ms=ms(),exchanged=sorted(last),sessions=sorted(realm.sessions),
+        inspections=len(calls),worker=lab.name,prior_gate_facts=len(facts)==2 and all(r['active'] and r['sub']==realm.sub and r['iss']==realm.issuer and 'updates.read' in r['scope'].split() and r['sid'] for r in facts) and len({r['sid'] for r in facts})==2 and {r['client_id'] for r in facts}=={'publisher','reader'}))
+src=inspect.getsource(sc.run)
+for anchor,name in [("planned=plan()","before_plan"),("r.oidc('reader',h,current(login))","before_reader"),("names=secrets.SystemRandom()","before_labels"),("picked=observed_path(","before_observation"),("m.project(pw,'separate')","after_choice"),("diag=diagnostic(","before_p0"),("ack=owner.call(","before_revoke")]:
+    marker='            '+anchor
+    assert src.count(marker)==1
+    src=src.replace(marker,"            checkpoint('"+name+"',r,lab)\n"+marker)
+env=dict(vars(sc),checkpoint=checkpoint)
+exec(compile(src,'R332-original','exec'),env)
+try:
+    with patch.object(sc.Realm,'inspect',observe):
+        r=env['run'](list(sc.APPROVALS),lambda z:print(z,flush=True),test_order=order)
+finally:last.clear()
+result=dict(case=case,order=order,calls=calls,checkpoints=checkpoints,compared=compared,status=r['status'],cleaned=r.get('cleaned'),
+    error=r.get('error'),checks=r['checks'],failed_at=r.get('failed_at'))
+if r['status']=='PASS':
+    result.update(branch=r['planning']['branch'],model_cost=r['planning']['model_cost_only'],p0=r['pscd']['mode'],
+        observed={k:r['observed'][k] for k in ['A_old_access_http','B_update_http','notes']},matched=r['handoff']['matched'])
+with out.open('x',encoding='utf8') as w:json.dump(result,w,ensure_ascii=False,indent=2)
+print(case,r['status'],len(calls),list(compared),flush=True)

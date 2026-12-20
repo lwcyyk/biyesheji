@@ -1,0 +1,78 @@
+import sys,tempfile,threading,json,secrets,time,copy
+from pathlib import Path
+b=Path('全生命周期密码与凭据管理系统_业务验收版').resolve()
+sys.path.insert(0,str(b))
+import system,joint
+d=Path(__file__).resolve().parent
+case=sys.argv[1]
+assert case in ('settled','unknown','published')
+out=d/(case+'.json')
+assert not out.exists()
+with tempfile.TemporaryDirectory(prefix='R291-') as folder:
+    path=Path(folder)/'profile'
+    pw=secrets.token_urlsafe(32)
+    m=system.Manager(path)
+    try:
+        m.api(dict(action='create',password=pw))
+        i=None
+        def body(a,**kw):return dict(action=a,id=i,session=m.session,version=len(m.data['history']),**kw)
+        def act(a,**kw):return m.api(body(a,**kw))
+        def item():return m.state()['items'][0]
+        def summary():
+            x=item()
+            j=x['joint']
+            return dict(state=j['state'],worker=m.state()['worker'],same_session=j['sameSession'],same_worker=j['sameWorker'],
+                current=x['jointCurrent'],pending=[[r['phase'],r['present']] for r in x['pending']],
+                grants={k:[v['spent'],v['limit'],v['active'],v['present']] for k,v in x['assign'].items()},
+                applied=x['applied']==x['head'],head_matches=system.head(m.repo,i)==x['head'],
+                published=j.get('publication',{}).get('actor'),consumer=j.get('consumption',{}).get('actor'),
+                history=len(m.data['history']),last=m.data['history'][-1]['action'])
+        i=act('add',name='接管测试',kind='令牌',site='lab.example.test',account='fixture')['focus']
+        act('send');act('adopt')
+        act('grant',role='A',budget=4)
+        act('execute',role='A',op='observe')
+        act('execute',role='A',op='stage')
+        act('grant',role='B',budget=2)
+        act('revoke',role='A')
+        start=time.monotonic()
+        joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+        j=item()['joint']
+        diag=j.get('diagnosis',{})
+        result=dict(case=case,review_seconds=round(time.monotonic()-start,3),review=j['state'],origin=j['provider_origin'],
+             diagnosis={k:diag.get(k) for k in ('status','profile','fields','owner_match','parties','successful_parties','public_status_hidden')})
+        print(case,result,flush=True)
+        assert j['state']=='REVIEWED'
+        act('transfer',confirm=True,ref=j['id'])
+        assert m.lab.name=='E2'
+        rid=item()['pending'][0]['rid']
+        if case!='unknown':act('settle',rid=rid)
+        act('execute',role='B',op='publish')
+        if case!='published':act('execute',role='B',op='consume')
+        before=summary()
+        history=copy.deepcopy(m.data['history'])
+        original=copy.deepcopy(m.data['items'][i])
+        live=m.lab.view()
+        result.update(before=before,authority_due=rid in live['obligations'],authority_phase=next(x['phase'] for x in live['requests'] if x['rid']==rid),
+            same_commit=item()['joint'].get('consumption',{}).get('commit')==item()['joint']['publication']['commit']==item()['applied'],
+            events=[[e['action'],e['actor']] for e in history])
+        session=m.session
+        act('lock')
+        m.guard.stream.close()
+        m=system.Manager(path)
+        m.api(dict(action='open',password=pw))
+        result.update(reopened=summary(),same_item=m.data['items'][i]==original,history_prefix=m.data['history'][:-1]==history,new_session=m.session!=session)
+        if case=='unknown':
+            try:act('settle',rid=rid)
+            except ValueError as err:result['settle_response']=str(err)
+        if case=='published':act('adopt')
+        result['after']=summary()
+        result['last_actor']=m.data['history'][-1]['actor']
+        act('lock')
+        m.guard.stream.close()
+        m=system.Manager(path)
+        m.api(dict(action='open',password=pw))
+        result['second_open']=summary()
+    finally:m.lock();m.guard.stream.close()
+assert not Path(folder).exists()
+with out.open('x',encoding='utf8') as w:json.dump(result,w,ensure_ascii=False,indent=2)
+print(case,'saved')

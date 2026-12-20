@@ -1,0 +1,73 @@
+from pathlib import Path
+import sys,hashlib,json,threading,tempfile,secrets
+base=Path('凭据管理系统_R153维护版')
+for k,h in json.loads((base/'manifest.json').read_bytes()).items():
+    assert hashlib.sha256((base/k).read_bytes()).hexdigest()==h
+sys.path.insert(0,str((base/'base').resolve()))
+import system,joint
+case=sys.argv[1]
+assert case in ('single','split','reopen')
+out=Path(__file__).with_name(case+'.json')
+assert not out.exists()
+with tempfile.TemporaryDirectory(prefix='R292-') as folder:
+    path=Path(folder)/'vault'
+    m=system.Manager(path)
+    pw=secrets.token_urlsafe(32)
+    try:
+        m.api(dict(action='create',password=pw))
+        i=None
+        def body(a,**k):return dict(action=a,id=i,version=len(m.data['history']),session=m.session,**k)
+        def act(a,**k):return m.api(body(a,**k))
+        def item():return m.state()['items'][0]
+        def snap():
+            x=item()
+            live=m.lab.view()
+            target=[r['rid'] for r in x['pending']]
+            rows={r['rid']:r['phase'] for r in live['requests']}
+            return dict(local=[r['phase'] for r in x['pending']],present=[r['present'] for r in x['pending']],
+                source=[rows.get(k,'ABSENT') for k in target],due=len(live['obligations']),version=live['version'],
+                stage_due=sum(k not in target for k in live['obligations']),b_spent=x['assign']['B']['spent'])
+        i=act('add',name='受控接续',site='local.example.test',account='sample',kind='令牌')['focus']
+        act('send');act('adopt')
+        act('grant',role='A',budget=4 if case=='single' else 1)
+        act('execute',role='A',op='observe')
+        if case!='single':
+            act('revoke',role='A')
+            if case=='reopen':
+                act('lock');m.guard.stream.close()
+                m=system.Manager(path)
+                m.api(dict(action='open',password=pw))
+            act('grant',role='A',budget=3)
+        act('execute',role='A',op='observe')
+        act('execute',role='A',op='stage')
+        act('grant',role='B',budget=2)
+        act('revoke',role='A')
+        start=snap()
+        assert start['local']==['UNKNOWN','UNKNOWN']
+        joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+        j=item()['joint']
+        report=dict(case=case,start=start,review=j['state'],unknown=j['unknown'],origin=j['provider_origin'],
+                    diagnosis=j.get('diagnosis',{}).get('status'),reason=j['reason'])
+        if j['state']=='REVIEWED':
+            act('transfer',confirm=True,ref=j['id'])
+            for op in ['publish','consume']:act('execute',role='B',op=op)
+            x=item();j=x['joint']
+            report.update(worker=m.lab.name,open=j['switch']['open'],state=j['state'],
+                applied=x['head']==x['applied']==j['publication']['commit']==j['consumption']['commit']==system.head(m.repo,i),
+                attribution=[j[k].get('usedReviewedApproval') for k in ('publication','consumption')])
+        report['before_check']=snap()
+        answers=[]
+        for r in item()['pending']:
+            try:answers.append(act('settle',rid=r['rid'])['message'])
+            except ValueError as err:answers.append(str(err))
+        report['answers']=answers
+        report['after_check']=snap()
+        act('lock');m.guard.stream.close()
+        m=system.Manager(path)
+        m.api(dict(action='open',password=pw))
+        report['reopened']=[r['phase'] for r in item()['pending']]
+        report['saved_state']=item()['joint']['state']
+    finally:m.lock();m.guard.stream.close()
+assert not Path(folder).exists()
+with out.open('x',encoding='utf8') as w:json.dump(report,w,indent=2,ensure_ascii=False)
+print(case,report['review'],report['after_check'],flush=True)

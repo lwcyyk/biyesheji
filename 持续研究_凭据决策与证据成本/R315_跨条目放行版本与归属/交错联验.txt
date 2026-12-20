@@ -1,0 +1,86 @@
+from pathlib import Path
+import sys,tempfile,secrets,json,concurrent.futures,hashlib,base64
+base=Path('凭据管理系统_R153维护版')
+for k,h in json.loads((base/'manifest.json').read_bytes()).items():assert hashlib.sha256((base/k).read_bytes()).hexdigest()==h
+sys.path.insert(0,str((base/'base').resolve()))
+import maintenance as app
+from auth_lifecycle.online_state.protocol import digest,normalized_request
+case=sys.argv[1]
+assert case in ('MRQ','QRM')
+out=Path(__file__).with_name(case+'.json')
+assert not out.exists()
+with tempfile.TemporaryDirectory(prefix='R315-') as tmp:
+    path=Path(tmp)/'vault'
+    pw=secrets.token_urlsafe(32)
+    m=app.Manager(path)
+    try:
+        m.api(dict(action='create',password=pw))
+        def act(i,a,**kw):return m.api(dict(action=a,id=i,version=len(m.data['history']),session=m.session,**kw))
+        ids={}
+        for key in 'XY':
+            i=act(None,'add',name=key,site=key+'.example.test',account='test',kind='令牌')['focus']
+            ids[key]=i
+            act(i,'send');act(i,'adopt')
+            act(i,'grant',role='A',budget=3)
+        lab=m.lab.main
+        trials=dict(X=case,Y=case[::-1])
+        starts=[]
+        for j in range(3):
+            for key,i in ids.items():
+                point=dict(M='before_admit',Q='after_admit',R='after_release')[trials[key][j]]
+                lab.restart_controller(point)
+                old=lab.processes['controller']
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    job=pool.submit(act,i,'execute',role='A',op='observe')
+                    lab.wait_barrier(point)
+                    m.lab.restart_controller()
+                    job.result(timeout=12)
+                assert old.poll() is not None
+                starts.append(m.lab.view()['version'])
+        for i in ids.values():act(i,'revoke',role='A')
+        live=m.lab.view()
+        lab.stop('authority');lab.start('authority')
+        assert live==m.lab.view()
+        per={}
+        labels={}
+        trace=lab.root/'controller/events.jsonl'
+        for key,i in ids.items():
+            entry=m.data['items'][i]
+            token=entry['assign']['A']['token']
+            g=m.runtime[token]
+            grant=next(a for a in live['approvals'] if a['grant_id']==g['grant_id'])
+            obs=[]
+            for j,pending in enumerate(entry['pending']):
+                rid=pending['rid']
+                labels[rid[:9]]=key+str(j+1)
+                r=next((x for x in live['requests'] if x['rid']==rid),None)
+                if r:
+                    assert r['origin']==dict(grant_id=g['grant_id'],task='A'+token,caller='agentA',account=i,audience='local_project',generation='v2')
+                    req=dict(rid=rid,handle=g['handle'],task='A'+token,account=i,audience='local_project',generation='v2',operation='observe',payload=dict(value=2))
+                    assert r['digest']==digest(dict(caller='agentA',request=normalized_request(req)))
+                offset=len(trace.read_bytes().splitlines())
+                msg=act(i,'settle',rid=rid)['message']
+                calls=[[x['operation'],x['status']] for x in map(json.loads,trace.read_bytes().splitlines()[offset:]) if x['event']=='rpc']
+                obs.append(dict(local=pending['phase'],role=pending['role'],op=pending['op'],same_grant=pending['token']==token,
+                    answer=msg,phase=r['phase'] if r else 'ABSENT',release=r['release_version'] if r else None,calls=calls,owed=rid in live['obligations']))
+            per[key]=dict(grant=[grant[k] for k in ('active','limit','spent','reserved')],obs=obs)
+        assert len(labels)==6 and m.lab.view()==live
+        raw=base64.b64decode(act(None,'backup',confirmPassword=pw)['backup'],validate=True)
+        data,_,_=app.unseal(raw,pw)
+        assert data==m.data and raw==m.path.read_bytes()
+        rev={v:k for k,v in ids.items()}
+        hist=[]
+        for e in data['history']:
+            label=labels.get(e['detail'][:9])
+            hist.append([e['action'],rev.get(e['item']),e['actor'],label,e['detail'][9:] if label else None])
+        report=dict(case=case,versions_at_cut=starts,version=live['version'],per=per,history=hist,request_count=len(live['requests']),
+            due=len(live['obligations']),full_equal_after_restart=True,backup_equal=True)
+        act(None,'lock');m.guard.stream.close()
+        m=app.Manager(path)
+        m.api(dict(action='open',password=pw))
+        assert m.data['items']==data['items'] and m.data['history'][:-1]==data['history'] and not m.runtime
+        report['reopened']=True
+    finally:m.lock();m.guard.stream.close()
+assert not Path(tmp).exists()
+with out.open('x',encoding='utf8') as w:json.dump(report,w,indent=2,ensure_ascii=False)
+print(case,starts,report['version'],flush=True)

@@ -1,0 +1,55 @@
+from pathlib import Path
+import tempfile,sys,json
+sys.path.insert(0,'auth-lifecycle/src')
+from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+def run(root,who):
+    lab=Laboratory(root)
+    events=[]
+    try:
+        lab.start_all()
+        user=lab.client()
+        log=root/'authority/database_ops.jsonl'
+        def count():return len(log.read_bytes().splitlines())
+        def call(client,op,body,status):
+            start=count()
+            res=client.call(op,body)
+            events.append([op,res['status'],res.get('reason'),count()-start])
+            assert res['status']==status,events
+            return res
+        old=approval('A','g0')
+        a=call(user,'grant',old,'GRANTED')
+        call(lab.client('agentA'),'call',request_for(a['handle'],'A','g0','oldA'),'RESULT_AVAILABLE')
+        def observe():
+            views={}
+            for identity in ['user','agentA','agentB']:
+                x=call(lab.client(identity),'status',{},'RECOVERED')
+                views[identity]=dict(v=x['version'],grants=sorted([g['caller'],g['generation'],g['active'],g['spent'],g['reserved']] for g in x['approvals']),
+                    rows=sorted([r['rid'],r['origin']['caller'],r['origin']['generation'],r['phase']] for r in x['requests']),due=sorted(x['obligations']))
+            assert len({v['v'] for v in views.values()})==1
+            for actor in ['agentA','agentB']:
+                assert views[actor]['grants']==[g for g in views['user']['grants'] if g[0]==actor]
+                assert views[actor]['rows']==[r for r in views['user']['rows'] if r[1]==actor]
+            return views
+        first=observe()
+        call(user,'revoke',dict(revoke_op='stopA',grant_id=a['grant_id']),'LOCAL_REVOKE_COMMITTED')
+        revoked=observe()
+        again=call(user,'grant',old,'GRANTED')
+        assert again['grant_id']==a['grant_id']
+        repeated=observe()
+        assert repeated['user']['grants']==[['agentA','g0',False,1,0]]
+        assert call(user,'grant',dict(old,approval_op='different'),'CONFLICT')['reason']=='GENERATION_ALREADY_EXISTS'
+        gen='g1' if who=='A' else 'g0'
+        fresh=dict(approval('A',gen),caller='agent'+who,approval_op='nextApproval',material='synthetic_initial_next_'+who)
+        b=call(user,'grant',fresh,'GRANTED')
+        assert a['grant_id']!=b['grant_id']
+        call(lab.client('agent'+who),'call',request_for(b['handle'],'A',gen,'newTask'),'RESULT_AVAILABLE')
+        final=observe()
+        assert final['user']['rows']==[['newTask','agent'+who,gen,'RESULT_AVAILABLE'],['oldA','agentA','g0','QUARANTINED']]
+        for v in [revoked,repeated,final]:
+            assert v['user']['due']==v['agentA']['due']==['oldA'] and v['agentB']['due']==[]
+        return dict(events=events,first=first,revoked=revoked,repeated=repeated,final=final)
+    finally:lab.close()
+with tempfile.TemporaryDirectory(prefix='R287-') as folder:
+    data={name:run(Path(folder)/name,name) for name in 'AB'}
+assert not Path(folder).exists()
+print(json.dumps(data,indent=2))

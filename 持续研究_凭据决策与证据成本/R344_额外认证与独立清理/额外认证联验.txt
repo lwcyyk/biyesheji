@@ -1,0 +1,65 @@
+from pathlib import Path
+import copy,inspect,json,sys
+from unittest.mock import patch
+d=Path(__file__).parent
+b=Path('全生命周期密码与凭据管理系统_业务验收版').resolve()
+sys.path.insert(0,str(b))
+import sc_scenario as sc,sc_identity as identity
+tag=sys.argv[1]
+assert tag in ('original','extra')
+dest=d/(tag+'.json')
+assert not dest.exists()
+service=identity.local_request
+traffic=[];points=[]
+def observe(url,*args,**kw):
+    result=service(url,*args,**kw)
+    for name in ('/revoke','/introspect','/token'):
+        if url.endswith(name):traffic.append([name,result.status_code])
+    return result
+def added(r,h,login):
+    child=copy.copy(r)
+    child.sessions={}
+    off=len(traffic)
+    child.oidc('publisher',h,login)
+    points.append(dict(label='additional_auth',calls=traffic[off:],same_subject=child.sub==r.sub))
+    return child
+def states(label,r,extra,lab):
+    off=len(traffic)
+    status={}
+    sids=[]
+    for key,obj,role in [('original',r,'publisher'),('extra',extra,'publisher'),('B',r,'reader')]:
+        at,rt=obj.sessions[role]
+        info=obj.inspect(role,at)
+        status[key]=[info.get('active'),obj.inspect(role,rt).get('active')]
+        if info.get('active'):
+            assert info['client_id']==role and info['sub']==r.sub and info['iss']==r.issuer
+            assert 'updates.read' in info['scope'].split() and info.get('sid')
+            sids.append(info['sid'])
+    v=lab.view()
+    points.append(dict(label=label,active=status,active_sessions=len(set(sids)),measures=traffic[off:],
+        version=v['version'],due=sorted(v['obligations']),grants=sorted([g['task'],g['active'],g['spent'],g['limit']] for g in v['approvals'])))
+def stop_pair(r,extra,lab):
+    states('before',r,extra,lab)
+    order=[('original',r),('extra',extra)]
+    if tag=='extra':order.reverse()
+    for j,(key,obj) in enumerate(order):
+        start=len(traffic)
+        facts=obj.retire('publisher')
+        points.append(dict(label='stop_'+key,calls=traffic[start:],facts=facts))
+        if key=='original':answer=facts
+        states('middle' if j==0 else 'after',r,extra,lab)
+    return answer
+src=inspect.getsource(sc.run)
+a="            mark('受控诊断"
+assert src.count(a)==1 and src.count("facts=r.retire('publisher')")==1
+src=src.replace(a,"            extra=added(r,h,current(login))\n"+a).replace("facts=r.retire('publisher')","facts=stop_pair(r,extra,lab)")
+env=dict(vars(sc),added=added,stop_pair=stop_pair)
+exec(compile(src,'R344-local','exec'),env)
+with patch.object(identity,'local_request',observe):
+    z=env['run'](list(sc.APPROVALS),lambda msg:print(msg,flush=True),test_order=['publisher','reader'])
+a=dict(first=tag,points=points,checks=z['checks'],status=z['status'],cleaned=z.get('cleaned'),error=z.get('error'),failed_at=z.get('failed_at'))
+if z['status']=='PASS':
+    a.update(issuer=z['issuer']['type'],selected=z['planning']['branch']['selected'],p0=z['pscd']['mode'],
+        observed={k:z['observed'][k] for k in ('A_old_access_http','B_update_http','notes','closure_scope')})
+with dest.open('x',encoding='utf8') as w:json.dump(a,w,ensure_ascii=False,indent=2)
+print(tag,a['status'],len(a['checks']),a['error'],flush=True)

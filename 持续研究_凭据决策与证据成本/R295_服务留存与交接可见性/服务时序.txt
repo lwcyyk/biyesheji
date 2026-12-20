@@ -1,0 +1,83 @@
+        act('grant',role='A',budget=4)
+        lab=m.lab.main
+        lab.restart_controller('after_release')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            fut=pool.submit(act,'execute',role='A',op='observe')
+            flag=lab.wait_barrier('after_release')
+            fut.result(timeout=12)
+        rid=item()['pending'][0]['rid']
+        act('execute',role='A',op='stage')
+        act('grant',role='B',budget=2)
+        act('revoke',role='A')
+        report=dict(case=case,reviews=[],rejected=None)
+        def review():
+            start=time.perf_counter()
+            joint.verification_job(m,body('jointCheck',mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+            j=item()['joint']
+            report['reviews'].append([j['state'],j['unknown'],j['provider_origin'],j.get('diagnosis',{}).get('status'),round(time.perf_counter()-start,3)])
+            assert j['state']=='REVIEWED'
+            return j['id']
+        def logs(f):
+            return list(map(json.loads,f.read_bytes().splitlines())) if f.exists() else []
+        def effects():
+            return [q for q in logs(lab.root/'provider'/'truth.jsonl') if q['rid']==rid]
+        def snapshot():
+            v=m.lab.view()
+            x=m.data['items'][i]
+            return dict(authority=v,manager=copy.deepcopy(m.state()),context=joint.context(m,x,v),vault=joint.vault_readback(m),
+                agentA=m.lab.client('agentA').call('status',{}),agentB=m.lab.client('agentB').call('status',{}))
+        def record(v):
+            x=v['manager']['items'][0]
+            a=v['authority']
+            r=next(row for row in a['requests'] if row['rid']==rid)
+            hits=effects()
+            assert all(all(e[k]==r[k] for k in ('rid','digest','origin','attempt_id','release_version')) for e in hits)
+            return dict(revision=v['manager']['version'],version=a['version'],phase=r['phase'],effects=len(hits),
+                current=x['jointCurrent'],scope=joint.digest(v['context'])==x['joint']['scope'],pending=x['pending'][0]['phase'],
+                owed=rid in a['obligations'],release=r['release_version'])
+        ticket=review()
+        before=snapshot()
+        report['before']=record(before)
+        f=lab.root/'controller'/'events.jsonl'
+        offset=len(logs(f))
+        if case!='paused':
+            fixture=lab.client('fixture','provider')
+            if case=='held':assert fixture.call('hold',{'enabled':True})['status']=='CONFIGURED'
+            try:
+                flag.with_suffix('.release').touch()
+                expected='PENDING' if case=='held' else 'QUARANTINED'
+                deadline=time.monotonic()+8
+                while not any(r.get('status')==expected and r['event']=='rpc' for r in logs(f)[offset:]):
+                    assert time.monotonic()<deadline
+                    time.sleep(.02)
+            finally:
+                if case=='held':assert fixture.call('hold',{'enabled':False})['status']=='CONFIGURED'
+        report['original_rpc']=[[q['operation'],q['status']] for q in logs(f)[offset:] if q['event']=='rpc']
+        after=snapshot()
+        report['after']=record(after)
+        report['equal']={k:before[k]==after[k] for k in before}
+        try:act('transfer',confirm=True,ref=ticket)
+        except ValueError as err:
+            report['rejected']=str(err)
+            assert m.lab.name=='E1'
+            new=review()
+            assert new!=ticket
+            act('transfer',confirm=True,ref=new)
+        assert m.lab.name=='E2' and lab.processes['controller'].poll() is not None
+        dest=m.lab.active.root/'controller'/'events.jsonl'
+        k=len(logs(dest))
+        report['switch']=item()['joint']['switch']['version']
+        report['answer']=act('settle',rid=rid)['message']
+        report['lookup_rpc']=[[q['operation'],q['status']] for q in logs(dest)[k:] if q['event']=='rpc']
+        for op in ('publish','consume'):act('execute',role='B',op=op)
+        x=item();j=x['joint']
+        report.update(final=snap(),state=j['state'],effects_end=len(effects()),
+            applied=x['head']==x['applied']==j['publication']['commit']==j['consumption']['commit']==system.head(m.repo,i),
+            attribution=[j[k]['usedReviewedApproval'] for k in ('publication','consumption')])
+        saved=m.data['items'][i]
+        act('lock');m.guard.stream.close()
+        m=system.Manager(path)
+        m.api(dict(action='open',password=pw))
+        report['same_saved_item']=saved==m.data['items'][i]
+        report['saved']=item()['pending'][0]['phase']
+        report['present']=item()['pending'][0]['present']

@@ -1,0 +1,92 @@
+from pathlib import Path
+import sys,hashlib,json,secrets,copy,tempfile,threading,time,concurrent.futures
+base=Path('凭据管理系统_R153维护版')
+for k,h in json.loads((base/'manifest.json').read_bytes()).items():
+    assert hashlib.sha256((base/k).read_bytes()).hexdigest()==h
+sys.path.insert(0,str((base/'base').resolve()))
+import maintenance as app,joint
+case=sys.argv[1]
+assert case in ('batch','split','defer')
+out=Path(__file__).with_name(case+'.json')
+assert not out.exists()
+report=dict(case=case,reviews=[],checks=[],rejections=[])
+with tempfile.TemporaryDirectory(prefix='R299-') as tmp:
+    path=Path(tmp)/'local'
+    m=app.Manager(path)
+    pw=secrets.token_urlsafe(32)
+    try:
+        m.api(dict(action='create',password=pw))
+        def body(i,action,**kw):
+            return dict(id=i,action=action,session=m.session,version=len(m.data['history']),**kw)
+        def act(i,action,**kw):return m.api(body(i,action,**kw))
+        def entry(i):return next(z for z in m.state()['items'] if z['id']==i)
+        def add(name):
+            i=act(None,'add',name=name,site=name+'.example.test',account='sample',kind='令牌')['focus']
+            act(i,'send');act(i,'adopt')
+            return i
+        x,y=add('X'),add('Y')
+        act(x,'grant',role='A',budget=2)
+        lab=m.lab.main
+        lab.restart_controller('after_release')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            fut=pool.submit(act,x,'execute',role='A',op='observe')
+            lab.wait_barrier('after_release')
+            m.lab.restart_controller()
+            fut.result(timeout=12)
+        act(x,'execute',role='A',op='observe')
+        act(x,'revoke',role='A');act(x,'archive')
+        ids=[r['rid'] for r in entry(x)['pending']]
+        assert len(ids)==2 and entry(x)['archived']
+        act(y,'grant',role='A',budget=1)
+        act(y,'execute',role='A',op='stage')
+        act(y,'grant',role='B',budget=2)
+        act(y,'revoke',role='A')
+        def review():
+            t=time.perf_counter()
+            joint.verification_job(m,body(y,'jointCheck',profile='P0',mode='separate'),threading.RLock(),m.expire_roles,app.head)
+            j=entry(y)['joint']
+            report['reviews'].append([j['revision'],j['state'],j['unknown'],j.get('diagnosis',{}).get('status'),j['provider_origin'],round(time.perf_counter()-t,3)])
+            assert j['state']=='REVIEWED' and entry(y)['jointCurrent']
+            return j['id']
+        def snap():
+            v=m.lab.view()
+            a=copy.deepcopy(m.data['items'][y])
+            return dict(y=a,live=v,context=joint.context(m,a,v),vault=joint.vault_readback(m),revision=len(m.data['history']),
+                current=entry(y)['jointCurrent'],version=v['version'],worker=m.lab.name)
+        def settle(k):
+            first=snap()
+            msg=act(x,'settle',rid=ids[k])['message']
+            second=snap()
+            report['checks'].append(dict(index=k,result=msg,equal={n:first[n]==second[n] for n in ['y','live','context','vault']},
+                steps={n:[first[n],second[n]] for n in ['revision','version','current','worker']}))
+        ticket=review()
+        for group in {'split':[[0],[1]],'batch':[[0,1]],'defer':[]}[case]:
+            for k in group:settle(k)
+            try:act(y,'transfer',confirm=True,ref=ticket)
+            except ValueError as e:report['rejections'].append(str(e))
+            else:raise AssertionError('unexpected transfer')
+            assert m.lab.name=='E1'
+            ticket=review()
+        act(y,'transfer',confirm=True,ref=ticket)
+        assert m.lab.name=='E2'
+        if case=='defer':
+            for k in [0,1]:settle(k)
+        for op in ('publish','consume'):act(y,'execute',role='B',op=op)
+        z=entry(y);j=z['joint']
+        live=m.lab.view()
+        rows={r['rid']:r for r in live['requests']}
+        hits=[json.loads(t) for t in (lab.root/'provider/truth.jsonl').read_bytes().splitlines()]
+        assert all(all(rows[h['rid']][k]==h[k] for k in ('rid','digest','origin','attempt_id','release_version')) for h in hits)
+        report.update(archived=entry(x)['archived'],effects=[sum(h['rid']==rid for h in hits) for rid in ids],
+            phases=[rows[rid]['phase'] for rid in ids],due=len(live['obligations']),version=live['version'],switch=j['switch']['version'],
+            status=j['state'],worker=m.lab.name,spent=z['assign']['B']['spent'],attribution=[j[k]['usedReviewedApproval'] for k in ('publication','consumption')],
+            same_commit=z['applied']==z['head']==app.head(m.repo,y)==j['publication']['commit']==j['consumption']['commit'])
+        saved=m.data['items']
+        act(y,'lock');m.guard.stream.close()
+        m=app.Manager(path)
+        m.api(dict(action='open',password=pw))
+        report.update(same_items=saved==m.data['items'],pending=[[r['phase'],r['present']] for r in entry(x)['pending']])
+    finally:m.lock();m.guard.stream.close()
+assert not Path(tmp).exists()
+with out.open('x',encoding='utf8') as w:json.dump(report,w,indent=2,ensure_ascii=False)
+print(case,report['reviews'],report['pending'],flush=True)
