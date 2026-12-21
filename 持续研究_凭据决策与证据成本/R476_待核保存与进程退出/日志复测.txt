@@ -1,0 +1,95 @@
+from pathlib import Path
+import secrets,sys,os,json,hashlib,subprocess,tempfile,sqlite3
+from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+d=Path(__file__).resolve().parent
+base=Path('凭据管理系统_R455维护版/base').resolve()
+def source(i,name):
+ f=next(d.parent.glob(f'R{i}_*'))/name
+ assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((f.parent/'核对清单.json').read_bytes())[name]
+ return f
+if len(sys.argv)>3:
+ gate,when,tmp=sys.argv[1:]
+ pw=sys.stdin.readline().strip()
+ s=source(226,'三项原入口角色复核.txt').read_text('utf-8-sig').split('            if k==1:')[0]
+ s=s.replace('凭据管理系统_R153维护版','凭据管理系统_R455维护版').replace('range(3):','range(1):').replace("with tempfile.TemporaryDirectory(prefix='r226-role-views-') as tmp:",'if True:').replace('password=secrets.token_urlsafe(24)','password=pw')
+ exec(s+"""
+        active=m.lab.active
+        active.restart_controller(gate)
+        old=active.processes['controller']
+        baseline=m.path.read_bytes()
+        lab=m.lab.main
+        db=lab.root/'authority/authority.db'
+        def events():
+            with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as conn:
+                return list(conn.execute('SELECT version,operation,projection FROM authority_events ORDER BY version'))
+        initial=events()
+        assert len(initial)==9
+        log=active.runner_log.path
+        def readlog():return log.read_bytes().splitlines() if log.exists() else []
+        prior=readlog()
+        orig=m.save
+        def stop_at_save():
+            x=m.data['items'][i]
+            q,=x['pending']
+            assert q['phase']=='UNKNOWN' and q['op']=='consume'
+            assert old.poll() is not None
+            if when=='post':orig()
+            assert (m.path.read_bytes()==baseline)==(when=='pre')
+            m.lab.close()
+            assert all(child.poll() is not None for unit in [lab,active] for child in unit.processes.values())
+            rows=events()
+            assert rows[:9]==initial
+            if gate=='before_admit':assert rows==initial
+            extra=[json.loads(x) for x in readlog()[len(prior):]]
+            assert all(q['rid'] not in json.dumps(row) for row in extra)
+            summary=[[row['operation'],row['status'],sorted(row)] for row in extra]
+            print(json.dumps(dict(extra=summary,db=str(db),rid=q['rid'],grant=m.runtime[q['token']]['grant_id'],baseline=hashlib.sha256(baseline).hexdigest(),equal=rows==initial)),flush=True)
+            os._exit(47)
+        m.save=stop_at_save
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job=pool.submit(act,'execute',i,role='B',op='consume')
+            active.wait_barrier(gate)
+            assert readlog()==prior and events()==initial and m.path.read_bytes()==baseline
+            active.stop('controller')
+            job.result(timeout=20)
+    finally:m.lock();m.guard.stream.close()
+""")
+ raise AssertionError()
+gate,when=sys.argv[1:]
+assert gate in ('before_admit','after_admit','after_release') and when in ('pre','post')
+assert (gate,when)==('before_admit','pre')
+out=d/'日志结果.json'
+assert not out.exists()
+with tempfile.TemporaryDirectory(prefix='r476-') as tmp:
+ root=Path(tmp)
+ pw=secrets.token_urlsafe(24)
+ cp=subprocess.run([sys.executable,'-B','-X','utf8',str(Path(__file__).resolve()),gate,when,tmp],input=(pw+'\n').encode(),env=dict(os.environ,TMP=tmp,TEMP=tmp),capture_output=True)
+ if cp.returncode!=47:raise RuntimeError(cp.returncode,cp.stderr.decode(errors='replace')[-450:])
+ truth=json.loads(cp.stdout.splitlines()[-1])
+ db=Path(truth['db']).resolve()
+ assert db.is_relative_to(root) and db.is_file()
+ with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as conn:
+  rows=[(v,o,json.loads(p)) for v,o,p in conn.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+ assert [v for v,o,e in rows]==list(range(1,len(rows)+1))
+ state=rows[-1][2]['state']
+ app=root/'app'
+ same=hashlib.sha256((app/'vault.bin').read_bytes()).hexdigest()==truth['baseline']
+ sys.path.insert(0,str(base))
+ import maintenance as system
+ m=system.Manager(app)
+ try:
+  m.api(dict(action='open',password=pw))
+  assert not m.lab and not m.runtime
+  i,x=next(iter(m.data['items'].items()))
+  assert x['head']==system.head(m.repo,i) and x['applied']==system.git(m.repo,'rev-parse',x['head']+'^')
+  g,=[a for a in state['approvals'] if a['caller']=='agentB' and a['account']==i and a['task']=='B'+x['assign']['B']['token']]
+  assert g['grant_id']==truth['grant']
+  reqs=[q for q in state['requests'] if q['origin']['grant_id']==g['grant_id'] and q['release_version']!=8]
+  assert all(q['rid']==truth['rid'] for q in reqs)
+  assert all(q['rid']==truth['rid'] for q in x['pending'])
+  result=dict(extra=truth['extra'],exit=cp.returncode,unchanged=same,events_unchanged=truth['equal'],version=len(rows),pending=len(x['pending']),history=sum(e['action']=='控制器 · 采用' for e in m.data['history']),local_spent=x['assign']['B']['spent'],spent=g['spent'],reserved=g['reserved'],phase=[q['phase'] for q in reqs],pub=x['pub'],joint=x['joint']['state'],obligations=len(state['obligations']))
+ finally:m.lock();m.guard.stream.close()
+assert not root.exists()
+with out.open('x') as f:json.dump(result,f,indent=2)
+print(gate,when,result)

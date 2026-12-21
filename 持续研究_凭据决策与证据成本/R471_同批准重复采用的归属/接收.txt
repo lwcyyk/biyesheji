@@ -1,0 +1,112 @@
+import gzip,joint
+raw=gzip.decompress(base64.b64decode(data['compressed']))
+with tempfile.TemporaryDirectory(prefix='r458-') as tmp:
+ root=Path(tmp)
+ cert=root/'test.pem'
+ cert.write_text(data['cert'],encoding='ascii')
+ doc=root/'records'
+ doc.write_bytes(raw)
+ cp=subprocess.run(['openssl','cms','-verify','-binary','-inform','DER','-nointern','-certfile',str(cert),'-CAfile',str(cert),'-purpose','any','-content',str(doc)],input=base64.b64decode(data['signature']),capture_output=True,timeout=10)
+ assert cp.returncode==0 and cp.stdout==raw
+ rows=json.loads(raw)
+ versions=[r[0] for r in rows]
+ assert versions==sorted(set(versions))
+ events={v:(op,e) for v,op,e in rows}
+ receive(root,'complete')
+ (root/'vault.bin').write_bytes(base64.b64decode(data['snapshot']))
+ m=system.Manager(root)
+ try:
+  m.api(dict(action='open',password=data['pw']))
+  assert not m.runtime and not m.lab
+  i,x=next(iter(m.data['items'].items()))
+  j=x['joint']
+  assert x['archived'] and j['state']=='READ_CONFIRMED' and all(j[k]['usedReviewedApproval'] for k in ['publication','consumption'])
+  assert x['applied']==x['head']==j['publication']['commit']==j['consumption']['commit']==system.head(m.repo,i)
+  assert json.loads(system.git(m.repo,'show',x['head']+':reference.json'))==dict(item=i,version=2,write=x['assign']['B']['write'])
+  last=rows[-1][2]['state']
+  grants=[g for g in last['approvals'] if g['account']==i and g['caller']=='agentB' and g['generation']=='v2' and g['audience']=='local_project']
+  assert len(grants)==1 and not x['pending']
+  phases=[]
+  cancel=False
+  pairs=[]
+  retained=[]
+  for p in x['pending']:
+   g,=[g for g in grants if g['task']=='B'+p['token']]
+   assert not g['active'] and g['reserved']==0
+   match=[q for q in last['requests'] if q['rid']==p['rid']]
+   if not match:
+    assert g['spent']==0 and not any(q['origin']['grant_id']==g['grant_id'] for q in last['requests'])
+    phases.append('ABSENT')
+    continue
+   q,=match
+   assert all(q['origin'][k]==g[k] for k in ['grant_id','task','account','caller','audience','generation'])
+   phases.append(q['phase'])
+   if q['phase']=='CANCELLED':
+    transitions=[]
+    assert q['attempt_id'] is None and q['release_version'] is None
+    for v,(op,e) in events.items():
+     if op!='revoke' or e['result'].get('grant_id')!=g['grant_id'] or v-1 not in events:continue
+     one,=[t for t in events[v-1][1]['state']['requests'] if t['rid']==q['rid']]
+     two,=[t for t in e['state']['requests'] if t['rid']==q['rid']]
+     assert two==q
+     if one==two:
+      assert e['result']['status']=='LOCAL_REVOKE_COMMITTED'
+      retained.append(v)
+      continue
+     assert one==dict(two,phase='QUEUED')
+     transitions.append(v)
+     assert e['result']['status']=='LOCAL_REVOKE_COMMITTED'
+     cancel=True
+    assert len(transitions)<=1
+    pairs.append(transitions)
+    if versions==list(range(1,versions[-1]+1)):
+     assert len(transitions)==1
+     for k in range(transitions[0],versions[-1]+1):
+      assert [t for t in events[k][1]['state']['requests'] if t['rid']==q['rid']]==[q]
+  audit=[]
+  prior=set()
+  for v,(op,e) in events.items():
+   st=e['state']
+   req={q['rid']:q for q in st['requests']}
+   ob=set(st['obligations'])
+   assert len(ob)==len(st['obligations']) and prior<=ob
+   prior=set()
+   for g in st['approvals']:
+    group={k for k,q in req.items() if q['origin']['grant_id']==g['grant_id']}
+    released={k for k in group if req[k]['release_version'] is not None}
+    assert len(released)==g['spent']
+    if not g['active']:
+     assert (ob & group)==released
+     prior.update(released)
+   if v in (6,9,12,15,16):
+    local={p['rid'] for p in x['pending']}
+    audit.append(dict(version=v,ob=len(ob),local_overlap=len(ob & local),outside=len(ob-local),roles=sorted(req[k]['origin']['caller'] for k in ob),unknown=sum(q['phase']=='DISPATCHED_UNKNOWN' for q in req.values()),inactive=len(prior)))
+  g,=grants
+  assert not g['active'] and g['spent']==g['limit']==3
+  reqs=sorted([q for q in last['requests'] if q['origin']['grant_id']==g['grant_id']],key=lambda q:q['release_version'])
+  assert [q['release_version'] for q in reqs]==[8,11,14]
+  assert all(q['phase']=='QUARANTINED' and q['origin']['task']==g['task'] for q in reqs)
+  h=[e for e in m.data['history'] if e['item']==i]
+  rows=[k for k,e in enumerate(h) if e['action']=='控制器 · 采用']
+  assert len(rows)==2
+  calls=[]
+  for k,q in zip(rows,reqs[1:]):
+   tag=h[k]['detail'].split(' · ')[0]
+   assert [t for t in last['requests'] if t['rid'].startswith(tag)]==[q]
+   assert h[k]['detail'].endswith('RESULT_AVAILABLE')
+   e=h[k+1]
+   ok=e['action']=='本机测试应用已读取'
+   if ok:assert x['head'][:10] in e['detail']
+   else:assert e['action']=='本地操作需核查' and tag in e['detail']
+   calls.append([q['release_version'],ok])
+  assert sum(ok for _,ok in calls)==1
+  cut=j['switch']['version']
+  handoff=False
+  if cut in events:
+   proj=events[cut][1]['state']
+   assert events[cut][0]=='grant'
+   read=dict(proj,approvals=sorted(proj['approvals'],key=lambda g:g['grant_id']),status='RECOVERED',version=cut)
+   handoff=joint.digest(read)==j['switch']['before']==j['switch']['after']
+   assert handoff
+  print(json.dumps(dict(calls=calls,receipt_keys=sorted(j["consumption"]),audit=audit,local=[p["phase"] for p in x["pending"]],pairs=pairs,retained=retained,versions=versions,phases=phases,adopted=2,handoff=handoff,cancel_pair=cancel,continuous=versions==list(range(1,versions[-1]+1)),uid=os.getuid(),cms=True,bytes=len(raw))))
+ finally:m.lock();m.guard.stream.close()

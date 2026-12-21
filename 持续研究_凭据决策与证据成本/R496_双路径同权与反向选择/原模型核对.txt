@@ -1,0 +1,58 @@
+from pathlib import Path
+import sys,json,hashlib,itertools,zipfile,collections
+d=Path(__file__).resolve().parent
+p=Path('auth-lifecycle').resolve()
+base=p/'results/experiments/pilot02'
+sys.path.insert(0,str(p/'src'))
+from auth_lifecycle.b import engine,checker,reference,model,_kernel as k
+def read(f):return json.loads(f.read_bytes())
+h=lambda x:hashlib.sha256(x).hexdigest()
+hashes=read(base/'source_hashes.json')
+with zipfile.ZipFile(base/'source_bundle.zip') as archive:
+ for f in hashes:
+  if f.startswith('src/auth_lifecycle/b/') or f=='src/auth_lifecycle/experiment/planning.py':
+   assert h((p/f).read_bytes())==hashes[f]
+ f='scripts/l1_pilot.py'
+ b=archive.read(f)
+ assert h(b)==hashes[f]
+ assert b'for grant in sorted(grants)' in b and b'unsupported multi-support L1 binding' in b
+ print('archived pilot verified; working script matches:',h((p/f).read_bytes())==hashes[f])
+runs=[json.loads(z) for z in (base/'runs.jsonl').read_bytes().splitlines()]
+out={}; counts=collections.Counter()
+for a in runs:
+ meta=a['metadata']
+ if (meta['hypothesis'],meta['fault'],meta['goal'])!=('H-B','none','remote_or_mixed'):continue
+ events=[json.loads(z) for z in (base/a['event_file']).read_bytes().splitlines()]
+ assert all(z['run_id']==meta['run_id'] for z in events)
+ v,=[z['payload']['model_digest'] for z in events if z['event']=='plan_result']
+ spec=read(base/'models'/(v+'.json'))
+ assert h(json.dumps(spec,sort_keys=True,separators=(',',':')).encode())==v
+ counts[(v[:8],a['metrics']['status'])]+=1
+ if v not in out:
+  m=model.prepare(spec)
+  rows=[]
+  for pattern in itertools.product(['own','shared'],repeat=4):
+   cfg=[f't{i}_{x}' for i,x in enumerate(pattern)]
+   w=model.Work(1000000)
+   candidate=engine.deliver(m,cfg,w)
+   refs,start,setup,metrics=k.configuration(m,cfg)
+   path=None if refs else reference.plan(m,cfg,m['scenarios']['stop'],start,w)
+   assert (path is not None)==(candidate is not None)
+   if path is None:continue
+   tested=checker.check_delivery(m,candidate)
+   assert tested['verdict']=='ACCEPTED'
+   assert checker.check_delivery(m,dict(configuration=cfg,setup=setup,plans={'stop':path}))['verdict']=='ACCEPTED'
+   rows.append(dict(pattern=''.join(x[0] for x in pattern),G=tested['metrics']['G'],Q=tested['metrics']['worst_lifecycle_requests'],order=sorted(engine.resources(m,cfg)[0]),stop=path))
+  out[v]=dict(provider=meta['implementation'],family=meta['family_id'],rows=rows,observed=[])
+  print(meta['implementation'],meta['family_id'],len(rows),[(z['pattern'],z['G'],z['Q']) for z in rows])
+ if a['metrics']['status']=='COMPLETED':
+  cfg=a['proposal']['configuration']
+  pattern=''.join(x[3] for x in cfg)
+  entry,=[z for z in out[v]['rows'] if z['pattern']==pattern]
+  acts=[z['payload']['action'] for z in events if z['event']=='bound_action']
+  assert [t.split(':')[1] for t in acts if t.startswith('configure:')]==entry['order']
+  assert a['metrics']['initial_access']==[True]*4 and a['metrics']['stop_access']==[False]*2 and a['metrics']['keep_access']==[True]*2
+  assert a['metrics']['G']==min(z['G'] for z in out[v]['rows'])
+  out[v]['observed'].append([meta['run_id'],pattern,a['metrics']['Q_total']])
+print(counts)
+with (d/'逐模型结果.json').open('x') as fp:json.dump(out,fp,indent=2)

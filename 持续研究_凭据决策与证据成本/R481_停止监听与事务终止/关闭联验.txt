@@ -1,0 +1,87 @@
+from pathlib import Path
+import sys,inspect,textwrap,json,hashlib,threading
+d=Path(__file__).resolve().parent
+mode=sys.argv[1]
+assert mode in ('commit','rollback')
+prior=next(d.parent.glob('R478_*/原业务观测.txt'))
+assert hashlib.sha256(prior.read_bytes()).hexdigest()==json.loads((prior.parent/'核对清单.json').read_bytes())[prior.name]
+exec(prior.read_text('utf-8-sig').split('src=inspect.getsource(sc.run)')[0].replace("dest=d/'业务结果.json'","dest=d/(mode+'.json')"))
+import sc_services
+site=inspect.getsource(sc_services.Resources.site)
+anchor='                    return self.reply(201 if x else 200,'
+assert site.count(anchor)==1
+hits=[];handlers=[];audit={}
+ready,release,ended=[threading.Event() for _ in range(3)]
+site=site.replace(anchor,"""                        assert x==1 and con.in_transaction
+                        handlers.append(threading.current_thread())
+                        hits.append(rid)
+                        ready.set()
+                        if not release.wait(50):raise TimeoutError()
+                        if mode=='rollback':con.rollback()
+                    ended.set()
+                    self.close_connection=True
+                    return
+"""+anchor)
+ctx=dict(vars(sc_services),hits=hits,handlers=handlers,audit=audit,ready=ready,release=release,ended=ended,mode=mode)
+exec(textwrap.dedent(site),ctx)
+sc_services.Resources.site=ctx['site']
+reader="""import sqlite3,sys
+from pathlib import Path
+k=Path(sys.argv[2]).read_text('ascii')
+con=sqlite3.connect(sys.argv[1],uri=True)
+print(con.execute('SELECT count(*) FROM notes WHERE rid=?',(k,)).fetchone()[0])
+con.close()"""
+reads=[]
+def observe(h,key):
+ reads.append(int(subprocess.check_output([sys.executable,'-I','-B','-c',reader,h.db.as_uri()+'?mode=ro',str(key)],timeout=7)))
+src=inspect.getsource(sc.run)
+src=src.replace("            written=h.call(", """            key=root/'trial-note-id'
+            with key.open('x',encoding='ascii') as fp:
+                fp.write(rid)
+                fp.flush()
+                os.fsync(fp.fileno())
+            checkpoint('pre',lab,h,m,rid,summary)
+            written=h.call(""")
+src=src.replace("            if h and not audit:h.close()", """            if ready.is_set():
+                try:
+                    assert hits==[rid] and out['status']=='INCOMPLETE'
+                    handler,=handlers
+                    assert handler.is_alive() and handler.daemon
+                    observe(h,key)
+                    checkpoint('timeout',lab,h,m,rid,summary)
+                    old=lab.active.processes['controller']
+                    ack=owner.call('revoke',dict(grant_id=grants['A']['grant_id'],revoke_op='stop_sc_A'))
+                    assert ack['status']=='LOCAL_REVOKE_COMMITTED'
+                    v=lab.view()
+                    sw=lab.switch(v)
+                    assert sw['matched'] and lab.name=='E2' and old.poll() is not None and v==lab.view()
+                    assert not next(g for g in v['approvals'] if g['caller']=='agentA')['active']
+                    observe(h,key)
+                    checkpoint('switch',lab,h,m,rid,summary)
+                    h.close()
+                    assert len(h.servers)==2 and all(s.socket.fileno()==-1 for s in h.servers)
+                    assert handler.is_alive() and not ended.is_set()
+                    observe(h,key)
+                    checkpoint('closed',lab,h,m,rid,summary)
+                    assert handler.is_alive() and not ended.is_set()
+                    audit.update(old_exited=True,matched=sw['matched'],generation=sw['generation'],open=sw['open'],cut=ack['commit_version'],listeners_closed=len(h.servers),handler_live=True,daemon=handler.daemon)
+                finally:release.set()
+                assert ended.wait(10)
+                handler.join(10)
+                assert not handler.is_alive()
+                audit.update(joined=True,unchanged=v==lab.view())
+                assert snap[2]==snap[3]
+                observe(h,key)
+                checkpoint('settled',lab,h,m,rid,summary)
+                replies.append(sum(e['route']=='/notes/NB-7' for e in h.events))
+            if h and not audit:h.close()""")
+replies=[]
+env=dict(vars(sc),snap=snap,checkpoint=checkpoint,hits=hits,handlers=handlers,audit=audit,ready=ready,release=release,ended=ended,observe=observe,replies=replies)
+exec(compile(src,'R480-sc','exec'),env)
+z=env['run'](list(sc.APPROVALS),lambda x:print(x,flush=True),test_order=['publisher','reader'])
+assert z['cleaned'] and paths and all(not p.exists() for p in paths),(z.get('error'),z.get('failed_at'))
+assert len(marks)==5 and len(hits)==1 and z['status']=='INCOMPLETE',z.get('error')
+assert snap[2]==snap[3]==snap[4]
+o=dict(audit=audit,marks=marks,checks=z['checks'],status=z['status'],error=z['error'],stage=z['failed_at'],hits=len(hits),note_replies=replies,cleaned=True,diag='pscd' in z,reads=reads)
+with dest.open('x') as f:json.dump(o,f,indent=2)
+print(mode,o['error'],reads,flush=True)

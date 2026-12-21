@@ -1,0 +1,56 @@
+from pathlib import Path
+import itertools,json,sys,hashlib,copy
+d=Path(__file__).resolve().parent
+p=Path('auth-lifecycle').resolve()
+base=p/'results/experiments/pilot02'
+sys.path.insert(0,str(p/'src'))
+from auth_lifecycle.b import model,checker,_kernel as k
+def read(f):return json.loads(f.read_bytes())
+old=next(d.parent.glob('R497_*/场景复核.json'))
+assert hashlib.sha256(old.read_bytes()).hexdigest()==read(old.parent/'核对清单.json')[old.name]
+for f,h in read(base/'source_hashes.json').items():
+ if f.startswith('src/auth_lifecycle/b/'):assert hashlib.sha256((p/f).read_bytes()).hexdigest()==h
+out={}
+for key,rows in read(old)['models'].items():
+ if not next(iter(rows.values())):continue
+ spec=read(base/'models'/(key+'.json'))
+ assert hashlib.sha256(json.dumps(spec,sort_keys=True,separators=(',',':')).encode()).hexdigest()==key
+ out[key]={}
+ for a,b in rows:
+  m0=copy.deepcopy(spec)
+  R,L='t'+a,'t'+b
+  sc=dict(local=[L],remote=[R],preserve=sorted(set(m0['tasks'])-{R,L}))
+  m0['scenarios']={'stop':sc}
+  m=model.prepare(m0)
+  stats={}
+  for pat in itertools.product('os',repeat=4):
+   code=''.join(pat)
+   cfg=['t'+str(i)+('_own' if x=='o' else '_shared') for i,x in enumerate(pat)]
+   refs,init,setup,metrics=k.configuration(m,cfg)
+   assert not refs
+   if metrics['G']>3:continue
+   menu=k.menu(m,cfg)
+   assert all(x['requests']==1 for x in menu.values()) and init[3]==metrics['G']
+   assert all(x.startswith(('gate:broker:','revoke:')) for x in menu)
+   for length in (1,2,3):
+    for seq in itertools.permutations(menu,length):
+     st=init
+     for act in seq:
+      st,err=k.transition(m,cfg,st,sc,act)
+      if err:break
+     if err or not k.final(m,cfg,st,sc):continue
+     assert checker.check_delivery(m,dict(configuration=cfg,setup=setup,plans={'stop':list(seq)}))['verdict']=='ACCEPTED'
+     remote_ok=k.live(m,cfg,st,L,native=True)
+     gl='gate:broker:'+L
+     gr='gate:broker:'+R
+     for n in range(3):
+      if n>=1 and (gl not in seq or seq.index(gl)>=next(i for i,x in enumerate(seq) if x.startswith('revoke:'))):continue
+      if n==2 and (gr not in seq or not seq[-1].startswith('revoke:')):continue
+      for keep in (0,1):
+       if keep and not remote_ok:continue
+       slot=stats.setdefault(str(n)+str(keep),{})
+       if code not in slot or slot[code]['Q']>st[3]:slot[code]=dict(Q=st[3],actions=seq)
+  out[key][a+b]=stats
+print('models',len(out))
+assert len(out)==2 and list(out.values())[0]==list(out.values())[1]
+with (d/'可行交付.json').open('x') as f:json.dump(out,f,indent=2)

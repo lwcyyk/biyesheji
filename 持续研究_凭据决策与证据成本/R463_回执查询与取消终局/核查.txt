@@ -1,0 +1,89 @@
+from pathlib import Path
+import sys,json,hashlib,time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+d=Path(__file__).resolve().parent
+queued=sys.argv[1]
+assert queued in ('X','Y')
+out=d/('settle_'+queued+'.json')
+assert not out.exists()
+f=next(d.parent.glob('R226_*/三项原入口角色复核.txt'))
+assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((f.parent/'核对清单.json').read_bytes())[f.name]
+s=f.read_text('utf-8-sig').split('        milestones=[]')[0].replace('凭据管理系统_R153维护版','凭据管理系统_R455维护版').replace('range(3):','range(2):')
+exec(s+"""
+        items=dict(zip('XY',ids))
+        lab=m.lab.main
+        def cost():return len((lab.root/'authority/database_ops.jsonl').read_bytes().splitlines())
+        def effects():return len((lab.root/'provider/truth.jsonl').read_bytes().splitlines())
+        assert effects()==2
+        for label,i in items.items():
+            gate='after_admit' if label==queued else 'before_admit'
+            lab.restart_controller(gate)
+            old=lab.processes['controller']
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                job=pool.submit(act,'execute',i,role='B',op='publish')
+                lab.wait_barrier(gate)
+                lab.stop('controller')
+                assert old.poll() is not None and '待核' in job.result(timeout=10)['message']
+        assert effects()==2
+        cls=type(m.lab.client())
+        original=cls.call
+        captured=[]
+        def watch(client,op,body):
+            r=original(client,op,body)
+            if op=='recover':captured.append(r)
+            return r
+        n=cost()
+        with patch.object(cls,'call',watch):act('restart')
+        restart_sql=cost()-n
+        live,=captured
+        assert live['status']=='RECOVERED' and live['version']==13
+        ui=m.state()
+        projection=dict(history=[e['action'] for e in m.data['history']],restart=m.data['history'][-1]['detail'],version=ui['version'],generation=ui['generation'],items={},authority=[live['version'],len(live['requests']),len(live['obligations']),sum(g['reserved'] for g in live['approvals']),sum(g['spent'] for g in live['approvals'])])
+        actor=m.lab.client('agentB').call('status',{})
+        assert actor['version']==live['version']
+        assert actor['approvals']==[g for g in live['approvals'] if g['caller']=='agentB']
+        assert actor['requests']==[q for q in live['requests'] if q['origin']['caller']=='agentB']
+        free={}
+        for label,i in items.items():
+            x=m.data['items'][i]
+            row,=[it for it in ui['items'] if it['id']==i]
+            g=row['assign']['B']
+            p,=row['pending']
+            projection['items'][label]=dict(limit=g['limit'],spent=g['spent'],stop=g['stop'],active=g['active'],target=g['v'],pub=row['pub'],current=row['applied']==row['head'],pending=[p[k] for k in ('role','op','phase','present')])
+            grant,=[a for a in live['approvals'] if a['caller']=='agentB' and a['account']==i]
+            assert grant['grant_id']==m.runtime[x['assign']['B']['token']]['grant_id']
+            free[label]=grant['limit']-grant['spent']-grant['reserved']
+            qs=[q for q in actor['requests'] if q['rid']==p['rid']]
+            assert len(qs)==int(label==queued)
+            if qs:assert qs[0]['phase']=='QUEUED' and qs[0]['attempt_id'] is None
+        result=dict(projection=projection,available=free,restart_sql=restart_sql,actor_agrees=True,views_bytes=[len(encoded(z)) for z in [live,actor]],reviews={})
+        result['steps']=[]
+        for stage in ('before','after'):
+            if stage=='after':
+                for i in items.values():act('revoke',i,role='B')
+            v=m.lab.view()
+            for label,i in items.items():
+                row,=[a for a in m.state()['items'] if a['id']==i]
+                assert 'reserved' not in row['assign']['B']
+                rid=row['pending'][0]['rid']
+                req=[q for q in v['requests'] if q['rid']==rid]
+                g,=[a for a in v['approvals'] if a['caller']=='agentB' and a['account']==i]
+                replies=[]
+                def observe(client,op,body):
+                    z=original(client,op,body)
+                    if op=='deliver':replies.append([z['status'],z.get('reason')])
+                    return z
+                n=cost()
+                with patch.object(cls,'call',observe):msg=act('settle',i,rid=rid)['message']
+                sql=cost()-n
+                assert m.lab.view()==v and effects()==2
+                result['steps'].append(dict(stage=stage,label=label,version=v['version'],reserved=g['reserved'],phase=[q['phase'] for q in req],reply=replies,msg=msg,sql=sql,local=row['pending'][0]['phase']))
+        act('lock')
+        act('open',password=password)
+        result['reopen']=[[u['phase'],u['present']] for y in m.state()['items'] for u in y['pending']]
+    finally:m.lock();m.guard.stream.close()
+""")
+assert not Path(tmp).exists()
+with out.open('x') as fp:json.dump(result,fp,indent=2)
+print(result['steps'],result['reopen'])

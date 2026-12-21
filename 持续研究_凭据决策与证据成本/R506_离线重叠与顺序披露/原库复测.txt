@@ -1,0 +1,64 @@
+from pathlib import Path
+import sys,tempfile,json,itertools,shutil
+from contextlib import closing
+d=Path(__file__).resolve().parent
+sys.path.insert(0,str(Path('凭据管理系统_R455维护版/base/core/src').resolve()))
+from auth_lifecycle.online_state.lab import Laboratory
+from auth_lifecycle.online_state.storage import AuthorityStore
+from auth_lifecycle.online_state.protocol import canonical
+out=[]
+with tempfile.TemporaryDirectory() as tmp:
+ root=Path(tmp)/'lab'
+ lab=Laboratory(root)
+ gs={};receipts=[]
+ names=['A0','A1','A2','B0','B1','B2','pad']
+ def revoke(i):return dict(grant_id=gs[i]['grant_id'],revoke_op='stop_'+i)
+ try:
+  lab.start_all()
+  for i in names:
+   gs[i]=lab.client().call('grant',dict(task=i,account='sample',audience='local_project',generation='v2',approval_op='grant_'+i,caller='agentB' if i.startswith('B') else 'agentA',operations=['consume'],budget=1,material='synthetic_ref_test'))
+   assert gs[i]['status']=='GRANTED'
+  for i in names[3:6]:
+   z=lab.client('agentB').call('call',dict(task=i,account='sample',audience='local_project',generation='v2',rid='trial_'+i,handle=gs[i]['handle'],operation='consume',payload={'value':2}))
+   assert z['status']=='RESULT_AVAILABLE'
+   receipts.append(z)
+  assert lab.client().call('revoke',revoke('pad'))['commit_version']==17
+  pre=lab.client().call('recover',{})
+ finally:lab.close()
+ assert all(q.poll() is not None for q in lab.processes.values())
+ assert len((root/'provider/truth.jsonl').read_bytes().splitlines())==3
+ fixed=None
+ for idx,gaps in enumerate(itertools.product(range(4),repeat=3)):
+  with tempfile.TemporaryDirectory(dir=tmp) as branch:
+   path=Path(branch)/'db'
+   shutil.copytree(root/'authority',path)
+   if path.is_dir():
+    store=AuthorityStore(path,root/'secure/authority.key')
+    try:
+     assert store.call('recover',{})==pre
+     acks=[]
+     for k in range(4):
+      for j,gap in enumerate(gaps):
+       target='B'+str(j) if gap==k else 'pad'
+       assert store.call('revoke',revoke(target))['status']=='LOCAL_REVOKE_COMMITTED'
+      if k<3:acks.append(store.call('revoke',revoke('A'+str(k))))
+     store.call('revoke',revoke('pad'))
+     end=store.call('recover',{})
+     rows=[(v,op,json.loads(e)) for v,op,e in store.connection.execute('select version,operation,projection from authority_events order by version')]
+     assert [v for v,op,e in rows]==list(range(1,34))
+     assert [c['commit_version'] for c in acks]==[21,25,29]
+     assert not any(g['active'] for g in end['approvals']) and len(end['obligations'])==3
+     data=canonical([pre,receipts,acks,end,rows[-1],[op for _,op,_ in rows]])
+     if fixed is None:fixed=data
+     assert fixed==data
+     def overlap(st,i,j):
+      a,=[g for g in st['approvals'] if g['grant_id']==gs['A'+str(i)]['grant_id']]
+      q,=[q for q in st['requests'] if q['rid']==receipts[j]['rid']]
+      assert q['origin']==receipts[j]['origin'] and q['attempt_id']==receipts[j]['attempt_id']
+      return not a['active'] and q['phase']=='RESULT_AVAILABLE'
+     ans=[''.join(str(int(any(overlap(e['state'],i,j) for v,op,e in rows if v>=17))) for j in range(3)) for i in range(3)]
+     out.append(dict(gaps=gaps,answer=ans))
+    finally:store.connection.close()
+assert not root.exists()
+with (d/'原库结果.json').open('x') as w:json.dump(dict(equal_projection=True,versions=[21,25,29],end=33,rows=out),w,indent=2)
+print(len(out),len(set(tuple(x['answer']) for x in out)))

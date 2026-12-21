@@ -1,0 +1,92 @@
+from pathlib import Path
+import json,hashlib,sys,subprocess,time
+d=Path(__file__).resolve().parent
+a=next(d.parent.glob('R491_*'))
+def orig(n):
+ f=a/n
+ assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((a/'核对清单.json').read_bytes())[n]
+ return f.read_text('utf-8-sig')
+idx=int(sys.argv[1])
+assert idx in (1,2,3,4)
+keep=idx in (2,3)
+dest=d/f'run{idx}.json'
+assert not dest.exists()
+def running():
+ b=subprocess.check_output(['wsl.exe','--list','--running','--quiet'],timeout=15,creationflags=subprocess.CREATE_NO_WINDOW)
+ return 'Ubuntu-24.04' in b.replace(b'\0',b'').decode('utf-8',errors='ignore')
+states=[]
+import threading
+full=keep
+events={}
+def signal(text):
+ key=text.split(' ')[0]
+ if text.startswith('通过隔离浏览器'):key='browser'
+ if key in ('browser','SC1','SC2','SC3'):events[key]=time.perf_counter()
+ if key==('browser' if full else 'SC1'):launch()
+ print(idx,key,flush=True)
+
+peer=None
+def launch():
+ global peer,launched,ready
+ assert peer is None
+ launched=time.perf_counter()
+ peer=subprocess.Popen(['wsl.exe','-d','Ubuntu-24.04','-u','nobody','--exec','python3','-I','-B','-c',helper],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW)
+ global thread
+ def wait_ready():
+  global ready
+  assert peer.stdout.readline().strip()==b'ready'
+  ready=time.perf_counter()
+ thread=threading.Thread(target=wait_ready)
+ thread.start()
+before_plan={}
+def observe(planned):
+ before_plan.update(source=planned['source_digest'],action=planned['result']['policy']['action'],cost=planned['evaluation']['C_Q'],configs=[v['configuration'] for v in planned['evaluation']['traces']])
+ global checkpoint,issued
+ checkpoint=time.perf_counter()
+ thread.join(40)
+ assert not thread.is_alive() and ready>=launched
+ states.append(running())
+ assert peer.poll() is None
+ issued=time.perf_counter()
+ print('reader requested',idx,states,round(issued-t0,3),flush=True)
+clock=orig('时钟.txt')
+code=orig('复测.txt')
+code=code[:code.index('script=')]+"script=clock\n"+code[code.index('import time\ntiming='):]
+code=code[:code.index("src=src.replace(")]+'''src=src.replace("ttl in (8,300)","ttl==10").replace("if ttl==8:", "if ttl==10:").replace("'access.token.lifespan':'8'", "'access.token.lifespan':'10'")
+src=src.replace("env=dict(vars(sc),record_time=", "s=s.replace("+repr("            r.oidc('reader'")+","+repr("            observe(planned)"+chr(10)+"            r.oidc('reader'")+")"+chr(10)+"env=dict(vars(sc),observe=observe,record_time=")
+src=src[:src.index("with dest.open('x')")]
+with patch.object(subprocess,'run',timed):exec(src)
+'''
+extra="""for needle,key in [("g=owner.call('grant'","grant_begin_"),("verify('independent_approval_'","grant_end_"),("rid=secrets.token_hex(16)","write_return"),("verify('A_both_inactive_at_issuer'","issuer_return")]:
+ indent=' '* (16 if key.startswith('grant') else 12)
+ assert s.count(indent+needle)==1
+ s=s.replace(indent+needle,indent+"record_time("+repr(key)+("+role" if key.startswith('grant') else "")+")"+chr(10)+indent+needle)
+"""
+code=code.replace('with patch.object(subprocess',"""src=src.replace("s=inspect.getsource(sc.run)", "s=inspect.getsource(sc.run)"+chr(10)+extra).replace("lambda x:print(ttl,x,flush=True)","signal")
+with patch.object(subprocess""")
+sys.argv=[sys.argv[0],'10']
+helper="import sys,time,resource,json;print('ready',flush=True);sys.stdin.readline();print(json.dumps([time.process_time(),resource.getrusage(resource.RUSAGE_SELF).ru_maxrss]),flush=True)"
+waiting=time.perf_counter()
+while running() and time.perf_counter()-waiting<30:time.sleep(2)
+states.append(running())
+t0=time.perf_counter()
+try:
+ pass
+ env=dict(__file__=__file__,clock=clock,observe=observe,signal=signal,extra=extra)
+ exec(code,env)
+ assert peer.poll() is None
+finally:
+ if peer is not None:
+  release=time.perf_counter()
+  reply,err=peer.communicate(bytes([10]),timeout=15)
+  assert peer.returncode==0
+end=time.perf_counter()
+cpu,rss=json.loads(reply)
+o=env['o']
+o.update(plan=before_plan,selected=env['z']['planning']['branch']['selected'],choice=env['z']['planning']['branch']['choice'])
+assert len(states)==2 and o['ttl']==10
+def ms(t):return round(1000*t,3)
+assert states[1] and len(events)==4
+o.update(trigger='browser' if full else 'SC1',signals={k:ms(v-t0) for k,v in events.items()},launch=ms(launched-t0),ready=ms(ready-t0),index=idx,full=full,states=states,wait=ms(t0-waiting),setup=ms(ready-launched),holding=ms(release-ready),before_reader=ms(checkpoint-t0),reader_request=ms(issued-t0),total=ms(end-t0),helper_cpu_ms=ms(cpu),helper_peak_kib=rss,host_offset=ms(env['begin']-t0))
+with dest.open('x') as fp:json.dump(o,fp,indent=2)
+print(idx,full,o['status'],o['stats']['http'],o['setup'],o['holding'],o['total'],flush=True)

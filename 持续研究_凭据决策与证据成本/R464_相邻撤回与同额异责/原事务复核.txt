@@ -1,0 +1,45 @@
+from pathlib import Path
+import sys,tempfile,secrets,shutil,json
+sys.path.insert(0,str(Path('凭据管理系统_R455维护版/base/core/src').resolve()))
+from auth_lifecycle.online_state.storage import AuthorityStore
+d=Path(__file__).resolve().parent
+with tempfile.TemporaryDirectory() as tmp:
+ t=Path(tmp)
+ k=t/'testkey'
+ k.write_bytes(secrets.token_bytes(32))
+ base=t/'base'
+ a=AuthorityStore(base,k)
+ scope=dict(task='Btest',account='testaccount',audience='local_project',generation='v2')
+ g=a.call('grant',dict(**scope,approval_op='approve_test',caller='agentB',operations=['publish','consume'],budget=2,material='synthetic_ref_test'))
+ assert g['status']=='GRANTED'
+ inputs={i:dict(caller='agentB',request=dict(**scope,rid=i,handle=g['handle'],operation='publish',payload={'value':2})) for i in ['ridX','ridY']}
+ rows={i:a.call('admit',u) for i,u in inputs.items()}
+ pre=a.call('recover',{})
+ assert len(pre['requests'])==2 and all(x['phase']=='QUEUED' for x in pre['requests'])
+ a.connection.close()
+ rev=dict(grant_id=g['grant_id'],revoke_op='revoke_test')
+ out={}
+ receipts={}
+ for mode in ['direct','ridX','ridY','duplicate']:
+  path=t/mode
+  shutil.copytree(base,path)
+  a=AuthorityStore(path,k)
+  assert a.call('recover',{})==pre
+  if mode in inputs:
+   z=a.call('release',dict(caller='agentB',rid=mode,digest=rows[mode]['digest']))
+   assert z['send'] and z['status']=='RELEASED'
+  if mode=='duplicate':assert a.call('admit',inputs['ridX'])['status']=='DUPLICATE'
+  c=a.call('revoke',rev)
+  assert c['status']=='LOCAL_REVOKE_COMMITTED' and c['grant_id']==g['grant_id']
+  receipts[mode]=c
+  post=a.call('recover',{})
+  repeat=a.call('revoke',rev)
+  assert repeat==dict(c,version=c['version']+1)
+  u,=post['approvals']
+  out[mode]=dict(start=pre['version'],commit=c['commit_version'],end=post['version'],repeat=[repeat['commit_version'],repeat['version']],totals=[u['reserved'],u['spent'],len(post['obligations'])],states={q['rid']:q['phase'] for q in post['requests']})
+  a.connection.close()
+ assert receipts['ridX']==receipts['ridY']==receipts['duplicate']
+ assert out['ridX']['totals']==out['ridY']['totals']
+assert not t.exists()
+with (d/'脱敏结果.json').open('x') as fp:json.dump(out,fp,indent=2)
+print(out)

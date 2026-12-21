@@ -1,0 +1,68 @@
+from pathlib import Path
+import hashlib,json,sys,time,textwrap
+d=Path(__file__).resolve().parent
+mode=sys.argv[1]
+assert mode in ['normal','busy']
+f=next(d.parent.glob('R478_*/原业务观测.txt'))
+assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((f.parent/'核对清单.json').read_bytes())[f.name]
+exec(f.read_text('utf-8-sig').split('marks=[]')[0].replace("dest=d/'业务结果.json'","dest=d/(mode+'.json')"))
+import sc_services
+started=time.perf_counter_ns()
+def now():return round((time.perf_counter_ns()-started)/1e6,3)
+hits=[]
+if mode=='busy':
+ site=inspect.getsource(sc_services.Resources.site)
+ anchor="                        return self.reply(200,dict(revision=3,id='UPD-17',account=USER))"
+ assert site.count(anchor)==1
+ site=site.replace(anchor,"""                        hits.append(True)
+                        if len(hits)==2:return self.reply(503)
+"""+anchor)
+ ctx=dict(vars(sc_services),hits=hits)
+ exec(textwrap.dedent(site),ctx)
+ sc_services.Resources.site=ctx['site']
+marks=[]
+times={}
+contexts=[]
+states=[]
+paths=[]
+def snapshot(label,lab,h,picked,rid,summary):
+ path=lab.main.root/'authority/authority.db'
+ paths.extend([path,h.db])
+ with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+  v,raw=db.execute('SELECT version,projection FROM authority_events ORDER BY version DESC LIMIT 1').fetchone()
+ state=json.loads(raw)['state']
+ g,=[a for a in state['approvals'] if a['caller']=='agentB']
+ bq=[q for q in state['requests'] if q['rid']=='B_switch']
+ states.append(raw)
+ contexts.append(dict(document='DOC-17@rev3',target='NB-7',source=sc.hd(sc.DOCUMENT),summary=sc.hd(summary),contract=picked,note=rid,agentB='UPD-17',authority_version=v))
+ marks.append(dict(label=label,version=v,spent=g['spent'],free=g['limit']-g['spent']-g['reserved'],request=[q['phase'] for q in bq],notes=len(h.facts())))
+def pre_read(lab,h,cid,picked,rid,summary):
+ snapshot('before_http',lab,h,picked,rid,summary)
+ times['start']=now()
+ res=h.call('updates',cid)
+ times['return']=now()
+ times['code']=res.status_code
+ times['body_match']=res.status_code==200 and res.json()==dict(revision=3,id='UPD-17',account=sc.USER)
+ snapshot('after_http',lab,h,picked,rid,summary)
+ return res
+def diagnostic(value,profile):
+ assert profile=='P0' and hashlib.sha512(sc.system.joint.canonical(contexts[1])).hexdigest()==value
+ times['p0_start']=now()
+ z=sc.diagnostic(value,profile)
+ times['p0_end']=now()
+ return z
+s=inspect.getsource(sc.run)
+s=s.replace("            cid=picked['selected']","            cid=picked['selected']\n            snapshot('before_auth',lab,h,picked,rid,summary)")
+s=s.replace("and h.call('updates',cid).status_code==200","and pre_read(lab,h,cid,picked,rid,summary).status_code==200")
+s=s.replace("            ack=owner.call(", "            times['before_revoke']=now()\n            ack=owner.call(")
+env=dict(vars(sc),snapshot=snapshot,pre_read=pre_read,diagnostic=diagnostic,times=times,now=now)
+exec(compile(s,'R489-test','exec'),env)
+z=env['run'](list(sc.APPROVALS),lambda x:print(mode,x,flush=True),test_order=['publisher','reader'])
+assert z['cleaned'] and paths and all(not p.exists() for p in paths),(z.get('error'),z.get('failed_at'))
+assert len(marks)==3 and states[1]==states[2] and contexts[1]==contexts[2]
+assert dict(contexts[0],authority_version=16)==contexts[1]
+if mode=='busy':assert len(hits)==2 and z['error']=='AssertionError' or (len(hits)==2 and z['status']=='INCOMPLETE')
+else:assert z['status']=='PASS',z.get('error')
+o=dict(mode=mode,status=z['status'],checks=z['checks'],diagnostic=z.get('pscd',{}).get('status'),handoff=z.get('handoff',{}).get('matched'),times=times,marks=marks,unchanged=True,cleaned=True)
+with dest.open('x') as fp:json.dump(o,fp,indent=2)
+print(times,marks,flush=True)

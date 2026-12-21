@@ -1,0 +1,48 @@
+from pathlib import Path
+import sys,json,hashlib,itertools,collections
+d=Path(__file__).resolve().parent
+prior=next(d.parent.glob('R498_*/可行交付.json'))
+assert hashlib.sha256(prior.read_bytes()).hexdigest()==json.loads((prior.parent/'核对清单.json').read_bytes())[prior.name]
+p=Path('auth-lifecycle').resolve()
+base=p/'results/experiments/pilot02'
+sys.path.insert(0,str(p/'src'))
+from auth_lifecycle.b import model,_kernel as k
+for n,v in json.loads((base/'source_hashes.json').read_bytes()).items():
+ if n.startswith('src/auth_lifecycle/b/'):assert hashlib.sha256((p/n).read_bytes()).hexdigest()==v
+out={}
+for key,table in json.loads(prior.read_bytes()).items():
+ spec=json.loads((base/'models'/(key+'.json')).read_bytes())
+ assert hashlib.sha256(json.dumps(spec,sort_keys=True,separators=(',',':')).encode()).hexdigest()==key
+ m=model.prepare(spec)
+ tasks=set(m['tasks'])
+ cases={}
+ for x,y in itertools.permutations(table,2):
+  options=[]
+  for pat in itertools.product('os',repeat=4):
+   cfg=['t'+str(i)+('_own' if t=='o' else '_shared') for i,t in enumerate(pat)]
+   refs,st,setup,metrics=k.configuration(m,cfg)
+   assert not refs
+   chosen=[];stop=set();remote=set()
+   for ab in (x,y):
+    a,b=['t'+j for j in ab]
+    if b in remote:break
+    stop.update([a,b]);remote.add(a)
+    sc=dict(remote=sorted(remote),local=sorted(stop),preserve=sorted(tasks-stop))
+    actions=['gate:broker:'+t for t in [a,b] if ('broker',t) in st[2]]
+    if k.live(m,cfg,st,a,native=True):
+     grant,=m['paths'][cfg[int(ab[0])]]['grants']
+     actions.append('revoke:'+grant)
+    for act in actions:
+     st,err=k.transition(m,cfg,st,sc,act)
+     if err:break
+    if st is None or not k.final(m,cfg,st,sc):break
+    if not all(k.live(m,cfg,st,t,native=True) for t in tasks-remote):break
+    if any(('broker',t) in st[2] for t in stop):break
+    chosen.append(actions)
+   if len(chosen)==2:
+    options.append((metrics['G'],st[3],''.join(pat),chosen))
+  cases[x+y]=dict(upgrade=y[0]==x[1],viable=sorted(options))
+ out[key]=cases
+ print(key[:8],collections.Counter(tuple(v['viable'][0][:2]) if v['viable'] else 'conflict' for v in cases.values()))
+assert len(out)==2 and list(out.values())[0]==list(out.values())[1]
+with (d/'逐配置记录.json').open('x') as w:json.dump(out,w,indent=1)

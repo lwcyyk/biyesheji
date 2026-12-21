@@ -1,0 +1,49 @@
+from pathlib import Path
+import sys,hashlib,json,inspect,time
+d=Path(__file__).resolve().parent
+k=int(sys.argv[1])
+assert k in [0,1]
+f=next(d.parent.glob('R478_*/原业务观测.txt'))
+assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((f.parent/'核对清单.json').read_bytes())[f.name]
+exec(f.read_text('utf-8-sig').split('marks=[]')[0].replace("dest=d/'业务结果.json'","dest=d/f'run{k}.json'"))
+from unittest.mock import patch
+from auth_lifecycle.a.compiler import compile_model
+from sc_contract import scenario
+original=sc.Realm.inspect
+order=['publisher','reader'][::1-2*k]
+logs=[]
+summary={}
+paths=[]
+def watch(realm,cid,access):
+ start=time.monotonic_ns()
+ result=original(realm,cid,access)
+ current=realm.sessions.get(cid)
+ if result.get('active') and result.get('client_id')==cid and result.get('sid'):
+  logs.append((cid,result.get('sub'),result.get('iss'),result['sid'],bool('updates.read' in result.get('scope','').split()),round((time.monotonic_ns()-start)/1e6,3)))
+ return result
+def before(slots,planned,h,m):
+ paths.extend([h.db,m.path])
+ assert list(slots.values())==order
+ obs='m0' if slots['x']=='reader' else 'm1'
+ policy=planned['result']['policy']
+ assert policy['action']=='probe:z_native'
+ action=policy['children'][obs]['action']
+ conf=compile_model(scenario()).bundle['catalog'][action]['configuration']
+ summary.update(order=order,prior=len(logs),predicted_obs=obs,action=action,conf=conf)
+def after(picked):
+ n=summary['prior']
+ assert len(logs)==n+2 and [x[0] for x in logs[n:]]==order
+ assert picked['observation']==summary['predicted_obs'] and picked['choice']==summary['action'] and picked['configuration']==summary['conf'] and picked['selected']=='reader'
+ summary.update(selected=picked['selected'],durations=[x[-1] for x in logs[n:]],prior_matching=[sum(t[:5]==v[:5] for t in logs[:n]) for v in logs[n:]],distinct=logs[n][3]!=logs[n+1][3],scope=all(x[4] for x in logs[n:]))
+s=inspect.getsource(sc.run)
+a="            picked=observed_path(planned,slots,r)"
+assert s.count(a)==1
+s=s.replace(a,"            before_check(slots,planned,h,m)\n"+a+"\n            after_check(picked)")
+env=dict(vars(sc),before_check=before,after_check=after)
+exec(compile(s,'R488-sc','exec'),env)
+with patch.object(sc.Realm,'inspect',watch):
+ z=env['run'](list(sc.APPROVALS),lambda x:print(k,x,flush=True),test_order=order)
+assert z['status']=='PASS' and z['cleaned'] and paths and all(not p.exists() for p in paths),(z.get('error'),z.get('failed_at'))
+summary.update(checks=z['checks'],diag=z['pscd']['status'],handoff=z['handoff']['matched'],model_cost=z['planning']['model_cost_only'],cleaned=True)
+with dest.open('x') as w:json.dump(summary,w,indent=2)
+print({a:b for a,b in summary.items() if a!='checks'},flush=True)

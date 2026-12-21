@@ -1,0 +1,76 @@
+from pathlib import Path
+from unittest.mock import patch
+import json,sys,tempfile,sqlite3,os
+from contextlib import closing
+d=Path(__file__).resolve().parent
+base=Path('凭据管理系统_R455维护版/base').resolve()
+sys.path.insert(0,str(base))
+os.chdir(base)
+import joint
+for use in (True,):
+ for mode,fee in [('held',0)]:
+  for margin in (-5,-4,0,1,5,6):
+   left=margin+15*use
+   out=d/f'phase_{mode}_{int(use)}_{left}.json'
+   if out.exists():continue
+   with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp)/'main'
+    labclass=joint.wb.Laboratory
+    with patch.object(joint.wb,'Laboratory',lambda path:labclass(path,operation_limit=47+left)):
+     lab=joint.Pair(root)
+    def count():return len((root/'authority/database_ops.jsonl').read_bytes().splitlines())
+    def stop(i):return lab.client().call('revoke',dict(grant_id=gs[i]['grant_id'],revoke_op=f'cancel{i}'))
+    def active(v):
+     return [i for i,g in enumerate(gs) if any(q['grant_id']==g['grant_id'] and q['active'] for q in v['approvals'])]
+    try:
+     lab.start_all()
+     init=count()
+     gs=[]
+     for i in range(4):
+      g=lab.client().call('grant',dict(approval_op=f'app{i}',caller='agentB',task=f't{i}',account='sample',audience='local_project',generation='v2',operations=['consume'],budget=1,material='synthetic_ref_test'))
+      assert g['status']=='GRANTED'
+      gs.append(g)
+     for i in (0,1):assert stop(i)['commit_version']==5+i
+     pre=lab.view()
+     n=count()
+     cls=type(lab.client())
+     original=cls.call
+     seen=[]
+     def watch(client,op,body):
+      resp=original(client,op,body)
+      seen.append((op,resp))
+      return resp
+     old=lab.main.processes['controller']
+     with patch.object(cls,'call',watch):sw=lab.switch(pre)
+     assert old.poll() is not None and lab.name=='E2' and seen==[('status',pre),('recover',pre)]
+     start=count()
+     assert start==47,(init,n,start)
+     reply=seen[-1][1]
+     assert sw['matched'] and reply['version']==6 and active(reply)==[2,3]
+     if mode=='read':assert lab.view()==reply
+     if mode=='repeat':
+      again=stop(0)
+      assert again['commit_version']==5 and again['version']==7
+     assert count()-start==fee
+     result=stop(2)
+     used=None
+     if use and result['status']=='LOCAL_REVOKE_COMMITTED':
+      used=lab.client('agentB').call('call',dict(rid='trial_read',handle=gs[3]['handle'],task='t3',account='sample',audience='local_project',generation='v2',operation='consume',payload={'value':2}))['status']
+     final=lab.view()
+     end=count()
+     truth=root/'provider/truth.jsonl'
+     effects=len(truth.read_bytes().splitlines()) if truth.exists() else 0
+     with closing(sqlite3.connect((root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as c:
+      rows=[(v,o,json.loads(z)) for v,o,z in c.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+     assert active(rows[-1][2]['state'])==active(final) and final['version']==rows[-1][0]
+     g3,=[g for g in final['approvals'] if g['grant_id']==gs[3]['grant_id']]
+     assert final['requests']==rows[-1][2]['state']['requests']
+     assert sorted(final['approvals'],key=lambda x:x['grant_id'])==sorted(rows[-1][2]['state']['approvals'],key=lambda x:x['grant_id'])
+     phase=[q['phase'] for q in final['requests']]
+     assert all(q['origin']['grant_id']==g3['grant_id'] for q in final['requests'])
+     record=dict(phase=phase,spent=g3['spent'],reserved=g3['reserved'],mode=mode,use=use,margin=left,init=init,before=n,start=start,fee=fee,reply_bytes=len(joint.canonical(reply)),operations=end-start,stop=result['status'],consumption=used,active=active(final),effects=effects,pending=len(final['obligations']),version=final['version'],actions=[o for v,o,e in rows if v>6])
+    finally:lab.close()
+    assert all(proc.poll() is not None for l in [lab.main,lab.secondary] for proc in l.processes.values())
+   assert not root.exists()
+   with out.open('x') as f:json.dump(record,f,indent=2)
+   print(out.name,record['stop'],used,record['active'],effects,record['pending'],flush=True)

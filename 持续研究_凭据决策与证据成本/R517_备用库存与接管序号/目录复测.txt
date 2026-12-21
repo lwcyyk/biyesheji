@@ -1,0 +1,55 @@
+from pathlib import Path
+import json,hashlib,itertools,sys,collections
+d=Path(__file__).resolve().parent
+p=Path('auth-lifecycle').resolve()
+sys.path.insert(0,str(p/'src'))
+from auth_lifecycle.b import model,checker,_kernel as k
+base=p/'results/experiments/pilot02'
+for n,h in json.loads((base/'source_hashes.json').read_bytes()).items():
+ if n.startswith('src/auth_lifecycle/b/'):assert hashlib.sha256((p/n).read_bytes()).hexdigest()==h
+f=next(d.parent.glob('R498_*/可行交付.json'))
+assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((f.parent/'核对清单.json').read_bytes())[f.name]
+tables=json.loads(f.read_bytes())
+out={}
+for key,W in tables.items():
+ spec=json.loads((base/'models'/(key+'.json')).read_bytes())
+ assert hashlib.sha256(json.dumps(spec,sort_keys=True,separators=(',',':')).encode()).hexdigest()==key
+ rows={}
+ for w in W:
+  R,L=['t'+x for x in w]
+  keep=sorted(set(spec['tasks'])-{R,L})
+  sc=dict(local=[L],remote=[R],preserve=keep)
+  spec['scenarios']={'stop':sc}
+  m=model.prepare(spec)
+  def paths(pat):
+   return sorted('t'+str(i)+'_'+t for i,x in enumerate(pat) for t in ['own','shared'] if x in ('d',t[0]))
+  entries={}
+  for pat in map(''.join,itertools.product('osd',repeat=4)):
+   cfg=paths(pat)
+   refs,st,setup,metrics=k.configuration(m,cfg)
+   assert not refs
+   targets=sorted({g for c in cfg if m['paths'][c]['task']==R for g in m['paths'][c]['grants']})
+   actions=['gate:broker:'+R,'gate:broker:'+L]+['revoke:'+x for x in targets]
+   checked=checker.check_delivery(m,dict(configuration=cfg,setup=setup,plans={'stop':actions}))
+   if checked['verdict']!='ACCEPTED':continue
+   for act in actions:
+    st,err=k.transition(m,cfg,st,sc,act)
+    assert not err
+   if not k.live(m,cfg,st,L,native=True):continue
+   assert k.final(m,cfg,st,sc)
+   def loss(g):
+    cur=(st[0]-{g},)+st[1:]
+    return [t for t in keep if not k.live(m,cfg,cur,t)]+([L] if not k.live(m,cfg,cur,L,native=True) else [])
+   faults={g:loss(g) for g in sorted(st[0])}
+   P=all(not set(z).intersection(keep) for z in faults.values())
+   all3=not any(faults.values())
+   entries[pat]=dict(G=metrics['G'],Q=checked['metrics']['worst_lifecycle_requests'],P=P,all3=all3,loss=faults,issued=[a[6:] for a in setup if a.startswith('issue:')])
+  rows[w]=entries
+ out[key]=rows
+ print(key[:8],len(rows['01']))
+ for pred in ['base','P','all3']:
+  picks={c:(e['G'],e['Q']) for c,e in rows['01'].items() if pred=='base' or e[pred]}
+  val=min(picks.values())
+  print(pred,len(picks),val,[c for c,v in picks.items() if v==val])
+assert len(out)==2 and list(out.values())[0]==list(out.values())[1]
+with (d/'支持记录.json').open('x') as f:json.dump(next(iter(out.values())),f,indent=1)

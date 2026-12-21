@@ -1,0 +1,44 @@
+import sys,os,json,sqlite3,inspect,hashlib,subprocess
+from pathlib import Path
+from contextlib import closing
+d=Path(__file__).resolve().parent
+dest=d/'业务结果.json'
+assert not dest.exists()
+root=Path.cwd()
+base=root/'凭据管理系统_R455维护版/base'
+manifest=json.loads((base.parent/'manifest.json').read_bytes())
+assert all(hashlib.sha256((base.parent/k).read_bytes()).hexdigest()==v for k,v in manifest.items())
+sys.path.insert(0,str(base))
+os.chdir(base)
+import sc_scenario as sc,sc_identity,local_inference
+sc_identity.DIST=root/'auth-lifecycle/.runtime/l1/dist'
+local_inference.DIR=root/'业务验收依赖/Qwen2.5-0.5B-Instruct'
+marks=[]
+paths=[]
+snap=[]
+def checkpoint(label,lab,h,m,rid,summary):
+ db=lab.main.root/'authority/authority.db'
+ paths.extend([db,h.db,m.path])
+ with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as c:
+  rows=c.execute('SELECT version,operation,projection FROM authority_events ORDER BY version').fetchall()
+ state=json.loads(rows[-1][2])['state']
+ q,=[q for q in state['requests'] if q['rid']=='A_write']
+ a,=[g for g in state['approvals'] if g['caller']=='agentA']
+ assert q['origin']['grant_id']==a['grant_id']
+ snap.append((m.path.read_bytes(),rows))
+ count=int(subprocess.check_output([sys.executable,'-I','-B','-c',"import sqlite3,sys; c=sqlite3.connect(sys.argv[1],uri=True);print(c.execute('select count(*) from notes').fetchone()[0]);c.close()",h.db.as_uri()+'?mode=ro'],timeout=12))
+ facts=h.facts()
+ assert count==len(facts) and (not facts or facts==[(rid,summary,sc.USER)])
+ marks.append(dict(label=label,version=rows[-1][0],phase=q['phase'],spent=a['spent'],reserved=a['reserved'],notes=count,last=json.loads(rows[-1][2])['result']['status'],same_vault=snap[-1][0]==snap[0][0],same_events=rows==snap[0][1],note_id_in_app=None if rid is None else rid in json.dumps(m.data),note_id_in_events=None if rid is None else rid in json.dumps(rows)))
+ print(marks[-1],flush=True)
+src=inspect.getsource(sc.run)
+for anchor,label in [('rid=secrets.token_hex(16)','authorized'),("written=h.call('notes'","before"),("verify('one_creation_response'","after"),("verify('B_shared_path_before'","duplicate")]:
+ anchor='            '+anchor
+ assert src.count(anchor)==1
+ src=src.replace(anchor,"            checkpoint('"+label+"',lab,h,m,"+('None' if label=='authorized' else 'rid')+",summary)\n"+anchor)
+env=dict(vars(sc),checkpoint=checkpoint)
+exec(compile(src,'R478-sc','exec'),env)
+z=env['run'](list(sc.APPROVALS),lambda x:print(x,flush=True),test_order=['publisher','reader'])
+assert z['status']=='PASS',(z.get('failed_at'),z.get('error'))
+assert z['cleaned'] and paths and all(not x.exists() for x in paths)
+with dest.open('x') as fp:json.dump(dict(marks=marks,checks=z['checks'],diag=z['pscd']['status'],handoff=z['handoff']['matched'],cleaned=True),fp,indent=2)

@@ -1,0 +1,67 @@
+from pathlib import Path
+import hashlib,json,zipfile,ast,itertools,collections,sys,copy
+d=Path(__file__).resolve().parent
+root=Path('auth-lifecycle').resolve()
+p=root/'results/experiments/pilot02'
+sys.path.insert(0,str(root/'src'))
+from auth_lifecycle.b import engine,model,reference,checker,_kernel as kernel
+def read(f):return json.loads(f.read_bytes())
+def sha(b):return hashlib.sha256(b).hexdigest()
+lock=read(p/'environment.json')['native_lock']['implementations']
+facts={}
+for name,x in lock.items():
+ c=x['public_configuration']
+ assert sha(json.dumps(c,sort_keys=True,separators=(',',':')).encode())==x['configuration_sha256']
+ facts[name]=dict(realm_seconds=c.get('accessTokenLifespan'),client_hours=[t.get('expireInHours') for t in c['clients']],discovery_fields=sorted(x['discovery']))
+print(facts)
+with zipfile.ZipFile(p/'source_bundle.zip') as arc:
+ hashes=read(p/'source_hashes.json')
+ def tree(n):
+  raw=arc.read(n)
+  assert sha(raw)==hashes[n]
+  return ast.parse(raw)
+ pilot=tree('scripts/l1_pilot.py')
+ prov=tree('src/auth_lifecycle/experiment/providers.py')
+ calls=[q for q in ast.walk(pilot) if isinstance(q,ast.Call)]
+ issue,=[q for q in calls if ast.unparse(q.func)=='provider.issue']
+ assert ast.unparse(issue)=='provider.issue(actor)'
+ defs=[q for q in ast.walk(prov) if isinstance(q,ast.FunctionDef) and q.name=='issue']
+ assert len(defs)==2 and all(ast.unparse(q.args)=='self, actor, client=0' for q in defs)
+ plan,=[q for q in calls if ast.unparse(q.func)=='plan']
+ print('planning and issuance',ast.unparse(plan),ast.unparse(issue))
+ for k,v in hashes.items():
+  if k.startswith('src/auth_lifecycle/b/'):assert sha((root/k).read_bytes())==v
+f=next(d.parent.glob('R496_*/双口径结果.json'))
+assert sha(f.read_bytes())==read(f.parent/'核对清单.json')[f.name]
+out={}
+roles=list(itertools.permutations(range(4),2))
+for key,data in read(f).items():
+ if not data['rows']:continue
+ spec=read(p/'models'/(key+'.json'))
+ assert sha(json.dumps(spec,sort_keys=True,separators=(',',':')).encode())==key
+ rows={}
+ for remote,local in roles:
+  x=copy.deepcopy(spec)
+  s=dict(remote=['t'+str(remote)],local=['t'+str(local)],preserve=['t'+str(i) for i in range(4) if i not in (remote,local)])
+  x['scenarios']={'stop':s}
+  m=model.prepare(x)
+  ok={}
+  for pat in itertools.product('os',repeat=4):
+   cfg=[f't{i}_'+('own' if a=='o' else 'shared') for i,a in enumerate(pat)]
+   w=model.Work(100000)
+   cand=engine.deliver(m,cfg,w)
+   refs,start,setup,metrics=kernel.configuration(m,cfg)
+   assert not refs
+   path=reference.plan(m,cfg,s,start,w)
+   expect=pat[remote]=='o' or all(pat[int(q[1])]=='o' for q in s['preserve'])
+   assert (path is not None)==(cand is not None)==expect
+   if not expect:continue
+   r=checker.check_delivery(m,dict(configuration=cfg,setup=setup,plans={'stop':path}))
+   assert r['verdict']==checker.check_delivery(m,cand)['verdict']=='ACCEPTED'
+   ok[''.join(pat)]=r['metrics']['G']
+  assert len(ok)==10
+  rows[str(remote)+str(local)]=ok
+ out[key]=rows
+print('model count',len(out))
+assert len(out)==2 and len(set(json.dumps(x,sort_keys=True) for x in out.values()))==1
+with (d/'场景复核.json').open('x') as w:json.dump(dict(facts=facts,models=out),w,indent=2)

@@ -1,0 +1,54 @@
+from pathlib import Path
+import hashlib,json
+d=Path(__file__).resolve().parent
+f=next(d.parent.glob('R478_*/原业务观测.txt'))
+assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((f.parent/'核对清单.json').read_bytes())[f.name]
+exec(f.read_text('utf-8-sig').split('src=inspect.getsource(sc.run)')[0].replace("dest=d/'业务结果.json'","dest=d/'核对.json'"))
+seen=[]
+def capture(context,diag,written,lab,h,summary,rid,grants):
+ assert written.status_code==201 and written.json()==dict(created=True,notebook='NB-7')
+ assert written.request.headers['Idempotency-Key']==rid
+ assert json.loads(written.request.body)==dict(summary=summary)
+ assert h.facts()==[(rid,summary,sc.USER)]
+ assert context['note']==rid and context['summary']==sc.hd(summary)
+ with closing(sqlite3.connect((lab.main.root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as conn:
+  v,raw=conn.execute('SELECT version,projection FROM authority_events ORDER BY version DESC LIMIT 1').fetchone()
+ assert v==context['authority_version']
+ q,=[q for q in json.loads(raw)['state']['requests'] if q['rid']=='A_write']
+ assert q['origin']['grant_id']==grants['A']['grant_id'] and q['phase']=='RESULT_AVAILABLE'
+ assert rid not in raw and rid!='A_write'
+ digest=hashlib.sha512(sc.system.joint.canonical(context)).hexdigest()
+ assert digest==inputs[-1]
+ seen.append((rid,digest,diag['source_id'],written.content,summary,context,q))
+inputs=[]
+def diagnostic(value,profile):
+ inputs.append(value)
+ return sc.diagnostic(value,profile)
+src=inspect.getsource(sc.run)
+anchor="            out['pscd']=diag"
+assert src.count(anchor)==1
+src=src.replace(anchor,anchor+"\n            capture(context,diag,written,lab,h,summary,rid,grants)\n            paths.extend([h.db,lab.main.root,m.path])")
+env=dict(vars(sc),diagnostic=diagnostic,capture=capture,paths=paths)
+exec(compile(src,'R487-local','exec'),env)
+def one(i):
+ z=env['run'](list(sc.APPROVALS),lambda x:print(i,x,flush=True),test_order=['publisher','reader'])
+ assert z['status']=='PASS' and z['cleaned'] and paths and all(not x.exists() for x in paths),(z.get('failed_at'),z.get('error'))
+ rid,digest,sid,body,summary,context,q=seen[-1]
+ public=json.dumps(z,ensure_ascii=False)
+ assert z['observed']['SC1_note_digest']==sc.hd(summary)
+ assert z['pscd']['owner_match'] and z['pscd']['mode']=='synthetic_context_only'
+ assert all(v['pass'] for v in z['checks'])
+ note,=[row for row in z['service_events'] if row['route']=='/notes/NB-7']
+ assert note['status']==201
+ vals=dict(note=rid,diagnostic_input=digest,source_id=sid,grant=q['origin']['grant_id'],attempt=q['attempt_id'],summary_digest=sc.hd(summary))
+ result=dict(checks=len(z['checks']),version=context['authority_version'],context_fields=sorted(context),contract_fields=sorted(context['contract']),response_fields=sorted(json.loads(body)),note_event_fields=sorted(note),diag_fields=sorted(z['pscd']),present={k:v in public for k,v in vals.items()},linked=True,cleaned=True)
+ with (d/f'run{i}.json').open('x') as w:json.dump(result,w,indent=2)
+ print(i,result,flush=True)
+one(1)
+repeat=sc.diagnostic(inputs[0],'P0')
+assert repeat['status']=='COMMITTED' and repeat['owner_match']
+one(2)
+a,b=seen
+out=dict(same_note_id=a[0]==b[0],same_input=a[1]==b[1],same_source=a[2]==b[2],same_body=a[3]==b[3],same_summary=a[4]==b[4],repeat_same_source=repeat['source_id']==a[2],repeat_match=repeat['owner_match'],different_context_fields=sorted(k for k in a[5] if a[5][k]!=b[5][k]))
+with dest.open('x') as w:json.dump(out,w,indent=2)
+print(out)

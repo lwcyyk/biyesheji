@@ -1,0 +1,56 @@
+from pathlib import Path
+import sys,tempfile,json,sqlite3
+from contextlib import closing
+d=Path(__file__).resolve().parent
+sys.path.insert(0,str(Path('凭据管理系统_R455维护版/base/core/src').resolve()))
+from auth_lifecycle.online_state.lab import Laboratory
+for label in ['after_admit','cancel','after_release','after_effect','recorded']:
+ out=d/(label+'.json')
+ if out.exists():continue
+ point='after_admit' if label=='cancel' else label
+ with tempfile.TemporaryDirectory() as tmp:
+  root=Path(tmp)/'lab'
+  lab=Laboratory(root)
+  def state():
+   s=lab.client().call('recover',{})
+   assert s['status']=='RECOVERED'
+   g,=s['approvals']
+   q,=s['requests']
+   return [s['version'],q['phase'],g['spent'],g['reserved'],len(s['obligations'])]
+  def count():
+   f=root/'provider/truth.jsonl'
+   return len(f.read_bytes().splitlines()) if f.exists() else 0
+  try:
+   lab.start_all(None if label=='recorded' else point)
+   scope=dict(task='Btest',account='trial',audience='local_project',generation='v2')
+   g=lab.client().call('grant',dict(**scope,approval_op='approval_test',caller='agentB',operations=['consume'],budget=1,material='synthetic_ref_test'))
+   assert g['status']=='GRANTED'
+   req=dict(**scope,rid='trial_read',operation='consume',handle=g['handle'],payload={'value':2})
+   job=lab.async_call('agentB','call',req)
+   if label!='recorded':
+    lab.wait_barrier(point)
+    lab.stop('controller')
+    assert job.result(timeout=12)['status']=='UNKNOWN'
+   else:assert job.result(timeout=12)['status']=='RESULT_AVAILABLE'
+  finally:lab.close()
+  assert all(x.poll() is not None for x in lab.processes.values())
+  before=count()
+  lab=Laboratory(root,create=False)
+  try:
+   lab.start_all()
+   initial=state()
+   if label=='cancel':
+    assert lab.client().call('revoke',dict(grant_id=g['grant_id'],revoke_op='stop_test'))['status']=='LOCAL_REVOKE_COMMITTED'
+   if label in ('after_release','after_effect'):
+    z=lab.client().call('deliver',dict(rid=req['rid']))
+   else:z=lab.client('agentB').call('call',req)
+   final=state()
+   after=count()
+  finally:lab.close()
+  assert all(x.poll() is not None for x in lab.processes.values())
+  with closing(sqlite3.connect((root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as c:
+   ops=[[v,o,json.loads(e)['result']['status']] for v,o,e in c.execute('select version,operation,projection from authority_events order by version')]
+  result=dict(initial=initial,final=final,effects=[before,after],reply=z['status'],ops=ops)
+ assert not root.exists()
+ with out.open('x') as f:json.dump(result,f,indent=2)
+ print(label,result,flush=True)

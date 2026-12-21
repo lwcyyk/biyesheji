@@ -1,0 +1,47 @@
+import sys,json,base64,gzip,os,tempfile,subprocess,hashlib
+from pathlib import Path
+assert os.getuid()==65534
+cert=sys.stdin.readline()
+pem=json.loads(cert)
+print('ready',flush=True)
+a=json.load(sys.stdin)
+out=[]
+with tempfile.TemporaryDirectory() as tmp:
+ p=Path(tmp)
+ c=p/'cert'
+ c.write_text(pem,encoding='ascii')
+ for x in a:
+  signed=gzip.decompress(base64.b64decode(x['data']))
+  doc=p/'doc'
+  doc.write_bytes(signed)
+  cp=subprocess.run(['openssl','cms','-verify','-binary','-inform','DER','-nointern','-certfile',str(c),'-CAfile',str(c),'-purpose','any','-content',str(doc)],input=base64.b64decode(x['sig']),capture_output=True,timeout=12)
+  assert cp.returncode==0 and cp.stdout==signed
+  if 'row' in x:
+   body=gzip.decompress(base64.b64decode(x['row']))
+   lines=signed.splitlines()
+   assert [line.split()[1] for line in lines]==[('%02d.json'%i).encode() for i in range(1,13)]
+   fn='%02d.json'%x['v']
+   (p/fn).write_bytes(body)
+   checked=subprocess.run(['sha256sum','--check','--strict','-'],input=lines[x['v']-1]+b'\n',cwd=p,capture_output=True)
+   assert checked.returncode==0
+  else:body=signed
+  rows=json.loads(body)
+  first,last=rows[0][0],rows[-1][0]
+  assert [v for v,o,e in rows]==list(range(first,last+1))
+  v=x['v']
+  assert first<=v<=last
+  _,op,e=rows[v-first]
+  ans=None
+  if 'target' in x:
+   t=x['target']
+   assert t['cut']==v and v==11 and op=='revoke'
+   assert e['result']=={'status':'LOCAL_REVOKE_COMMITTED','grant_id':t['stop']}
+   g,=[g for g in e['state']['approvals'] if g['grant_id']==t['origin']['grant_id']]
+   stop,=[g for g in e['state']['approvals'] if g['grant_id']==t['stop']]
+   q,=[q for q in e['state']['requests'] if q['rid']==t['rid']]
+   assert all(t[k]==q[k] for k in ('rid','attempt_id','origin','digest','release_version'))
+   assert not stop['active'] and all(g[k]==value for k,value in q['origin'].items())
+   assert q['phase'] in ('QUARANTINED','RESULT_AVAILABLE') and (q['phase']=='RESULT_AVAILABLE')==g['active']
+   ans=g['active']
+  out.append([first,last,v,ans,hashlib.sha256(body).hexdigest()])
+print(json.dumps(out))

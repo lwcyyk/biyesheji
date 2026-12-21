@@ -1,0 +1,58 @@
+from pathlib import Path
+import sys,json,itertools,hashlib,collections
+d=Path(__file__).resolve().parent
+p=Path('auth-lifecycle').resolve()
+sys.path.insert(0,str(p/'src'))
+from auth_lifecycle.b import model,_kernel as k,checker
+base=p/'results/experiments/pilot02'
+def archive(n,name):
+ f=next(d.parent.glob(f'R{n}_*'))/name
+ assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((f.parent/'核对清单.json').read_bytes())[name]
+ return json.loads(f.read_bytes())
+for f,h in json.loads((base/'source_hashes.json').read_bytes()).items():
+ if f.startswith('src/auth_lifecycle/b/'):assert hashlib.sha256((p/f).read_bytes()).hexdigest()==h
+T=archive(517,'支持记录.json')
+records=[]
+for key in archive(498,'可行交付.json'):
+ spec=json.loads((base/'models'/(key+'.json')).read_bytes())
+ assert hashlib.sha256(json.dumps(spec,sort_keys=True,separators=(',',':')).encode()).hexdigest()==key
+ for pair,catalog in T.items():
+  R,L=['t'+a for a in pair]
+  P=sorted(set(spec['tasks'])-{R,L})
+  sc=dict(remote=[R],local=[L],preserve=P)
+  spec['scenarios']={'stop':sc}
+  m=model.prepare(spec)
+  for pat,z in catalog.items():
+   if not z['P']:continue
+   cfg=sorted('t'+str(i)+'_'+t for i,a in enumerate(pat) for t in ['own','shared'] if a in ('d',t[0]))
+   refs,st,setup,cost=k.configuration(m,cfg)
+   prefix=['gate:broker:'+R,'gate:broker:'+L,'revoke:'+R]
+   for act in prefix:
+    st,err=k.transition(m,cfg,st,sc,act)
+    assert not err
+   assert st[3]==z['Q']
+   options=[sorted({g for c in cfg if m['paths'][c]['task']==i for g in m['paths'][c]['grants']}) for i in [L]+P]
+   assert all(set(s)<=st[0] for s in options)
+   for used in itertools.product(*options):
+    idle=sorted(st[0]-set(used))
+    for order in itertools.permutations(idle):
+     suffix=['revoke:'+x for x in order]
+     cert=dict(configuration=cfg,setup=setup,plans={'stop':prefix+suffix})
+     chk=checker.check_delivery(m,cert)
+     assert chk['verdict']=='ACCEPTED'
+     cur=st
+     for act in suffix:
+      cur,err=k.transition(m,cfg,cur,sc,act)
+      assert not err and set(used)<=cur[0] and k.live(m,cfg,cur,L,native=True)
+     assert set(used)==cur[0] and k.final(m,cfg,cur,sc)
+     vulnerable=[]
+     for g in cur[0]:
+      alt=(cur[0]-{g},)+cur[1:]
+      if not all(k.live(m,cfg,alt,t) for t in P):vulnerable.append(g)
+     assert cur[3]==z['Q']+len(idle)==chk['metrics']['worst_lifecycle_requests']
+     records.append(dict(model=key[:8],pair=pair,config=pat,kind='o'+pat[int(pair[1])]+'dd',chosen=used,idle=order,Q=cur[3],retained=len(cur[0]),P_robust=not vulnerable))
+print(len(records),'ordered deliveries')
+for name in ['osdd','oodd','oddd']:
+ x=[q for q in records if q['kind']==name and q['model']==records[0]['model'] and q['pair']=='01']
+ print(name,collections.Counter((len(q['idle']),q['Q'],q['retained'],q['P_robust']) for q in x if list(q['idle'])==sorted(q['idle'])))
+with (d/'清理结果.json').open('x') as f:json.dump(records,f)

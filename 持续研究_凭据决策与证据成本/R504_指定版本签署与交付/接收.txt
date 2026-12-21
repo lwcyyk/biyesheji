@@ -1,0 +1,45 @@
+import os,sys,tempfile,subprocess,json,base64,gzip
+from pathlib import Path
+assert os.getuid()==65534
+pin=json.loads(sys.stdin.readline())
+t=pin['target']
+assert t['cut']==11 and t['stop']!=t['origin']['grant_id']
+print('ready',flush=True)
+packet=json.load(sys.stdin)
+assert set(packet)=={'sig','data'}
+doc=gzip.decompress(base64.b64decode(packet['data']))
+sig=base64.b64decode(packet['sig'])
+with tempfile.TemporaryDirectory() as tmp:
+ f=Path(tmp)/'public.pem'
+ f.write_text(pin['cert'],encoding='ascii')
+ payload=Path(tmp)/'doc'
+ payload.write_bytes(doc)
+ cp=subprocess.run(['openssl','cms','-verify','-binary','-inform','DER','-nointern','-certfile',str(f),'-CAfile',str(f),'-purpose','any','-content',str(payload)],input=sig,capture_output=True,timeout=10)
+ assert cp.returncode==0 and cp.stdout==doc
+rows=json.loads(doc)
+if isinstance(rows,dict):
+ assert set(rows)=={'target','value'} and rows['target']==t and type(rows['value']) is bool
+ answer=rows['value']
+ grants=0
+ versions=[]
+else:
+ versions=[i for i,_,_ in rows]
+ assert versions in ([11],[12],list(range(1,13)))
+ grants=len({g['grant_id'] for i,o,e in rows for g in e['state']['approvals']})
+ answer=None
+ for i,op,e in rows:
+  if i!=t['cut']:continue
+  assert op=='revoke' and e['result']==dict(grant_id=t['stop'],status='LOCAL_REVOKE_COMMITTED')
+  s=e['state']
+  a,=[g for g in s['approvals'] if g['grant_id']==t['stop']]
+  b,=[g for g in s['approvals'] if g['grant_id']==t['origin']['grant_id']]
+  q,=[q for q in s['requests'] if q['rid']==t['rid']]
+  assert not a['active'] and all(q[k]==t[k] for k in ('rid','attempt_id','origin','digest','release_version'))
+  assert all(b[k]==v for k,v in q['origin'].items())
+  assert q['phase'] in ('QUARANTINED','RESULT_AVAILABLE') and b['active']==(q['phase']=='RESULT_AVAILABLE')
+  answer=b['active']
+ if len(rows)==12:
+  assert [o for i,o,e in rows if i in (10,11,12)]==['revoke']*3
+  assert rows[8][2]['state']['requests'][0]['phase']=='RESULT_AVAILABLE'
+  assert rows[11][2]['state']['requests'][0]['phase']=='QUARANTINED'
+print(json.dumps(dict(answer=answer,versions=versions,grants=grants,raw=len(doc),sig=len(sig),compressed=len(base64.b64decode(packet['data'])),cms=True,uid=os.getuid())))
