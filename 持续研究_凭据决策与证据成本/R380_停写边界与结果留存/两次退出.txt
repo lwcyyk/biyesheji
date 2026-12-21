@@ -1,0 +1,68 @@
+from pathlib import Path
+import tempfile,hashlib,json,sys,shutil,time
+d=Path(__file__).parent.resolve()
+base=Path('凭据管理系统_R153维护版')
+for f,h in json.loads((base/'manifest.json').read_bytes()).items():
+ assert hashlib.sha256((base/f).read_bytes()).hexdigest()==h
+out=d/'连续两次.json'
+assert not out.exists()
+with tempfile.TemporaryDirectory(prefix='r380-repeat-') as tmp:
+ root=Path(tmp)/'src'
+ shutil.copytree(base/'base/core/src',root,ignore=shutil.ignore_patterns('__pycache__'))
+ file=root/'auth_lifecycle/online_state/services.py'
+ txt=file.read_text('utf-8')
+ anchor='            self.results[payload["attempt_id"]] = result'
+ assert txt.count(anchor)==1
+ txt=txt.replace(anchor,'''            if payload['rid'] in ('A1','A2'):
+                gate=self.root/'provider'/(payload['rid']+'.sync')
+                gate.touch()
+                deadline=time.monotonic()+30
+                while not gate.with_suffix('.go').exists():
+                    if time.monotonic()>deadline:raise TimeoutError()
+                    time.sleep(.005)
+'''+anchor)
+ file.write_text(txt,encoding='utf-8')
+ sys.path.insert(0,str(root))
+ from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+ lab=Laboratory(Path(tmp)/'lab')
+ def lines(name):
+  p=lab.root/'provider'/name
+  return p.read_bytes().splitlines() if p.exists() else []
+ def counts():
+  return [len(lines('encrypted_results.jsonl')),len(lines('truth.jsonl'))]
+ result=dict(stops=[],initial=[],calls=[])
+ try:
+  lab.start_all()
+  user=lab.client()
+  a=user.call('grant',approval('A','g0',2))
+  b=user.call('grant',approval('B','g1',1))
+  for rid in ('A1','A2'):
+   child=lab.processes['provider']
+   pending=lab.async_call('agentA','call',request_for(a['handle'],'A','g0',rid))
+   deadline=time.monotonic()+12
+   while not (lab.root/'provider'/(rid+'.sync')).exists():
+    assert time.monotonic()<deadline
+    time.sleep(.005)
+   lab.stop('provider')
+   assert child.poll() is not None
+   result['stops'].append(counts())
+   result['initial'].append(pending.result(timeout=12)['status'])
+   lab.start('provider')
+  assert user.call('revoke',dict(grant_id=a['grant_id'],revoke_op='stopA'))['status']=='LOCAL_REVOKE_COMMITTED'
+  assert lab.client('agentB').call('call',request_for(b['handle'],'B','g1','B1'))['status']=='RESULT_AVAILABLE'
+  pre=user.call('status',{})
+  for rid in ('A1','A2'):
+   result['calls'].append(user.call('deliver',dict(rid=rid))['status'])
+  post=user.call('status',{})
+  assert pre['approvals']==post['approvals']
+  for x in pre['requests']:
+   y=next(q for q in post['requests'] if q['rid']==x['rid'])
+   assert all(x[k]==y[k] for k in ('rid','origin','digest','attempt_id','release_version'))
+  result.update(versions=[pre['version'],post['version']],phases={q['rid']:q['phase'] for q in post['requests']},due=sorted(post['obligations']),totals=counts(),effect_rows=[json.loads(row)['rid'] for row in lines('truth.jsonl')])
+  lab.stop('provider');lab.start('provider')
+  assert counts()==result['totals'] and user.call('status',{})==post
+  assert result['calls']==['QUARANTINED']*2 and result['totals']==[3,1] and result['effect_rows']==['B1']
+ finally:lab.close()
+assert not Path(tmp).exists()
+with out.open('x') as f:json.dump(result,f,indent=2)
+print(result)

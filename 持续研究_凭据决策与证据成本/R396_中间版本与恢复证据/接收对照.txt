@@ -1,0 +1,41 @@
+import sys,os,base64,json,gzip,tempfile,subprocess,time
+from pathlib import Path
+assert os.getuid()==65534
+p=json.load(sys.stdin)
+with tempfile.TemporaryDirectory(prefix='r396-check-') as temp:
+ d=Path(temp)
+ cert=d/'source.pem';cert.write_text(p['certificate'],encoding='ascii')
+ def verify(msg):
+  content=gzip.decompress(base64.b64decode(msg['body']))
+  sig=base64.b64decode(msg['signature'])
+  f=d/'document.json';f.write_bytes(content)
+  start=time.monotonic_ns()
+  cp=subprocess.run(['openssl','cms','-verify','-binary','-inform','DER','-nointern','-certfile',str(cert),'-CAfile',str(cert),'-purpose','any','-content',str(f)],input=sig,capture_output=True,check=True,timeout=15)
+  assert cp.stdout==content
+  return json.loads(content),round((time.monotonic_ns()-start)/1e6,3)
+ previous=[];obs=[]
+ for item in p['versions']:
+  rows,ms=verify(item['full'])
+  assert [v for v,op,e in rows]==list(range(1,len(rows)+1))
+  assert rows[:len(previous)]==previous and len(rows)>len(previous)
+  previous=rows
+  cur=rows[-1][2]['state']['requests']
+  batch,bms=verify(item['batch'])
+  phases=[];kinds=[];single_ms=[]
+  for roster,msg,both in zip(p['roster'],item['single'],batch,strict=True):
+   pair,tm=verify(msg)
+   single_ms.append(tm)
+   assert pair==both
+   q,check=pair
+   assert q['verification_ref']==check['verification_ref']
+   assert check['authority_revision']==len(rows) and check['outcome']=='MATCHED_AT_TRUSTED_SOURCE'
+   row,=[r for r in cur if r['rid']==roster['rid']]
+   assert set(row)=={'rid','digest','origin','phase','attempt_id','release_version'}
+   assert q['rid']==check['rid']==roster['rid']
+   assert row['digest']==q['request_digest']==check['request_digest']==roster['digest']
+   assert all(row[k]==q[k]==roster[k] for k in ['origin','attempt_id','release_version'])
+   assert row['phase']==q['phase']
+   assert 'authority_instance' not in q and 'authority_instance' not in check
+   phases.append(q['phase']);kinds.append(q['material_kind'])
+  obs.append(dict(version=len(rows),full_ms=ms,batch_ms=bms,single_ms=single_ms,phases=phases,kinds=kinds,full_requests=len(cur),prefix_checked=len(obs)>0))
+ print(json.dumps(obs))

@@ -1,0 +1,84 @@
+from pathlib import Path
+import hashlib,json,sys,time
+d393=Path(__file__).parent.resolve()
+old=next(d393.parent.glob('R226_*'))
+f=old/'三项原入口角色复核.txt'
+assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((old/'核对清单.json').read_bytes())[f.name]
+first=int(sys.argv[1]);sep=int(sys.argv[2])
+assert first in (2,3) and sep in (0,1)
+out=d393/f'{first}-{sep}.json'
+assert not out.exists()
+pre=f.read_text('utf-8-sig').split("            act('grant',i,role='A',budget=4)")[0].replace('range(3):','range(1):').replace('r226-role-views-','r393-demo-')
+exec(pre+"""
+            act('grant',i,role='A',budget=first)
+            for _ in range(first):act('execute',i,role='A',op='observe')
+            act('revoke',i,role='A')
+            act('grant',i,role='A',budget=5-first-sep)
+            for _ in range(4-first):act('execute',i,role='A',op='observe')
+            if sep:
+                act('revoke',i,role='A')
+                act('grant',i,role='A',budget=1)
+            act('execute',i,role='A',op='stage')
+            act('grant',i,role='B',budget=2)
+            act('revoke',i,role='A')
+            x=m.data['items'][i]
+            rids=[q['rid'] for q in x['pending']]
+            assert len(set(rids))==4
+            root=m.lab.main.root
+            def sql():return len((root/'authority/database_ops.jsonl').read_bytes().splitlines())
+            def budget(view):
+                return [[sum(g[k] for g in view['approvals'] if g['caller']==actor) for k in ['limit','spent','reserved']] for actor in ['agentA','agentB']]
+            data=dict(first=first,sep=sep,setup_sql=sql(),checks=[],settles=[])
+            def review():
+                start=sql()
+                joint.verification_job(m,body('jointCheck',i,mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+                j=x['joint']
+                data['checks'].append(dict(state=j['state'],count=j['unknown'],all_unknown=sum(t['phase']=='UNKNOWN' for t in x['pending']),p0=j.get('diagnosis',{}).get('status'),sql=sql()-start))
+                return j
+            def settle(q):
+                start=sql()
+                act('settle',i,rid=q)
+                data['settles'].append(sql()-start)
+            j=review()
+            if j['state']=='BLOCKED':
+                assert j['unknown']==2
+                settle(rids[first])
+                j=review()
+            assert j['state']=='REVIEWED' and j['diagnosis']['status']=='COMMITTED'
+            act('transfer',i,ref=j['id'],confirm=True)
+            data['handoff_open']=j['switch']['open']
+            for op in ['publish','consume']:act('execute',i,role='B',op=op)
+            assert x['applied']==j['consumption']['commit']==j['publication']['commit']==system.head(m.repo,i)
+            assert j['consumption']['usedReviewedApproval'] and j['publication']['usedReviewedApproval']
+            data['before_last_settles']=[q['phase'] for q in x['pending']]
+            for q in x['pending']:
+                if q['phase']=='UNKNOWN':settle(q['rid'])
+            data['final_sql']=sql()
+            view=m.lab.view()
+            data.update(final_version=view['version'],budget=budget(view),due=len(view['obligations']))
+            target,=[q for q in view['requests'] if q['rid']==rids[-1]]
+            org=target['origin']
+            m.lab.close()
+            from auth_lifecycle.online_state.storage import AuthorityStore
+            from auth_lifecycle.online_state.dsat_authority_read import ReadScope,TrustedReadContext,read_dsat_authority_snapshot
+            store=AuthorityStore(root/'authority',root/'secure/authority.key')
+            try:
+                scope=ReadScope(i,org['audience'],(org['task'],),('agentA',),(org['generation'],))
+                ctx=TrustedReadContext.from_host(store,scope,principal_ref='audit:owner',producer_ref='fixture',authority_locator_ref='lab',clock_epoch_ref='clock',source_kind='SYNTHETIC_ONLY')
+                stage=read_dsat_authority_snapshot(store,scope,ctx)
+                z=stage.to_dict()
+                assert z['status']=='STAGING_READY_WITH_GAPS' and z['authority_revision']==view['version']
+                data['scope']=[[q['operation'],rids.index(q['rid'])+1 if q['rid'] in rids else None,q['phase']] for q in sorted(z['requests'],key=lambda a:a['release_version'])]
+                data['bytes']=len(stage.to_json())
+            finally:store.connection.close()
+            act('lock')
+            act('open',password=password)
+            x=m.data['items'][i]
+            data.update(reopened=x['joint']['state'],applied=x['applied']==system.head(m.repo,i),phases=[q['phase'] for q in x['pending']])
+    finally:
+        m.lock()
+        m.guard.stream.close()
+assert not Path(tmp).exists()
+with out.open('x') as w:json.dump(data,w,indent=2)
+print(out.name,data['checks'],data['scope'],data['final_sql'],flush=True)
+""")

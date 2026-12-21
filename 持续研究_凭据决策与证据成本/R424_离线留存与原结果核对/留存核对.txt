@@ -1,0 +1,101 @@
+from pathlib import Path
+import sys,tempfile,json
+sys.path.insert(0,str(Path('凭据管理系统_R153维护版/base').resolve()))
+import workbench
+from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+from auth_lifecycle.online_state.storage import AuthorityStore
+from auth_lifecycle.online_state.services import FakeProvider
+from auth_lifecycle.online_state.protocol import digest
+dest=Path(__file__).with_name('留存结果.json')
+assert not dest.exists()
+ids=['A1','A2','A3','A4']
+with tempfile.TemporaryDirectory(prefix='r424-') as tmp:
+ root=Path(tmp)/'lab'
+ def sql():return len((root/'authority/database_ops.jsonl').read_bytes().splitlines())
+ def effects():return (root/'provider/truth.jsonl').read_bytes()
+ def close(lab):
+  lab.close()
+  assert all(p.poll() is not None for p in lab.processes.values())
+ lab=Laboratory(root)
+ try:
+  lab.start_all()
+  user=lab.client()
+  g=user.call('grant',approval('A','g0',4))
+  assert g['status']=='GRANTED'
+  def req(i):return request_for(g['handle'],'A','g0',i)
+  assert lab.client('agentA').call('call',req('A1'))['status']=='RESULT_AVAILABLE'
+  fixture=lab.client('fixture','provider')
+  assert fixture.call('hold',{'enabled':True})['status']=='CONFIGURED'
+  for i in ids[1:3]:assert lab.client('agentA').call('call',req(i))['status']=='UNKNOWN'
+  lab.restart_controller('after_release')
+  pending=lab.async_call('agentA','call',req('A4'))
+  lab.wait_barrier('after_release')
+  lab.restart_controller()
+  assert pending.result(timeout=10)['status']=='UNKNOWN'
+  assert user.call('revoke',dict(grant_id=g['grant_id'],revoke_op='endA'))['status']=='LOCAL_REVOKE_COMMITTED'
+  assert user.call('deliver',dict(rid='A2'))['status']=='QUARANTINED'
+  public=user.call('status',{})
+  assert public['approvals'][0]['spent']==4 and not public['approvals'][0]['active']
+  assert set(public['obligations'])==set(ids)
+  truth=effects()
+  assert len(truth.splitlines())==3
+ finally:close(lab)
+ flags={}
+ bind=('rid','digest','origin','attempt_id','release_version')
+ def audit():
+  n=sql()
+  store=AuthorityStore(root/'authority',root/'secure/authority.key')
+  try:
+   boot=sql()-n
+   n=sql()
+   v,state=store.read_state()
+   cost=sql()-n
+   assert v==public['version']
+   for i in ids:
+    q=state['requests'][i]
+    r,=[row for row in public['requests'] if row['rid']==i]
+    assert all(q[k]==r[k] for k in bind) and q['phase']==r['phase']
+    assert set(r)==set(bind)|{'phase'}
+    held=q['result_material'] is not None
+    assert held==(q['result_digest'] is not None)
+    if held:
+     original={k:q[k] for k in bind}
+     original.update(material=q['result_material'],outcome='OK')
+     assert digest(original)==q['result_digest']
+    flags[i]=dict(phase=q['phase'],stored=held,digest_matches=True if held else None)
+   provider=FakeProvider(root,{})
+   for i in ids:
+    q=state['requests'][i]
+    packet=provider.call('lookup',{k:q[k] for k in bind},'adapter')
+    found=packet['status']=='PROVIDER_RESULT'
+    assert found==(i!='A4')
+    if found:
+     assert all(packet[k]==q[k] for k in bind)
+     if flags[i]['stored']:
+      assert packet['material']==q['result_material'] and packet['outcome']=='OK'
+    flags[i].update(provider_retained=found,same_result=True if flags[i]['stored'] else None)
+   return dict(version=v,boot_sql=boot,read_sql=cost,public_fields=sorted(r))
+  finally:store.connection.close()
+ info=audit()
+ lab=Laboratory(root,create=False)
+ try:
+  lab.start('authority')
+  lab.start('controller')
+  user=lab.client()
+  assert user.call('recover',{})==public
+  for online in [False,True]:
+   if online:lab.start('provider')
+   for i in ids:
+    n=sql()
+    rep=user.call('deliver',dict(rid=i))
+    flags[i]['live' if online else 'offline']=[rep['status'],sql()-n]
+   if not online:assert user.call('status',{})==public
+  final=user.call('status',{})
+  assert final['approvals']==public['approvals'] and effects()==truth
+  assert set(final['obligations'])==set(ids)
+  for r in final['requests']:flags[r['rid']]['end']=r['phase']
+  info.update(final_version=final['version'],effects=3,open_count=len(final['obligations']),rows=flags)
+ finally:close(lab)
+assert not root.exists()
+with dest.open('x') as f:json.dump(info,f,indent=2)
+print(info)

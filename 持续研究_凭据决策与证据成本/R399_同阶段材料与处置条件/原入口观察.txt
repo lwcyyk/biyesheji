@@ -1,0 +1,50 @@
+from pathlib import Path
+import os,sys,tempfile,json,inspect,textwrap,hashlib
+d=Path(__file__).parent
+sys.path[:0]=[str(Path('auth-lifecycle/src').resolve()),str(Path('auth-lifecycle/tests').resolve())]
+import test_native_casdoor as fixture
+from auth_lifecycle.online_state.dsat_authority_read import ReadScope,TrustedReadContext,read_dsat_authority_snapshot
+for name in ['storage.py','dsat_authority_read.py']:
+ paths=[Path(b)/'src/auth_lifecycle/online_state'/name for b in ('auth-lifecycle','凭据管理系统_R153维护版/base/core')]
+ assert paths[0].read_bytes()==paths[1].read_bytes()
+def read(store):
+ scope=ReadScope('synthetic_account','l1-client-0',('A',),('agentA',),('g0',))
+ ctx=TrustedReadContext.from_host(store,scope,principal_ref='audit:owner',producer_ref='fixture',authority_locator_ref='lab',clock_epoch_ref='clock',source_kind='SYNTHETIC_ONLY')
+ n=store.operations
+ z=read_dsat_authority_snapshot(store,scope,ctx).to_dict()
+ assert store.operations-n==1 and z['status']=='STAGING_READY_WITH_GAPS',z['status']
+ q,=z['requests'];g,=z['grants']
+ assert not g['active'] and q['operation']=='issue' and q['material_present']
+ return dict(version=z['authority_revision'],phase=q['phase'],operation=q['operation'],kind=q['material_kind'],present=q['material_present'],spent=g['spent'],due=len(z['legacy_obligations']),receipts=[[r['disposal_ref'],r['phase']] for r in z['disposals']])
+def prepare(store,op):
+ n=store.operations
+ y=store.call('prepare_disposal',dict(rid='A0',disposal_op=op))
+ return dict(status=y['status'],reason=y.get('reason'),send=y['send'],sql=store.operations-n)
+src=textwrap.dedent(inspect.getsource(fixture.NativeAdapterTests.test_synthetic_native_scorer_positive_and_bad_acceptance_negative))
+src=textwrap.dedent(src[src.index('    store ='):src.index('    store.call("prepare_disposal"')])
+assert src.count('recorded = store.call')==1
+src=src.replace('    recorded = store.call',"""    if task=='A' and legacy:
+        result['material']='synthetic_result_fixture'
+    recorded = store.call""")
+rows=[]
+for mode in ['legacy','fresh','same','other']:
+ with tempfile.TemporaryDirectory(prefix='r399-synth-') as tmp:
+  os.environ['NATIVE_TEST_ROOT']=tmp
+  test=fixture.NativeAdapterTests('test_synthetic_native_scorer_positive_and_bad_acceptance_negative')
+  try:
+   test.setUp()
+   env=dict(vars(fixture),self=test,legacy=mode=='legacy')
+   exec(src,env)
+   store=env['store']
+   assert isinstance(env['gateway'].http,fixture.Mock)
+   past=None
+   if mode in ['same','other']:past=prepare(store,'d' if mode=='same' else 'prior')
+   before=read(store)
+   current=prepare(store,'d')
+   after=read(store)
+   assert env['gateway'].http.call.call_count==2
+   rows.append(dict(mode=mode,past=past,before=before,result=current,after=after))
+   print(mode,before,current,after['receipts'])
+  finally:test.doCleanups()
+ assert not Path(tmp).exists()
+with (d/'四组结果.json').open('x') as f:json.dump(rows,f,indent=2)

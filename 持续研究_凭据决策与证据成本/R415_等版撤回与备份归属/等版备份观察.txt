@@ -1,0 +1,81 @@
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import sys,json,secrets,tempfile,copy,base64
+sys.path.insert(0,str(Path('凭据管理系统_R153维护版/base').resolve()))
+import maintenance as app
+d=Path(__file__).resolve().parent
+def trial(winner,retry):
+ with tempfile.TemporaryDirectory(prefix='r415-') as tmp:
+  m=app.Manager(Path(tmp)/'test')
+  pw=secrets.token_urlsafe(25)
+  i=''
+  def call(action,**kw):
+   z=m.state()
+   return m.api(dict(action=action,session=z.get('session'),version=z.get('version'),id=i,**kw))
+  def flags():
+   a=m.state()['items'][0]['assign']
+   return {r:[a[r][k] for k in ('present','active','stop')] for r in 'AB'}
+  def view():
+   z=m.lab.view()
+   a={r['caller'][-1]:r['active'] for r in z['approvals']}
+   return [z['version'],a]
+  try:
+   call('create',password=pw)
+   i=call('add',name='样例',kind='密码',site='sample.test',account='test',secret=secrets.token_urlsafe(24))['focus']
+   call('send')
+   for r in 'AB':call('grant',role=r,budget=3)
+   lab=m.lab.main
+   root=lab.root
+   start=copy.deepcopy(m.data)
+   raw=m.path.read_bytes()
+   events=m.state()['events']
+   assert app.opened(raw,m.key,m.salt)==start and view()==[2,{'A':True,'B':True}]
+   with ThreadPoolExecutor(max_workers=1) as ex:
+    for r in 'AB':
+     gate='after_revoke_commit' if r==winner else 'before_revoke'
+     lab.restart_controller(gate)
+     job=ex.submit(call,'revoke',role=r)
+     lab.wait_barrier(gate)
+     lab.stop('controller')
+     err=job.exception(timeout=5)
+     assert isinstance(err,ValueError) and '撤回结果未确认' in str(err)
+     assert m.path.read_bytes()==raw and m.data==start and m.state()['events']==events
+   call('restart')
+   live=view()
+   assert live==[3,{r:r!=winner for r in 'AB'}]
+   restart=m.data['history'][-1]
+   assert restart['detail']=='已重读权威版本 3'
+   result=dict(winner=winner,retry=retry,unchanged_after_each_loss=True,restart=restart['detail'],live=live,local=flags())
+   if retry:call('revoke',role='A')
+   result['after']=view()
+   packed=call('backup',confirmPassword=pw)
+   blob=base64.b64decode(packed['backup'])
+   data,_,_=app.unseal(blob,pw)
+   assert data==m.data and blob==m.path.read_bytes()
+   h=len(start['history'])
+   extra=data['history'][h:]
+   expected=['重启控制器']+(['撤回任务甲'] if retry else [])+['导出加密备份']
+   assert [e['action'] for e in extra]==expected
+   check=copy.deepcopy(start)
+   check['history'].extend(extra)
+   if retry:check['items'][i]['assign']['A']['stop']=True
+   assert check==data
+   assert packed['events']==data['history'][::-1]
+   result.update(added=expected,items_equal=(start['items']==data['items']),backup_flags=flags(),full_delta_checked=True)
+   call('lock')
+   assert not root.exists()
+   call('open',password=pw)
+   assert m.data['items']==data['items'] and m.data['history'][:-1]==data['history']
+   result['reopen']=flags()
+  finally:
+   m.lock()
+   m.guard.stream.close()
+ assert not Path(tmp).exists()
+ return result
+for retry in [False,True]:
+ for winner in 'AB':
+  path=d/(winner+str(int(retry))+'.json')
+  if path.exists():continue
+  r=trial(winner,retry)
+  with path.open('x',encoding='utf8') as f:json.dump(r,f,indent=2,ensure_ascii=False)
+  print(path.name,r['live'],r['after'],r['reopen'],flush=True)

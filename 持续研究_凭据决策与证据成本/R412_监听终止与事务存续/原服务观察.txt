@@ -1,0 +1,95 @@
+from pathlib import Path
+from unittest.mock import patch
+import sys,tempfile,time,threading,json,sqlite3
+sys.path.insert(0,str(Path('auth-lifecycle/src').resolve()))
+from auth_lifecycle.online_state import services as sv
+from auth_lifecycle.online_state.lab import Laboratory,approval
+d=Path(__file__).parent
+def wait(test):
+ end=time.monotonic()+9
+ while not test():
+  assert time.monotonic()<end
+  time.sleep(.005)
+def events(f):
+ return [json.loads(x) for x in f.read_bytes().splitlines()] if f.exists() else []
+def observe(mode):
+ with tempfile.TemporaryDirectory(prefix='r412-') as tmp:
+  root=Path(tmp)/'test'
+  lab=Laboratory(root)
+  owned={}
+  factory=sv.ThreadingHTTPServer
+  store=sv.AuthorityStore
+  def capture(*args,**kw):
+   owned['server']=factory(*args,**kw)
+   return owned['server']
+  def retain(*args,**kw):
+   owned['store']=store(*args,**kw)
+   return owned['store']
+  conn=None
+  listener=None
+  path=root/'authority'
+  rpc=path/'transport.jsonl'
+  ops=path/'database_ops.jsonl'
+  try:
+   if mode=='process':lab.start('authority')
+   else:
+    with patch.object(sv,'ThreadingHTTPServer',capture),patch.object(sv,'AuthorityStore',retain):
+     listener=threading.Thread(target=sv.serve,args=('authority',root),daemon=True)
+     listener.start()
+     wait(lambda:(root/'control/authority_ready.json').exists())
+   lab.start('controller')
+   g=lab.client().call('grant',approval('A','g0',3))
+   assert g['status']=='GRANTED'
+   conn=sqlite3.connect(path/'authority.db',isolation_level=None)
+   def version():return conn.execute('SELECT version FROM authority_state').fetchone()[0]
+   conn.execute('BEGIN IMMEDIATE')
+   v=version()
+   count=len(events(ops))
+   job=lab.async_call('user','revoke',dict(revoke_op='withdrawA',grant_id=g['grant_id']))
+   wait(lambda:len(events(ops))>count)
+   entry,=events(ops)[count:]
+   assert entry['kind']=='BEGIN'
+   t=entry['monotonic_ns']
+   def ms():return round((time.monotonic_ns()-t)/1e6,3)
+   lab.stop('controller')
+   reply=job.result(timeout=5)['status']
+   assert reply=='UNKNOWN'
+   if listener:
+    server=owned['server']
+    assert server.daemon_threads
+    server.shutdown()
+    server.server_close()
+    listener.join(timeout=2)
+    assert not listener.is_alive() and server.fileno()==-1
+   else:
+    lab.stop('authority')
+    assert lab.processes['authority'].poll() is not None
+   result=dict(mode=mode,old_reply=reply,stop_ms=ms(),start=v,at_stop=version())
+   def done():return [x for x in events(rpc) if x.get('operation')=='revoke']
+   assert not done()
+   if mode=='timeout':wait(done)
+   result['unlock_ms']=ms()
+   conn.rollback()
+   if listener:
+    wait(done)
+    x,=done()
+    result.update(authority_reply=x['status'],response_ms=round((x['monotonic_ns']-t)/1e6,3))
+    owned['store'].connection.close()
+   result.update(after=version(),history=conn.execute('SELECT version,operation FROM authority_events ORDER BY version').fetchall())
+   lab.start('authority')
+   lab.start('controller')
+   state=lab.client().call('status',{})
+   assert state['status']=='RECOVERED'
+   grant,=state['approvals']
+   result.update(recovered=state['version'],active=grant['active'])
+  finally:
+   if conn:conn.close()
+   lab.close()
+ assert not Path(tmp).exists()
+ return result
+for mode in ['listener','timeout','process']:
+ f=d/(mode+'.json')
+ assert not f.exists()
+ r=observe(mode)
+ with f.open('x') as stream:json.dump(r,stream,indent=2)
+ print(r,flush=True)

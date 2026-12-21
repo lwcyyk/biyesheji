@@ -1,0 +1,90 @@
+from pathlib import Path
+import json,hashlib,sys,time
+from unittest.mock import patch
+from functools import partial
+d=Path(__file__).resolve().parent
+order,remaining=sys.argv[1:]
+assert order in ['SO','OS']
+dest430=d/(order+remaining+'.json')
+assert not dest430.exists()
+f=next(d.parent.glob('R226_*/三项原入口角色复核.txt'))
+assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((f.parent/'核对清单.json').read_bytes())[f.name]
+s=f.read_text('utf-8-sig').split('            if k==1:')[0].replace('range(3):','range(1):')
+cap=None if remaining=='cal' else json.loads((d/'OScal.json').read_bytes())['prefix']+int(remaining)
+s=s.replace("            act('grant',i,role='A',budget=4)","""            with patch.object(system.wb,'Laboratory',partial(system.wb.Laboratory,operation_limit=cap)):
+                act('grant',i,role='A',budget=4)""")
+exec(s+"""
+        act('execute',i,role='B',op='consume')
+        x=m.data['items'][i]
+        assert j['state']=='READ_CONFIRMED' and x['pub']==2 and x['applied']==x['head']==system.head(m.repo,i)
+        assert all(j[k]['usedReviewedApproval'] for k in ('publication','consumption'))
+        print(order,remaining,'P0 and v2 confirmed',flush=True)
+        ref=x['head']
+        act('revoke',i,role='B')
+        act('grant',i,role='A',budget=2)
+        lab=m.lab.main
+        active=m.lab.active
+        def lines(path):return [json.loads(t) for t in path.read_bytes().splitlines()]
+        def cost():return len(lines(lab.root/'authority/database_ops.jsonl'))
+        act('execute',i,role='A',op='observe')
+        active.restart_controller('after_effect')
+        msg=act('execute',i,role='A',op='stage')['message']
+        gate=active.wait_barrier('after_effect')
+        assert '待核' in msg and len(x['versions'])==2
+        act('revoke',i,role='A')
+        act('archive',i)
+        ids430={q['op']:q['rid'] for q in x['pending']}
+        assert set(ids430)=={'observe','stage'} and all(q['phase']=='UNKNOWN' for q in x['pending'])
+        mapping={'O':ids430['observe'],'S':ids430['stage']}
+        def stages(z):return {key:next(q['phase'] for q in z['requests'] if q['rid']==rid) for key,rid in mapping.items()}
+        def local():
+            pack,_,_=system.unseal(m.path.read_bytes(),password)
+            assert pack==m.data
+            return {key:next(q['phase'] for q in pack['items'][i]['pending'] if q['rid']==rid) for key,rid in mapping.items()}
+        before=m.lab.view()
+        assert set(stages(before).values())=={'DISPATCHED_UNKNOWN'} and all(not g['active'] for g in before['approvals'])
+        old_effect=(lab.root/'provider/truth.jsonl').read_bytes()
+        n=cost()
+        assert cap is None or cap-n==int(remaining),(n,cap)
+        detail=[]
+        for index,key in enumerate(order):
+            pos=cost()
+            act('settle',i,rid=mapping[key])
+            result=[e['status'] for e in lines(active.root/'runner/rpc.jsonl') if e.get('operation')=='deliver'][-1]
+            detail.append([key,result,cost()-pos])
+            if index==0:
+                pos=cost()
+                gate.with_suffix('.release').touch()
+                until=time.monotonic()+5
+                while True:
+                    rec=[e for e in lines(active.root/'controller/events.jsonl') if e.get('operation')=='record']
+                    if len(rec)>=3 and rec[-1]['status'] in ('QUARANTINED','RESULT_DUPLICATE'):break
+                    assert time.monotonic()<until,len(rec)
+                    time.sleep(.01)
+                detail.append(['late',rec[-1]['status'],cost()-pos])
+        used=cost()-n
+        end=m.lab.view()
+        assert end['approvals']==before['approvals'] and old_effect==(lab.root/'provider/truth.jsonl').read_bytes()
+        disk=local()
+        act('lock')
+        act('open',password=password)
+        x=m.data['items'][i]
+        assert local()==disk and x['archived'] and not m.runtime and x['joint']['state']=='READ_CONFIRMED'
+        assert x['joint']['consumption']['usedReviewedApproval'] and x['applied']==ref==system.head(m.repo,i)
+        try:
+            act('delete',i,confirm=x['name'],confirmPassword=password)
+            removed=True
+        except ValueError as e:
+            assert '未核结果' in str(e)
+            removed=False
+        act('lock')
+        act('open',password=password)
+        assert (i not in m.data['items'])==removed and system.head(m.repo,i)==ref
+        result=dict(order=order,cap=cap,prefix=n,steps=detail,used=used,initial=before['version'],final=end['version'],authority=stages(end),local=disk,removed=removed,prior_adoption_verified=True,effects_unchanged=True,open=len(end['obligations']))
+    finally:
+        m.lock()
+        m.guard.stream.close()
+""")
+assert not Path(tmp).exists()
+with dest430.open('x',encoding='utf8') as stream:json.dump(result,stream,indent=2)
+print(result)

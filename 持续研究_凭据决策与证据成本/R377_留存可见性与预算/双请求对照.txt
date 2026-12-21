@@ -1,0 +1,62 @@
+from pathlib import Path
+import json,hashlib
+here=Path(__file__).parent.resolve()
+r=next(here.parent.glob('R376_*'))
+f=r/'冷恢复对照.txt'
+assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((r/'核对清单.json').read_bytes())[f.name]
+s=f.read_text('utf-8-sig')
+exec(s.split('case=sys.argv[1]')[0])
+hit,first,cap,order=sys.argv[1:]
+cap=int(cap)
+assert hit in ('A1','A2') and first in ('A1','A2') and order in ['BQR','BRQ','QBR','RBQ']
+dest=here/(hit+'-'+first+'-'+str(cap)+'-'+order+'.json')
+assert not dest.exists()
+exec(s[s.index('with tempfile.TemporaryDirectory'):s.index(' lab=Laboratory(')]+"""
+ lab=Laboratory(base,operation_limit=cap)
+ try:
+  def fault(rid):return 'after_effect' if hit==rid else 'after_release'
+  lab.start_all(fault('A1'))
+  user=lab.client()
+  a=user.call('grant',approval('A','g0',2))
+  b=user.call('grant',approval('B','g1',1))
+  statuses=[]
+  for rid in ['A1','A2']:
+   future=lab.async_call('agentA','call',request_for(a['handle'],'A','g0',rid))
+   lab.wait_barrier(fault(rid))
+   lab.restart_controller(fault('A2') if rid=='A1' else None)
+   statuses.append(future.result(timeout=12)['status'])
+  assert statuses==['UNKNOWN','UNKNOWN']
+  assert user.call('revoke',dict(grant_id=a['grant_id'],revoke_op='stopA'))['status']=='LOCAL_REVOKE_COMMITTED'
+  pre=user.call('status',{})
+  assert pre['status']=='RECOVERED' and effect()==[hit]
+  proj=summary(pre)
+  data=dict(start=proj,cost=sql(),agent_returns=statuses,ops=[],cap=cap,order=order,first=first,held=hit)
+  def track(label,reply):
+   data['ops'].append([label,reply.get('status'),reply.get('reason'),sql()])
+  for op in order:
+   if op=='B':
+    rb=lab.client('agentB').call('call',request_for(b['handle'],'B','g1','B1'))
+    track(op,rb)
+   elif op=='Q':
+    for target in [first,('A2' if first=='A1' else 'A1')]:
+     q=user.call('deliver',dict(rid=target))
+     track(target,q)
+     if q['status']!='UNKNOWN':break
+   else:
+    close(lab)
+    lab=Laboratory(base,create=False)
+    lab.start_all()
+    user=lab.client()
+    track('restart',{})
+  post=user.call('status',{})
+  track('status',post)
+  if post['status']=='RECOVERED':data['final']=summary(post)
+  data['events']=effect()
+  data['tail']=[[x['operation'],x['status']] for x in trace('controller/events.jsonl') if x['event']=='rpc'][-12:]
+  assert data['events'].count(hit)==1 and data['events'].count('A1')+data['events'].count('A2')==1
+  data['joint']=post['status']=='RECOVERED' and rb['status']=='RESULT_AVAILABLE' and data['final']['phases'][hit]=='QUARANTINED' and data['final']['phases']['B1']=='RESULT_AVAILABLE'
+ finally:close(lab)
+assert not base.exists()
+with dest.open('x') as stream:json.dump(data,stream,indent=2)
+print(dest.name,data['cost'],data['ops'],data['joint'],flush=True)
+""")

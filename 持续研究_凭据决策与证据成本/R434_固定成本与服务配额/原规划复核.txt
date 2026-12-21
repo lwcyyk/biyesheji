@@ -1,0 +1,69 @@
+from pathlib import Path
+import json,sys,hashlib
+sys.path.insert(0,str(Path('凭据管理系统_R153维护版/base').resolve()))
+import existing_models as orig
+d=Path(__file__).parent
+base=next(d.parent.glob('R433_*'))
+manifest=json.loads((base/'核对清单.json').read_bytes())
+def state(goal=False):
+ return dict(goal=goal,safe=True,post_inv=goal,obligations=[] if goal else ['required_result'],actions={})
+def service(word,cap):
+ bal=cap
+ bill=[]
+ passed=[]
+ for event in word:
+  fee=1 if event=='R' else 5
+  ok=bal>=(1 if event=='R' else 6)
+  bill.append(fee if ok else 0)
+  passed.append(ok)
+  bal-=bill[-1]
+ return bill,passed
+def model(words,cap,joint):
+ root=state()
+ seg=[]
+ root['actions']['execute']=dict(enabled=True,segments=seg)
+ for word in words:
+  bill,passed=service(word,cap)
+  goal=all(ok or (op=='W' and not joint) for ok,op in zip(passed,word))
+  dest='yes' if goal else 'no'
+  seg.append(dict(obs=dest,to=dest,steps=[dict(cost=v,safe=True) for v in bill]))
+ return dict(initial=[dict(state='start',cost=0)],actions=['execute','STOP'],observations=['yes','no'],states={'start':root,'yes':state(True),'no':state()},source_cap=cap)
+def compare(m,limit):
+ ref=orig.f4_reference.solve(m,1,orig.Meter())
+ assert ref['valid']
+ ok=ref['optimum'] is not None and ref['optimum']<=limit
+ for compact in [True,False]:
+  outcome=orig.f4_dp.decide(m,1,limit,orig.Meter(),compression=compact)
+  assert outcome['valid'] and outcome['feasible']==ok
+  if ok:assert orig.f4_reference.interpret(m,1,outcome['strategy'],orig.Meter(),tree=True)['ok']
+ return ok
+actual={}
+for f in sorted(base.glob('*_*_*.json')):
+ if not f.stem.split('_')[-1].isdigit():continue
+ assert hashlib.sha256(f.read_bytes()).hexdigest()==manifest[f.name]
+ x=json.loads(f.read_bytes())
+ word=''.join('RM' if k.startswith('A') else k for k,c in x['steps'])+'R'
+ cap=x['remaining']
+ bill,passed=service(word,cap)
+ i=0
+ for k,c in x['steps']:
+  j=i+(2 if k.startswith('A') else 1)
+  assert sum(bill[i:j])==c
+  i=j
+ assert sum(bill)==x['cost'] and passed[-1]==(x['readback']=='RECOVERED')
+ a=all(c=='QUARANTINED' for c in x['confirm']) and passed[-1]
+ both=a and ('W' not in word or x['phases']['B1']=='RESULT_AVAILABLE')
+ for joint,goal in enumerate([a,both]):assert compare(model([word],cap,joint),cap)==goal
+ actual[f.stem]=[word,a,both]
+assert len(actual)==9
+groups={'WR':['RMRMWRR'],'RW':['RMRMRWR'],'tail':['RMRMWRR','RMRMRWR'],'mixed':['RMRMWRR','RMRMRWR','RMWRRMR','RMRW RMR'.replace(' ','')]}
+rows=[]
+for group,words in groups.items():
+ for joint in [False,True]:
+  frozen=model(words,17,joint)
+  for limit in range(12,24):
+   fixed=compare(frozen,limit)
+   live=compare(model(words,limit,joint),limit)
+   rows.append(dict(group=group,joint=joint,budget=limit,frozen=fixed,live=live))
+  print(group,joint,[(r['budget'],r['frozen'],r['live']) for r in rows[-12:] if r['live']!=r['frozen']])
+with (d/'原规划复核.json').open('x') as stream:json.dump(dict(original=orig.d2_cost(),actual=actual,groups=groups,rows=rows),stream,indent=2)

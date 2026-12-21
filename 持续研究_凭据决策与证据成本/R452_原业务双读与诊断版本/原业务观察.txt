@@ -1,0 +1,64 @@
+from pathlib import Path
+import hashlib,sys,time,json,os
+from unittest.mock import patch
+d=Path(__file__).resolve().parent
+mode=sys.argv[1]
+assert mode in ['xy','yx']
+out=d/(mode+'.json')
+assert not out.exists()
+root=Path.cwd()
+base=root/'凭据管理系统_R444维护版/base'
+manifest=json.loads((base.parent/'manifest.json').read_bytes())
+assert all(hashlib.sha256((base.parent/k).read_bytes()).hexdigest()==v for k,v in manifest.items())
+sys.path.insert(0,str(base))
+os.chdir(base)
+import sc_scenario as sc,sc_identity,local_inference
+original_paths=[sc_identity.DIST.is_dir(),local_inference.DIR.is_dir()]
+sc_identity.DIST=root/'auth-lifecycle/.runtime/l1/dist'
+local_inference.DIR=root/'业务验收依赖/Qwen2.5-0.5B-Instruct'
+assert all(f.is_file() for f in [sc_identity.DIST/'keycloak/keycloak-26.8.1/lib/quarkus-run.jar',sc_identity.DIST/'java/jdk-21.0.9+10-jre/bin/java.exe',local_inference.DIR/'model_q4.onnx'])
+clock=time.monotonic_ns
+start=clock()
+def ms():return round((clock()-start)/1e6,4)
+views=[]
+full=[]
+diag=[]
+stages=[]
+def notify(z):
+ stages.append([z,ms()])
+ print(z,flush=True)
+orig=sc.system.joint.Pair.view
+original_diag=sc.diagnostic
+def watch(pair):
+ logs=pair.main.root/'authority/database_ops.jsonl'
+ n=len(logs.read_bytes().splitlines())
+ t=ms()
+ v=orig(pair)
+ end=ms()
+ q=len(logs.read_bytes().splitlines())-n
+ caller=sys._getframe(1).f_code
+ g,=[g for g in v['approvals'] if g['caller']=='agentB']
+ views.append(dict(site=caller.co_name,line=sys._getframe(1).f_lineno,start=t,end=end,worker=pair.name,version=v['version'],active=g['active'],remaining=g['limit']-g['spent']-g['reserved'],sql=q))
+ full.append(v)
+ return v
+def timed(*args,**kwargs):
+ t=ms()
+ r=original_diag(*args,**kwargs)
+ diag.append(dict(start=t,end=ms(),status=r.get('status'),owner_match=r.get('owner_match'),profile=r.get('profile')))
+ return r
+order=['publisher','reader'] if mode=='xy' else ['reader','publisher']
+with patch.object(sc.system.joint.Pair,'view',watch),patch.object(sc,'diagnostic',timed):
+ r=sc.run(list(sc.APPROVALS),notify,test_order=order)
+if r['status']!='PASS':
+ print(r.get('failed_at'),r.get('error'),flush=True)
+ raise RuntimeError('uncompleted synthetic run')
+assert all(e['pass'] for e in r['checks']) and r['cleaned']
+indices=[i for i,x in enumerate(views) if x['site']=='run']
+assert len(indices)==4,indices
+a,b,c,e=indices
+same=full[a]==full[b]
+assert full[c]==full[e]
+summary=dict(mode=mode,original_paths=original_paths,views=views,indices=indices,same=same,diag=diag,stages=stages,checks=r['checks'],cleaned=r['cleaned'],status=r['status'],matched=r['handoff']['matched'],branch=r['planning']['branch']['observation'],selected=r['planning']['branch']['selected'],cost=r['planning']['model_cost_only'],observed={k:r['observed'][k] for k in ['A_old_access_http','B_update_http','notes']})
+full.clear()
+with out.open('x',encoding='utf8') as fp:json.dump(summary,fp,indent=2,ensure_ascii=False)
+print(r['status'],same,views[a],views[b],flush=True)

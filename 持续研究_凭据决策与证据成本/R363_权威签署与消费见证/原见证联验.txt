@@ -1,0 +1,73 @@
+from pathlib import Path
+import sys,subprocess,hashlib,json,sqlite3,base64,tempfile
+from contextlib import closing
+from unittest.mock import patch
+d363=Path(__file__).parent.resolve()
+def checked(n,name):
+ p=next(d363.parent.glob(f'R{n}_*'))
+ f=p/name
+ assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((p/'核对清单.json').read_bytes())[name]
+ return f
+signer=checked(232,'只读见证.txt')
+checker=checked(232,'接收端验签.txt').read_text('utf-8-sig')
+original=checked(226,'三项原入口角色复核.txt').read_text('utf-8-sig')
+pre=original.split('            if k==1:')[0].replace('range(3):','range(1):').replace('r226-role-views-','r363-witness-')
+assert pre.rstrip().endswith("op='publish')")
+dest363=d363/'同笔观察.json'
+assert not dest363.exists()
+cut=checker.index('        prefix=records[:-1]')
+exec(checker[:cut]+'        return [[check(r,h) for h in records] for r in reports]\n')
+exec(pre+"""
+            folder=Path(tmp)/'witness'
+            folder.mkdir()
+            db=m.lab.main.root/'authority/authority.db'
+            reports=[];histories=[];states=[];blobs=[]
+            def capture(label):
+                report=json.loads(subprocess.check_output([sys.executable,'-B','-X','utf8',str(signer),str(db),str(folder)],timeout=30))
+                with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as conn:
+                    rows=[[v,op,json.loads(body)] for v,op,body in conn.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+                assert hashlib.sha256(encoded(rows)).hexdigest()==report['content_sha256']
+                assert report['version']==len(rows)
+                reports.append(report);histories.append(rows)
+                blob=(m.place/'vault.bin').read_bytes()
+                blobs.append(blob)
+                vault,_,_=system.unseal(blob,password)
+                live=m.data['items'][i]
+                saved=vault['items'][i]
+                tip=system.head(m.repo,i)
+                assert tip==saved['head']==live['head']
+                reqs=[q for q in rows[-1][2]['state']['requests'] if q['origin']['caller']=='agentB' and q['origin']['account']==i]
+                assert len(reqs)==2
+                states.append(dict(point=label,version=len(rows),last=rows[-1][1],phases=[x['phase'] for x in reqs],memory=live['applied']==tip,disk=saved['applied']==tip,joint=saved['joint']['state'],events=len(vault['history']),same_bytes_as_first=blob==blobs[0]))
+            orig=m.consume
+            def watch(*args,**kwargs):
+                capture('before_reader')
+                v=orig(*args,**kwargs)
+                capture('after_accept')
+                return v
+            with patch.object(m,'consume',watch):
+                act('execute',i,role='B',op='consume')
+            capture('after_save')
+            copy363=base64.b64decode(act('backup',confirmPassword=password)['backup'])
+            capture('after_backup')
+            assert copy363==blobs[-1]
+            act('revoke',i,role='B')
+            capture('after_revoke')
+            assert all(h==histories[0] for h in histories[:4]) and histories[-1][:-1]==histories[0]
+            assert len(set(q['certificate'] for q in reports))==1
+            verdict=check_signed_history(dict(events=histories,reports=reports))
+            assert verdict==[[True]*4+[False]]*4+[[False]*4+[True]]
+            assert [q['disk'] for q in states]==[False,False,True,True,True]
+            assert [q['memory'] for q in states]==[False,True,True,True,True]
+            act('lock')
+            act('open',password=password)
+            x=m.data['items'][i]
+            assert x['applied']==x['head']==x['joint']['consumption']['commit']==system.head(m.repo,i)
+            results=dict(states=states,signature_by_body=verdict,reopened=x['joint']['state'],original_signer=True)
+    finally:
+        m.lock()
+        m.guard.stream.close()
+assert not Path(tmp).exists()
+with dest363.open('x') as out:json.dump(results,out,indent=2)
+print(states,verdict)
+""")

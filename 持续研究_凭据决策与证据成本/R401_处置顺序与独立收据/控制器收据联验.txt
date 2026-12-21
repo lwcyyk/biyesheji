@@ -1,0 +1,76 @@
+from pathlib import Path
+import gc,tempfile,os,sys,json,inspect,textwrap
+from collections import Counter
+d=Path(__file__).parent
+sys.path[:0]=[str(Path('auth-lifecycle/src').resolve()),str(Path('auth-lifecycle/tests').resolve())]
+import test_reconciliation as tr
+name='test_complete_controller_reconciliation_with_synthetic_native_responses'
+src=textwrap.dedent(inspect.getsource(getattr(tr.WindowTests,name)))
+body=textwrap.dedent(src.split(chr(10),1)[1])
+out=d/'四格结果.json'
+assert not out.exists()
+with tempfile.TemporaryDirectory(prefix='r401-baseline-') as tmp:
+ os.environ['NATIVE_TEST_ROOT']=tmp
+ test=tr.WindowTests(name)
+ res=test.run();gc.collect()
+ assert res.wasSuccessful() and res.testsRun==1,(len(res.errors),len(res.failures))
+print('original PASS',flush=True)
+a=body.index("controller.call('begin_reconciliation'")
+b=body.index("self.assertEqual(controller.call('call',request('B','B_after'")
+c=body.index("closed=controller.call",b)
+body=body[:a]+"""
+prepared=authority.call('prepare_disposal',dict(rid='A0',disposal_op='dispose_A0'))
+assert prepared['status']=='DISPOSAL_RELEASED'
+def additional():
+ return authority.call('record_disposal',dict(rid='A0',disposal_op='dispose_A0',http=200,userinfo_http=401,userinfo_accepted=False,introspection_active=active))
+def acknowledge():
+ return controller.call('revoke',dict(revoke_op='withdraw',grant_id=grants['A']['grant_id']),'user')
+"""+body[a:b]+"""
+first=acknowledge() if late else additional()
+"""+body[b:c]+"""
+second=additional() if late else acknowledge()
+extra=(second if late else first)
+"""+body[c:body.index("self.assertEqual(closed['status']",c)]
+rows=[]
+for late in [False,True]:
+ for active in [True,False]:
+  with tempfile.TemporaryDirectory(prefix='r401-offline-') as tmp:
+   os.environ['NATIVE_TEST_ROOT']=tmp
+   test=tr.WindowTests(name)
+   env=dict(vars(tr),self=test,active=active,late=late)
+   try:
+    exec(body,env)
+    store=env['authority']
+    ans=env['closed']
+    rec=ans['receipt']
+    checked=tr.CHECKER.check(rec)
+    cur=store.call('recover',{})
+    ctx=rec['evidence']['packet']['context']
+    ev=[(v,op,json.loads(row)) for v,op,row in store.connection.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+    assert [v for v,op,row in ev]==list(range(1,cur['version']+1))
+    assert ev[-1][1]=='save_reconciliation' and ev[-2][1]=='reconciliation_context'
+    snap=ev[-2][2]['state']
+    target,=[r for r in snap['requests'] if r['rid']=='A1']
+    witness,=[r for r in snap['requests'] if r['rid']=='B_after']
+    known=[r for r in snap['requests'] if r['origin']['grant_id']==target['origin']['grant_id'] and r['rid'] in ('A0','A1')]
+    assert len(known)==2 and all(r['phase']=='DISPOSED' for r in known)
+    assert sorted(ctx['known_A_rids'])==['A0','A1']
+    grants={g['grant_id']:g for g in snap['approvals']}
+    assert not grants[target['origin']['grant_id']]['active'] and grants[witness['origin']['grant_id']]['active']
+    assert witness['origin']['account']==target['origin']['account'] and witness['origin']['grant_id']!=target['origin']['grant_id']
+    assert witness['phase']=='RESULT_AVAILABLE'
+    ds=[z for z in snap['disposals'] if z['rid'] in ('A0','A1')]
+    assert len(ds)==3
+    all_d=max(z['completed_version'] for z in ds)
+    good_d=max(z['completed_version'] for z in ds if z['phase']=='KNOWN_UNIT_INACTIVE')
+    bv=witness['release_version']
+    assert (bv>all_d)==ctx['B_preserved_after_disposal']==rec['facts']['B_preserved_after_disposal']
+    assert sorted(ctx['disposition_versions'])==sorted(z['completed_version'] for z in ds)
+    assert env['gateway'].http.call.call_count>0
+    item=dict(late=late,active=active,B=bv,max_any=all_d,max_confirmed=good_d,other=env['extra']['status'],context_fields=sorted(ctx),version=cur['version'],known=ctx['known_A_units_inactive'],order=ctx['B_preserved_after_disposal'],claim=rec['claim'],missing=rec['missing'],check=checked['status'],pending=cur['obligations'],remaining=rec['remaining_creation_bound'],events=dict(Counter(op for v,op,row in ev)),calls=env['gateway'].http.call.call_count)
+    print(late,active,bv,all_d,good_d,rec['claim'],checked['status'],rec['missing'],cur['obligations'],flush=True)
+    rows.append(item)
+   finally:test.doCleanups();gc.collect()
+  assert not Path(tmp).exists()
+with out.open('x') as w:json.dump(rows,w,indent=2)
+

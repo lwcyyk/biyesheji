@@ -1,0 +1,47 @@
+import json,sys,base64,tempfile,subprocess,hashlib
+from pathlib import Path
+sys.path.insert(0,str(Path('凭据管理系统_R153维护版/base').resolve()))
+from vault_storage import unseal
+data=json.load(sys.stdin)
+decode=base64.b64decode
+snap=[]
+for packet in data['snap']:
+ p,_,_=unseal(decode(packet),data['pw'])
+ x,=p['items'].values()
+ assert x['pub']==1 and len(x['versions'])==1
+ snap.append(x)
+assert len({x['id'] for x in snap})==1
+assert len({x['head'] for x in snap})==1
+assert snap[0]['assign']['B']==snap[1]['assign']['B']
+assert snap[1]['assign']['A']==snap[2]['assign']['A']
+assert all(snap[0]['assign'][r]['token']!=snap[2]['assign'][r]['token'] for r in 'AB')
+result=[]
+with tempfile.TemporaryDirectory(prefix='r416-check-') as tmp:
+ root=Path(tmp)
+ cert=root/'witness.pem'
+ cert.write_text(data['cert'],encoding='ascii')
+ for j,packet in enumerate(data['proof']):
+  raw=decode(packet['body'])
+  assert hashlib.sha256(raw).hexdigest()==packet['content_sha256']
+  content=root/'rows'
+  content.write_bytes(raw)
+  z=subprocess.run(['openssl','cms','-verify','-binary','-nointern','-certfile',str(cert),'-CAfile',str(cert),'-inform','DER','-content',str(content)],input=decode(packet['signature']),capture_output=True,timeout=15)
+  assert z.returncode==0 and z.stdout==raw,z.stderr.decode(errors='replace')
+  rows=json.loads(raw)
+  assert [(v,op) for v,op,e in rows]==[(1,'grant'),(2,'grant'),(3,'revoke')]
+  end=rows[-1][2]
+  gs=end['state']['approvals']
+  assert len(gs)==2 and all(g['active'] for g in rows[1][2]['state']['approvals'])
+  off,=[g for g in gs if not g['active']]
+  assert end['result']['grant_id']==off['grant_id'] and end['result']['status']=='LOCAL_REVOKE_COMMITTED'
+  match=[]
+  for x in snap:
+   exact=[]
+   for role in 'AB':
+    a=x['assign'][role]
+    g,=[g for g in gs if g['account']==x['id'] and g['caller']=='agent'+role and g['generation']=='v'+str(a['v']) and g['audience']=='local_project' and g['limit']==a['limit']]
+    if g['task']==role+a['token']:exact.append(role)
+   match.append(exact)
+  result.append(dict(verified=True,bytes=len(raw),signature=len(decode(packet['signature'])),inactive=off['caller'][-1],coarse=['AB']*3,exact=match))
+assert not root.exists()
+print(json.dumps(result))

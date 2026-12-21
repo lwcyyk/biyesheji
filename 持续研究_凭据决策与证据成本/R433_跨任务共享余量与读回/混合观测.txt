@@ -1,0 +1,140 @@
+from pathlib import Path
+import psutil,sqlite3,sys,tempfile,hashlib,json,shutil,time
+d=Path(__file__).resolve().parent
+b=Path('凭据管理系统_R153维护版/base')
+src=b/'core/src/auth_lifecycle'
+file=src/'online_state/services.py'
+baseline=hashlib.sha256(file.read_bytes()).hexdigest()
+assert baseline==json.loads((b/'core.sha256.json').read_bytes())[str(file.relative_to(b/'core').as_posix())]
+def wait(path):
+ end=time.monotonic()+6
+ while not path.exists():
+  assert time.monotonic()<end
+  time.sleep(.003)
+def trial(which,amt,point):
+ with tempfile.TemporaryDirectory(prefix='r432-lab-') as tmp:
+  root=Path(tmp)/'lab'
+  lab=Laboratory(root,operation_limit=60+amt)
+  def lines(f):return [json.loads(t) for t in (root/f).read_bytes().splitlines()]
+  def sql():return len(lines('authority/database_ops.jsonl'))
+  def trace(f):
+   return [[x.get(k) for k in ('event','operation','identity','status','request_json_bytes','response_json_bytes')] for x in lines(f) if x['event'] in ('request','rpc')]
+  try:
+   lab.start_all()
+   user=lab.client()
+   g=user.call('grant',approval('A','g0',2))
+   bgrant=user.call('grant',approval('B','g1',1))
+   def threads():
+    proc=psutil.Process(lab.processes['authority'].pid)
+    time.sleep(.075)
+    samples=[]
+    for _ in range(4):
+     samples.append(proc.num_threads())
+     time.sleep(.01)
+    return samples
+   base=threads()
+   jobs=[]
+   for num in '12':
+    rid='A'+num
+    (root/('pause'+rid)).write_text('controller')
+    jobs.append(lab.async_call('agentA','call',request_for(g['handle'],'A','g0',rid)))
+    wait(root/('seen'+rid))
+   (root/'pauseB1').write_text('authority' if 'W' in which else 'controller')
+   jobs.append(lab.async_call('agentB','call',request_for(bgrant['handle'],'B','g1','B1')))
+   wait(root/'seenB1')
+   (root/'pauseRead').write_text('authority' if 'R' in which else 'controller')
+   jobs.append(lab.async_call('user','status',{}))
+   wait(root/'seenRead')
+   old=lab.processes['controller']
+   auth=lab.processes['authority']
+   lab.stop('controller')
+   assert old.poll() is not None
+   lost=[j.result(timeout=8)['status'] for j in jobs]
+   assert lost==['UNKNOWN']*4
+   (root/'resumed').touch()
+   lab.start('controller')
+   assert lab.processes['controller'].pid!=old.pid and auth.poll() is None
+   ack=user.call('revoke',dict(revoke_op='stop',grant_id=g['grant_id']))
+   assert ack['commit_version']==9
+   z=user.call('status',{})
+   assert z['version']==9 and all(q['phase']=='DISPATCHED_UNKNOWN' for q in z['requests'])
+   assert all(q['origin']['grant_id']==(g if q['rid'].startswith('A') else bgrant)['grant_id'] for q in z['requests'])
+   visible=dict(lost=lost,version=9,grants=[{k:v for k,v in row.items() if k!='grant_id'} for row in z['approvals']],requests=sorted([q['rid'],q['release_version'],q['phase']] for q in z['requests']),open=sorted(z['obligations']),logs={f:trace(f) for f in ['runner/rpc.jsonl','controller/events.jsonl','controller/transport.jsonl','authority/transport.jsonl','provider/transport.jsonl']})
+   n=sql()
+   assert n==60,n
+   effects=(root/'provider/truth.jsonl').read_bytes()
+   assert len(effects.splitlines())==3
+   pending=threads()
+   results=[]
+   steps=[]
+   def run(op):
+    pos=sql()
+    if op in ('A1','A2'):
+     results.append(user.call('deliver',dict(rid=op))['status'])
+    else:
+     label={'R':'Read','W':'B1'}[op]
+     (root/('go'+label)).touch()
+     wait(root/('done'+label))
+    steps.append([op,sql()-pos])
+   run('A1')
+   if point=='end':run('A2')
+   for op in which:run(op)
+   if point=='mid':run('A2')
+   final=user.call('status',{})
+   import contextlib
+   with contextlib.closing(sqlite3.connect((root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as rd:
+    v,raw=rd.execute('SELECT version,projection FROM authority_events ORDER BY version DESC LIMIT 1').fetchone()
+   state=json.loads(raw)['state']
+   assert state['approvals']==z['approvals']
+   if final['status']=='RECOVERED':assert final==dict(status='RECOVERED',version=v,**state)
+   else:assert final['reason']=='DATABASE_OPERATION_BUDGET'
+   assert effects==(root/'provider/truth.jsonl').read_bytes()
+   rec=[e['status'] for e in lines('authority/transport.jsonl') if e.get('operation')=='record']
+   out=dict(point=point,base=base,pending=pending,steps=steps,received=which,remaining=amt,prefix=n,visible=visible,confirm=results,version=v,cost=sql()-n,phases={r['rid']:r['phase'] for r in state['requests']},record=rec,readback=final['status'])
+  finally:lab.close()
+ assert not root.exists()
+ return out
+with tempfile.TemporaryDirectory(prefix='r432-package-') as pkg:
+ target=Path(pkg)/'auth_lifecycle'
+ shutil.copytree(src,target,ignore=shutil.ignore_patterns('__pycache__'))
+ text=file.read_text('utf8')
+ pivot='        self.barrier("after_effect")'
+ assert text.count(pivot)==1
+ text=text.replace(pivot,"""        path432=self.root/('pause'+request['rid'])
+        if path432.exists() and path432.read_text()=='controller':
+            (self.root/('seen'+request['rid'])).touch()
+            while not (self.root/'resumed').exists():time.sleep(.005)
+"""+pivot)
+ pivot='                            result = implementation.call(operation, payload)'
+ assert text.count(pivot)==1
+ text=text.replace(pivot,"""                            paused432=operation=='record' and not (root/'resumed').exists()
+                            if paused432:
+                                (root/('seen'+payload['rid'])).touch()
+                                while not (root/('go'+payload['rid'])).exists():time.sleep(.005)
+"""+pivot+"""
+                            if paused432:(root/('done'+payload['rid'])).touch()""")
+ mark='                            result = implementation.call(operation, payload)'
+ text=text.replace(mark,"""                            paused433=operation=='recover' and (root/'pauseRead').exists() and not (root/'resumed').exists()
+                            if paused433:
+                                (root/'seenRead').touch()
+                                while not (root/'goRead').exists():time.sleep(.005)
+"""+mark+"""
+                            if paused433:(root/'doneRead').touch()""")
+ mark='            result = self.authority.call("recover", {})'
+ assert text.count(mark)==1
+ text=text.replace(mark,"""            path433=self.root/'pauseRead'
+            if path433.exists() and path433.read_text()=='controller' and not (self.root/'resumed').exists():
+                (self.root/'seenRead').touch()
+                while not (self.root/'resumed').exists():time.sleep(.005)
+"""+mark)
+ (target/'online_state/services.py').write_text(text,encoding='utf8')
+ sys.path.insert(0,pkg)
+ from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+ for which,amt,point in [('R',14,'mid'),('W',14,'mid'),('W',18,'mid'),('WR',17,'end'),('WR',18,'end'),('WR',19,'end'),('RW',18,'end'),('WR',18,'mid'),('WR',19,'mid')]:
+  dest=d/(which+'_'+point+'_'+str(amt)+'.json')
+  if dest.exists():continue
+  r=trial(which,amt,point)
+  with dest.open('x') as o:json.dump(r,o,indent=2)
+  print(dest.name,r['confirm'],r['readback'],r['steps'],r['pending'],flush=True)
+assert not Path(pkg).exists() and hashlib.sha256(file.read_bytes()).hexdigest()==baseline
+

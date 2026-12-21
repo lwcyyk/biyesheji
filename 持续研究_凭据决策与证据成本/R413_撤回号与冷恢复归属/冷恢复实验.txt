@@ -1,0 +1,56 @@
+from pathlib import Path
+import json,sys,sqlite3,tempfile
+from contextlib import closing
+sys.path.insert(0,str(Path('auth-lifecycle/src').resolve()))
+from auth_lifecycle.online_state.lab import Laboratory,approval
+d=Path(__file__).resolve().parent
+for seq in ['XYX','YXY','YZY']:
+ dest=d/(seq+'.json')
+ assert not dest.exists()
+ with tempfile.TemporaryDirectory(prefix='r413-') as tmp:
+  root=Path(tmp)/'test'
+  lab=Laboratory(root)
+  try:
+   lab.start('authority')
+   lab.start('controller','after_revoke_commit')
+   user=lab.client()
+   grant=user.call('grant',approval('A','g0',3))
+   assert grant['status']=='GRANTED'
+   gid=grant['grant_id']
+   def payload(x):return dict(grant_id=gid,revoke_op='withdraw'+x)
+   def normalize(a):return json.loads(json.dumps(a).replace(gid,'GRANT_A'))
+   def history():
+    with closing(sqlite3.connect((root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as c:
+     return normalize([[v,o,json.loads(p)] for v,o,p in c.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')])
+   def ops():return len((root/'authority/database_ops.jsonl').read_bytes().splitlines())
+   def submit(x):
+    k=ops()
+    z=user.call('revoke',payload(x))
+    cost=ops()-k
+    assert z['status']=='LOCAL_REVOKE_COMMITTED' and z['grant_id']==gid
+    return [z['commit_version'],z['version'],cost]
+   pending=lab.async_call('user','revoke',payload(seq[0]))
+   lab.wait_barrier('after_revoke_commit')
+   lab.stop('controller')
+   lost=pending.result(timeout=5)['status']
+   assert lost=='UNKNOWN'
+   lab.start('controller')
+   follow=[submit(x) for x in seq[1:]]
+   lab.stop('controller')
+   lab.stop('authority')
+   prefix=history()
+   lab.start('authority')
+   lab.start('controller')
+   state=normalize(user.call('status',{}))
+   assert state['status']=='RECOVERED' and state['version']==4 and state['approvals'][0]['active']==False
+   assert prefix==history()
+   probes=[submit('X'),submit('X')]
+   last=normalize(user.call('status',{}))
+   assert last==dict(state,version=6)
+   rows=history()
+   assert rows[:4]==prefix
+   out=dict(sequence=seq,lost=lost,follow=follow,state=state,events=rows,confirm=probes,last=last)
+  finally:lab.close()
+ assert not Path(tmp).exists()
+ with dest.open('x',encoding='utf8') as fp:json.dump(out,fp,indent=2)
+ print(seq,follow,probes,[r[2]['logical_state_bytes'] for r in rows],flush=True)

@@ -1,0 +1,61 @@
+from pathlib import Path
+import sys,json,os,hashlib,subprocess,tempfile,re
+d=Path(__file__).resolve().parent
+mode=sys.argv[1]
+assert mode in ('released','queued','duplicate')
+out=d/(mode+'.json')
+assert not out.exists()
+base=Path('凭据管理系统_R441维护版/base').resolve()
+manifest=json.loads((base.parent/'manifest.json').read_bytes())
+assert all(hashlib.sha256((base.parent/k).read_bytes()).hexdigest()==v for k,v in manifest.items())
+node=re.search(r"NODE_DEPS=Path\(r'([^']+)'",(base/'sc_identity.py').read_text('utf8'))[1]
+prev=next(d.parent.glob('R387_*/界面核对.cjs'))
+assert hashlib.sha256(prev.read_bytes()).hexdigest()==json.loads((prev.parent/'核对清单.json').read_bytes())[prev.name]
+js=prev.read_text('utf-8-sig')
+js=js[:js.index("  await action('grant:A',4)")] + """
+  await action('grant:A',1);
+  await tab(1);
+  await action('exec:A:stage');
+  await action('revoke:A');
+  await action('grant:B',2);
+  await choose(0);
+  await review();
+  await action('exec:B:publish');
+  const toast=page.locator('#toast');
+  await toast.waitFor({state:'visible'});
+  const message=await toast.innerText();
+  const box=await toast.boundingBox();
+  const css=await toast.evaluate(e=>({bad:e.classList.contains('bad'),background:getComputedStyle(e).backgroundColor,overflow:e.scrollWidth>e.clientWidth,visible:document.elementFromPoint(e.getBoundingClientRect().left+5,e.getBoundingClientRect().top+e.offsetHeight/2)===e}));
+  assert.equal(css.bad,mode!=='duplicate');
+  assert.ok(css.visible && !css.overflow && box.x>=0 && box.y>=0 && box.x+box.width<=1400 && box.y+box.height<=980);
+  report.toast={message,box,css};
+  report.browser=browser.version();
+  if(mode==='duplicate')await action('exec:B:consume');
+  await capture('final');
+  console.log(JSON.stringify(report));
+""" + js[js.index(' }catch(e)'):]
+driver=d/'浏览器验收.cjs'
+if not driver.exists():driver.write_text(js,encoding='utf8')
+assert driver.read_text('utf8')==js
+with tempfile.TemporaryDirectory(prefix='r442-synth-') as tmp:
+ root=Path(tmp)
+ server=subprocess.Popen([sys.executable,'-B','-X','utf8',str(d/'临时宿主.txt'),mode,str(root)],cwd=base,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+ try:
+  url=server.stdout.readline().decode().strip()
+  assert url.startswith('http://127.0.0.1:')
+  child=subprocess.run(['node',str(driver)],input=json.dumps(dict(url=url,mode=mode)).encode(),capture_output=True,env={**os.environ,'NODE_PATH':node},timeout=250,creationflags=subprocess.CREATE_NO_WINDOW)
+  if child.returncode:
+   print(child.stderr.decode('utf8','replace')[:330])
+   raise RuntimeError('browser check failed')
+  r=json.loads(child.stdout)
+  r['service']=json.loads((root/'result.json').read_bytes())
+ finally:
+  try:code=server.wait(timeout=12)
+  except subprocess.TimeoutExpired:
+   server.terminate()
+   code=server.wait(timeout=10)
+ assert code==0
+assert not root.exists()
+r.update(clean=True,exit=code)
+with out.open('x',encoding='utf8') as f:json.dump(r,f,indent=2,ensure_ascii=False)
+print(mode,r['toast'],r['service'],flush=True)

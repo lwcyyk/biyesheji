@@ -1,0 +1,66 @@
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import sys,json,secrets,tempfile,base64,hashlib,subprocess,sqlite3
+from contextlib import closing
+sys.path.insert(0,str(Path('凭据管理系统_R153维护版/base').resolve()))
+import maintenance as app
+d=Path(__file__).resolve().parent
+proof=next(d.parent.glob('R232_*/只读见证.txt'))
+assert hashlib.sha256(proof.read_bytes()).hexdigest()==json.loads((proof.parent/'核对清单.json').read_bytes())[proof.name]
+dest=d/'核验结果.json'
+assert not dest.exists()
+pw=secrets.token_urlsafe(25)
+data=dict(pw=pw,snap=[],proof=[])
+with tempfile.TemporaryDirectory(prefix='r416-src-') as tmp:
+ root=Path(tmp)
+ m=app.Manager(root/'test')
+ i=''
+ def call(action,**kw):
+  z=m.state()
+  return m.api(dict(action=action,session=z.get('session'),version=z.get('version'),id=i,**kw))
+ def backup():data['snap'].append(call('backup',confirmPassword=pw)['backup'])
+ try:
+  call('create',password=pw)
+  i=call('add',name='样例',kind='密码',site='sample.test',account='test',secret=secrets.token_urlsafe(24))['focus']
+  call('send')
+  for winner in 'AB':
+   if winner=='B':call('open',password=pw)
+   call('grant',role='A',budget=3)
+   if winner=='B':backup()
+   call('grant',role='B',budget=3)
+   lab=m.lab.main
+   with ThreadPoolExecutor(max_workers=1) as ex:
+    for r in 'AB':
+     gate='after_revoke_commit' if r==winner else 'before_revoke'
+     lab.restart_controller(gate)
+     job=ex.submit(call,'revoke',role=r)
+     lab.wait_barrier(gate)
+     lab.stop('controller')
+     err=job.exception(timeout=5)
+     assert isinstance(err,ValueError) and '撤回结果未确认' in str(err)
+   call('restart')
+   z=m.lab.view()
+   assert z['version']==3 and {g['caller'][-1]:g['active'] for g in z['approvals']}=={r:r!=winner for r in 'AB'}
+   backup()
+   m.lab.close()
+   assert all(q.poll() is not None for q in lab.processes.values())
+   db=lab.root/'authority/authority.db'
+   a=json.loads(subprocess.check_output([sys.executable,'-B','-X','utf8',str(proof),str(db),str(root)],timeout=30))
+   assert a['version']==3
+   cert=a.pop('certificate')
+   assert data.setdefault('cert',cert)==cert
+   with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as c:
+    rows=[[v,o,json.loads(p)] for v,o,p in c.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+   a['body']=base64.b64encode(json.dumps(rows,sort_keys=True,separators=(',',':')).encode()).decode()
+   data['proof'].append(a)
+   call('lock')
+   assert not lab.root.exists()
+ finally:
+  m.lock()
+  m.guard.stream.close()
+assert not root.exists()
+ans=json.loads(subprocess.check_output([sys.executable,'-B','-X','utf8',str(d/'接收核查.txt')],input=json.dumps(data).encode(),timeout=40))
+assert [a['inactive'] for a in ans]==['A','B']
+assert [a['exact'] for a in ans]==[[['A','B'],['B'],[]],[[],['A'],['A','B']]]
+with dest.open('x',encoding='utf8') as f:json.dump(ans,f,indent=2)
+print(ans)

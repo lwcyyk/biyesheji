@@ -1,0 +1,59 @@
+from pathlib import Path
+import json,tempfile,sys,sqlite3
+from contextlib import closing
+sys.path.insert(0,str(Path('凭据管理系统_R444维护版/base').resolve()))
+import workbench
+from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+d=Path(__file__).resolve().parent
+def trial(order,split,limit):
+ with tempfile.TemporaryDirectory(prefix='r448-') as tmp:
+  root=Path(tmp)/'lab'
+  l=Laboratory(root,operation_limit=limit)
+  def lines(path):return [json.loads(y) for y in (root/path).read_bytes().splitlines()]
+  def sql():return len(lines('authority/database_ops.jsonl'))
+  try:
+   l.start_all('after_admit' if split else None)
+   u=l.client()
+   req={}
+   for task in 'AB':
+    a=approval(task,'g0',1)
+    a['account']='account'+task
+    grant=u.call('grant',a)
+    assert grant['status']=='GRANTED'
+    q=request_for(grant['handle'],task,'g0',task+'1')
+    q['account']=a['account']
+    req[task]=q
+   n=sql()
+   answers=[]
+   def begin(task):return l.async_call('agent'+task,'call',req[task])
+   def finish(task,job):
+    ans=job.result(timeout=9)
+    answers.append([task,ans['status'],u.call('status',{})['status']])
+   x,y=order
+   first=begin(x)
+   if split:
+    gate=l.wait_barrier('after_admit')
+    finish(y,begin(y))
+    gate.with_suffix('.release').touch()
+    finish(x,first)
+   else:
+    finish(x,first)
+    finish(y,begin(y))
+   z=u.call('status',{})
+   with closing(sqlite3.connect((root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as c:
+    rows=[[v,o,json.loads(p)] for v,o,p in c.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+   state=rows[-1][2]['state']
+   if z['status']=='RECOVERED':assert z==dict(status='RECOVERED',version=rows[-1][0],**state)
+   effects=sorted(q['rid'] for q in lines('provider/truth.jsonl'))
+   out=dict(prefix=n,available=limit-n if limit else None,used=sql()-n,order=order,split=split,events=[[v,o,t['result']['status'],t['result'].get('rid')] for v,o,t in rows[2:]],answers=answers,final=z['status'],effects=effects,phases={q['rid']:q['phase'] for q in state['requests']},grants={a['task']:[a['reserved'],a['spent']] for a in state['approvals']})
+  finally:l.close()
+ assert not root.exists()
+ return out
+prefix=trial('AB',False,None)['prefix']
+for order in ['AB','BA']:
+ for split in [False,True]:
+  f=d/(order+str(int(split))+'.json')
+  assert not f.exists()
+  a=trial(order,split,prefix+18)
+  with f.open('x') as o:json.dump(a,o,indent=2)
+  print(order,split,a['phases'],a['effects'],a['final'],flush=True)

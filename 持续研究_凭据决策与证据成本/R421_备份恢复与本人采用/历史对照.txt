@@ -1,0 +1,58 @@
+from pathlib import Path
+import sys,secrets,tempfile,json,base64
+sys.path.insert(0,str(Path('凭据管理系统_R153维护版/base').resolve()))
+import maintenance as app
+d=Path(__file__).resolve().parent
+dest=d/'历史对照.json'
+assert not dest.exists()
+def call(m,action,i='',**kw):
+ z=m.state()
+ return m.api(dict(action=action,version=z.get('version'),session=z.get('session'),id=i,**kw))
+def phases(x):return [r['phase'] for r in x['pending']]
+def trial(settle):
+ out=[]
+ with tempfile.TemporaryDirectory(prefix='r421-') as tmp:
+  root=Path(tmp)
+  pw=secrets.token_urlsafe(24)
+  m=app.Manager(root/'origin')
+  try:
+   call(m,'create',password=pw)
+   i=call(m,'add',name='试验',site='sample.test',account='test',kind='密码',secret=secrets.token_urlsafe(24))['focus']
+   call(m,'send',i)
+   call(m,'grant',i,role='A',budget=2)
+   call(m,'execute',i,role='A',op='observe')
+   call(m,'revoke',i,role='A')
+   x=m.data['items'][i]
+   rid=x['pending'][0]['rid']
+   assert phases(x)==['UNKNOWN']
+   for step in range(1+int(settle)):
+    if step:call(m,'settle',i,rid=rid)
+    blob=call(m,'backup',confirmPassword=pw)['backup']
+    pack,_,_=app.unseal(base64.b64decode(blob),pw)
+    old=pack['items'][i]
+    assert old==x and old['assign']['A']['stop']
+    assert phases(old)==['QUARANTINED' if step else 'UNKNOWN']
+    c=app.Manager(root/('copy'+str(step)))
+    try:
+     call(c,'create',password=secrets.token_urlsafe(24))
+     call(c,'restore',file=blob,backupPassword=pw)
+     item,=c.data['items'].values()
+     assert item['id']!=i and not item['assign'] and not item['pending'] and not c.runtime
+     assert item['versions'][0]['value']==old['versions'][0]['value']
+     out.append(dict(backup=phases(old),copy=phases(item),new_id=True,grants=0,source_stopped=True))
+    finally:c.lock();c.guard.stream.close()
+   call(m,'lock')
+   call(m,'open',password=pw)
+   restored=m.data['items'][i]
+   assert phases(restored)==out[-1]['backup'] and restored['pending'][0]['rid']==rid and not m.runtime
+   if not settle:
+    try:call(m,'settle',i,rid=rid)
+    except ValueError as err:assert '缺少当前会话' in str(err)
+    else:raise AssertionError
+   result=dict(exports=out,reopened=phases(restored),settle_after_open='requires_original_session' if not settle else 'already_quarantined')
+  finally:m.lock();m.guard.stream.close()
+ assert not root.exists()
+ return result
+rows=[trial(False),trial(True)]
+with dest.open('x') as f:json.dump(rows,f,indent=2)
+print(rows)

@@ -1,0 +1,87 @@
+from pathlib import Path
+import sys,os,hashlib,json,tempfile,time,threading,sqlite3
+from contextlib import closing
+from unittest.mock import patch
+d=Path(__file__).resolve().parent
+mode=sys.argv[1]
+assert mode in ('note','p0')
+out=d/(mode+'.json')
+assert not out.exists()
+root=Path.cwd()
+base=root/'凭据管理系统_R444维护版/base'
+manifest=json.loads((base.parent/'manifest.json').read_bytes())
+assert all(hashlib.sha256((base.parent/k).read_bytes()).hexdigest()==v for k,v in manifest.items())
+sys.path.insert(0,str(base))
+os.chdir(base)
+import maintenance,sc_scenario as sc,sc_identity,local_inference,study_job
+sc_identity.DIST=root/'auth-lifecycle/.runtime/l1/dist'
+local_inference.DIR=root/'业务验收依赖/Qwen2.5-0.5B-Instruct'
+start=time.monotonic_ns()
+def ms():return round((time.monotonic_ns()-start)/1e6,3)
+job=study_job.Study()
+data=dict(mode=mode,marks=[],diag=[],requests=[],cleanup=[])
+orig_progress=job.progress
+def stage(label):
+ data['marks'].append([label,ms(),job.cancel.is_set()])
+ print(label,job.cancel.is_set(),flush=True)
+ return orig_progress(label)
+def command(action):
+ return job.handle(owner,dict(action=action,session=owner.session,version=len(owner.data['history']),approvals=list(sc.APPROVALS)))
+def stop():
+ t=ms()
+ reply=command('scCancel')
+ data['cancel']=[t,ms(),reply['running'],reply['stage']]
+original=sc.Resources.call
+def action(self,route,*args,**kwargs):
+ reply=original(self,route,*args,**kwargs)
+ data['requests'].append([route,reply.status_code,ms()])
+ if mode=='note' and route=='notes' and reply.status_code==201:stop()
+ return reply
+orig_diag=sc.diagnostic
+def diag(*args,**kwargs):
+ t=ms()
+ if mode=='p0':
+  timer=threading.Timer(0.5,stop)
+  timer.start()
+ r=orig_diag(*args,**kwargs)
+ finish=ms()
+ if mode=='p0':timer.join()
+ data['diag'].append([t,finish,r['status'],r['owner_match']])
+ return r
+orig_close=sc.Resources.close
+def snap(self):
+ data['note_count']=len(self.facts())
+ data['close_start']=ms()
+ return orig_close(self)
+orig_lock=sc.system.Manager.lock
+def evidence(m):
+ if m.lab is not None:
+  db=m.lab.main.root/'authority/authority.db'
+  if db.exists():
+   with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as con:
+    rows=[(v,o,json.loads(p)) for v,o,p in con.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+   v,o,e=rows[-1]
+   data['at_lock']=dict(version=v,worker=m.lab.name,grant_state=sorted([[a['caller'],a['active'],a['spent'],a['limit']] for a in e['state']['approvals']]),operations=[k for _,k,_ in rows],at=ms())
+   source_root=m.root.parent
+   data['cleanup'].append(str(source_root))
+ return orig_lock(m)
+with tempfile.TemporaryDirectory(prefix='r453-test-') as tmp:
+ owner=maintenance.Manager(Path(tmp)/'owner')
+ try:
+  owner.api(dict(action='demo'))
+  with patch.object(job,'progress',stage),patch.object(sc.Resources,'call',action),patch.object(sc,'diagnostic',diag),patch.object(sc.Resources,'close',snap),patch.object(sc.system.Manager,'lock',evidence):
+   command('scStart')
+   while True:
+    result=command('scStatus')
+    if not result['running']:break
+    time.sleep(.1)
+   report=result['report']
+   data.update(finished=ms(),status=report['status'],cleaned=report.get('cleaned'),error=report.get('error'),checks=report.get('checks',[]),plan=report.get('planning',{}).get('branch',{}).get('observation'))
+ finally:owner.lock();owner.guard.stream.close()
+paths=data.pop('cleanup')
+assert len(paths)==1 and all(not Path(t).exists() for t in paths) and not Path(tmp).exists()
+data['dirs_removed']=True
+assert data['status']=='INCOMPLETE' and data['error']=='OWNER_CANCELLED' and data['cleaned'],(data['status'],data['error'])
+assert data['note_count']==1
+with out.open('x',encoding='utf8') as fp:json.dump(data,fp,indent=2,ensure_ascii=False)
+print(data['cancel'],data['at_lock'],data['diag'],flush=True)

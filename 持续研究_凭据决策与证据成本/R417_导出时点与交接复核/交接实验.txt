@@ -1,0 +1,81 @@
+from pathlib import Path
+import sys,json,hashlib,subprocess,sqlite3,base64,time
+from contextlib import closing
+from unittest.mock import patch
+d=Path(__file__).resolve().parent
+dst=d/'交接观察.json'
+assert not dst.exists()
+def source(n,name):
+ f=next(d.parent.glob(f'R{n}_*'))/name
+ assert hashlib.sha256(f.read_bytes()).hexdigest()==json.loads((f.parent/'核对清单.json').read_bytes())[name]
+ return f
+witness=source(232,'只读见证.txt')
+s=source(226,'三项原入口角色复核.txt').read_text('utf-8-sig').split('        milestones=[]')[0].replace('range(3):','range(1):')
+exec(s+"""
+        x=m.data['items'][i]
+        observations=[]
+        def shot():
+            z=act('backup',confirmPassword=password)
+            raw=base64.b64decode(z['backup'])
+            assert raw==m.path.read_bytes()
+            data,_,_=system.unseal(raw,password)
+            assert data==m.data
+            return raw
+        original=joint.review
+        for step in range(3):
+            r=dict(step=step)
+            def check(ticket):
+                raw=m.path.read_bytes()
+                r['matches_start']=hashlib.sha256(raw).hexdigest()==ticket['vault']
+                r['revision']=ticket['revision']
+                if step==0:
+                    packet=shot()
+                    r['export_matches']=hashlib.sha256(packet).hexdigest()==ticket['vault']
+                z=original(ticket)
+                r['diagnosis']=z.get('diagnosis',{}).get('status')
+                r['review']=z['state']
+                assert z['state']=='REVIEWED',r
+                return z
+            try:
+                with patch.object(joint,'review',check):
+                    joint.verification_job(m,body('jointCheck',i,mode='separate',profile='P0'),threading.RLock(),m.expire_roles,system.head)
+                assert step!=0
+                j=x['joint']
+                r['accepted_matches']=hashlib.sha256(m.path.read_bytes()).hexdigest()==j['vault_snapshot']
+                if step==1:r['export_matches']=hashlib.sha256(shot()).hexdigest()==j['vault_snapshot']
+                act('transfer',i,ref=j['id'],confirm=True)
+                assert step==2
+                r['result']=j['state']
+            except ValueError as e:
+                assert step<2 and ['核验期间记录改变','操作记录已变化'][step] in str(e),str(e)
+                r['result']=str(e)
+            r['authority']=m.lab.view()['version']
+            r['spent']=x['assign']['B']['spent']
+            observations.append(r)
+            print(r,flush=True)
+        packets=[]
+        cuts=[]
+        for op in [None,'publish','consume']:
+            if op:act('execute',i,role='B',op=op)
+            packets.append(shot())
+            cuts.append(m.lab.view()['version'])
+        assert j['state']=='READ_CONFIRMED' and x['head']==x['applied']==system.head(m.repo,i)
+        assert all(j[key]['usedReviewedApproval'] for key in ('publication','consumption'))
+        db=m.lab.main.root/'authority/authority.db'
+        m.lab.close()
+        folder=Path(tmp)/'proof'
+        folder.mkdir()
+        report=json.loads(subprocess.check_output([sys.executable,'-B','-X','utf8',str(witness),str(db),str(folder)],timeout=30))
+        with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as c:
+            rows=[[v,o,json.loads(p)] for v,o,p in c.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+        raw=encoded(rows)
+        assert hashlib.sha256(raw).hexdigest()==report['content_sha256']
+        package=dict(pw=password,packets=[base64.b64encode(p).decode() for p in packets],body=base64.b64encode(raw).decode(),report=report)
+    finally:
+        m.lock()
+        m.guard.stream.close()
+""")
+assert not Path(tmp).exists()
+verified=json.loads(subprocess.check_output([sys.executable,'-B','-X','utf8',str(d/'接收检查.txt')],input=json.dumps(package).encode(),timeout=45))
+with dst.open('x',encoding='utf8') as f:json.dump(dict(review=observations,cuts=cuts,verified=verified),f,indent=2,ensure_ascii=False)
+print(cuts,verified)

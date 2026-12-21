@@ -1,0 +1,74 @@
+from pathlib import Path
+import hashlib,json,sys,tempfile,time
+d=Path(__file__).parent.resolve()
+root=Path('凭据管理系统_R153维护版')
+for f,h in json.loads((root/'manifest.json').read_bytes()).items():
+ assert hashlib.sha256((root/f).read_bytes()).hexdigest()==h
+sys.path.insert(0,str((root/'base/core/src').resolve()))
+from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+case=sys.argv[1]
+assert case in ('after_release','after_effect')
+dest=d/(case+'.json')
+assert not dest.exists()
+with tempfile.TemporaryDirectory(prefix='r376-') as temp:
+ base=Path(temp)/'lab'
+ def sql():return len((base/'authority/database_ops.jsonl').read_bytes().splitlines())
+ def trace(file):return [json.loads(t) for t in (base/file).read_bytes().splitlines()]
+ def effect():
+  return [q['rid'] for q in trace('provider/truth.jsonl') if q['event']=='effect']
+ def summary(v):
+  return dict(version=v['version'],open=v['obligations'],phases={q['rid']:q['phase'] for q in v['requests']},release={q['rid']:q['release_version'] for q in v['requests']},budget=sorted([[g['caller'],g['active'],g['spent'],g['reserved']] for g in v['approvals']]))
+ def close(l):
+  l.close()
+  assert all(p.poll() is not None for p in l.processes.values())
+ lab=Laboratory(base,operation_limit=98)
+ try:
+  lab.start_all(case)
+  user=lab.client()
+  a=user.call('grant',approval('A','g0'))
+  b=user.call('grant',approval('B','g1'))
+  request=request_for(a['handle'],'A','g0','A1')
+  future=lab.async_call('agentA','call',request)
+  lab.wait_barrier(case)
+  lab.restart_controller()
+  assert future.result(timeout=12)['status']=='UNKNOWN'
+  assert user.call('revoke',dict(grant_id=a['grant_id'],revoke_op='stopA'))['status']=='LOCAL_REVOKE_COMMITTED'
+  assert lab.client('agentB').call('call',request_for(b['handle'],'B','g1','B1'))['status']=='RESULT_AVAILABLE'
+  before=user.call('status',{})
+  assert before['status']=='RECOVERED'
+  data=dict(case=case,start=summary(before),effects=effect())
+  del user,a,b,request,future
+ finally:close(lab)
+ n=sql()
+ data['before_restart_sql']=n
+ lab=Laboratory(base,create=False)
+ try:
+  t=time.monotonic_ns()
+  lab.start_all()
+  user=lab.client()
+  view=user.call('recover',{})
+  data.update(recover_ms=(time.monotonic_ns()-t)/1e6,recover_sql=sql()-n)
+  assert view==before
+  path='controller/events.jsonl'
+  offset=len(trace(path));n=sql()
+  t=time.monotonic_ns()
+  reply=user.call('deliver',dict(rid='A1'))
+  data.update(deliver_ms=(time.monotonic_ns()-t)/1e6,deliver_sql=sql()-n,status=reply['status'],rpc=[[q['operation'],q['status']] for q in trace(path)[offset:] if q['event']=='rpc'])
+  after=user.call('status',{})
+  data.update(end=summary(after),effects_after=effect())
+  assert before['approvals']==after['approvals']
+  for q in before['requests']:
+   z=next(z for z in after['requests'] if z['rid']==q['rid'])
+   assert all(q[k]==z[k] for k in q if k!='phase')
+  assert data['effects']==data['effects_after']
+  del user
+ finally:close(lab)
+ lab=Laboratory(base,create=False)
+ try:
+  lab.start_all()
+  assert lab.client().call('recover',{})==after and effect()==data['effects']
+  data.update(second_recovery_equal=True,total_sql=sql())
+ finally:close(lab)
+assert not base.exists()
+with dest.open('x') as f:json.dump(data,f,indent=2)
+print(data)

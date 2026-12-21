@@ -1,0 +1,61 @@
+import sys,tempfile,json,secrets,sqlite3
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+sys.path.insert(0,str(Path('凭据管理系统_R153维护版/base').resolve()))
+import maintenance as app
+d=Path(__file__).parent
+def run(point,route):
+ with tempfile.TemporaryDirectory(prefix='r414-') as tmp:
+  m=app.Manager(Path(tmp)/'account')
+  pw=secrets.token_urlsafe(25)
+  i=''
+  def call(action,**kw):
+   z=m.state()
+   return m.api(dict(action=action,session=z.get('session'),version=z.get('version'),id=i,**kw))
+  def snap():
+   z=m.state()
+   g=z['items'][0]['assign']['A']
+   return dict(flags=[g[k] for k in ('present','active','stop')],events=[e['action'] for e in z['events']][::-1])
+  try:
+   call('create',password=pw)
+   i=call('add',name='样例',kind='密码',site='demo.test',account='sample',secret=secrets.token_urlsafe(23))['focus']
+   call('send')
+   call('grant',role='A',budget=3)
+   lab=m.lab.main
+   root=lab.root
+   lab.restart_controller(point)
+   def trace():
+    with closing(sqlite3.connect((root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as con:
+     return [[v,o,json.loads(p)['state']['approvals'][0]['active']] for v,o,p in con.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+   with ThreadPoolExecutor(max_workers=1) as executor:
+    job=executor.submit(call,'revoke',role='A')
+    lab.wait_barrier(point)
+    lab.stop('controller')
+    exc=job.exception(timeout=5)
+    assert isinstance(exc,ValueError) and '撤回结果未确认' in str(exc)
+   r=dict(point=point,route=route,authority=trace(),unconfirmed=snap())
+   if route=='retry':
+    call('restart')
+    r['restart']=snap()
+    z=lab.client().call('status',{})
+    r['authority_active']=z['approvals'][0]['active']
+    call('revoke',role='A')
+    r['retried']=snap()
+    r['after']=trace()
+   call('lock')
+   assert not root.exists()
+   call('open',password=pw)
+   r['open']=snap()
+  finally:
+   m.lock()
+   m.guard.stream.close()
+ assert not Path(tmp).exists()
+ return r
+for point in ['before_revoke','after_revoke_commit']:
+ for route in ['lock','retry']:
+  dest=d/(point+'_'+route+'.json')
+  if dest.exists():continue
+  r=run(point,route)
+  with dest.open('x',encoding='utf8') as f:json.dump(r,f,ensure_ascii=False,indent=2)
+  print(point,route,r['authority'],r['open'],flush=True)

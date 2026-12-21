@@ -1,0 +1,54 @@
+import sys,json,sqlite3
+from pathlib import Path
+from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+from functools import partial
+sys.path.insert(0,str(Path.cwd()))
+import maintenance as app
+mode,folder=sys.argv[1:]
+root=Path(folder)
+point='after_release' if mode=='released' else 'after_admit'
+original=app.Manager.execute
+switch=app.joint.Pair.switch
+def setup(pair,before):
+ lab=pair._standby()
+ with patch.object(lab,'start',partial(lab.start,fault=point)):
+  return switch(pair,before)
+def test(m,x,role,op):
+ if role!='B' or op!='publish':return original(m,x,role,op)
+ active=m.lab.active
+ source=m.lab.main.root
+ assert active is m.lab.secondary
+ old,=m.lab.view()['requests']
+ assert old['phase']=='QUARANTINED'
+ g=m.runtime[x['assign']['B']['token']]
+ before=x['head']
+ def count():return len((source/'provider/truth.jsonl').read_bytes().splitlines())
+ start=count()
+ def interrupt():
+  mark=active.wait_barrier(point)
+  try:
+   if mode=='duplicate':
+    z=m.lab.client().call('deliver',dict(rid=old['rid']))
+    assert z['status']=='RESULT_DUPLICATE'
+   else:
+    z=m.lab.client().call('revoke',dict(grant_id=g['grant_id'],revoke_op='withdrawB'))
+    assert z['status']=='LOCAL_REVOKE_COMMITTED'
+   assert count()==start
+  finally:mark.with_suffix('.release').touch()
+ with ThreadPoolExecutor(max_workers=1) as pool:
+  j=pool.submit(interrupt)
+  msg=original(m,x,role,op)
+  j.result(timeout=10)
+ live=m.lab.view()
+ req,=[q for q in live['requests'] if q['origin']['grant_id']==g['grant_id']]
+ grant,=[a for a in live['approvals'] if a['grant_id']==g['grant_id']]
+ with closing(sqlite3.connect((source/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as conn:
+  rows=[[v,o,json.loads(p)['result']['status']] for v,o,p in conn.execute('SELECT version,operation,projection FROM authority_events WHERE version>6 ORDER BY version')]
+ assert x['head']==app.head(m.repo,x['id'])
+ result=dict(events=rows,effects=count()-start,release=req['release_version'],phase=req['phase'],spent=grant['spent'],published=before!=x['head'],message=msg)
+ (root/'result.json').write_text(json.dumps(result),encoding='utf8')
+ return msg
+with patch.object(app.joint.Pair,'switch',setup),patch.object(app.Manager,'execute',test):
+ app.start(root/'vault',True)

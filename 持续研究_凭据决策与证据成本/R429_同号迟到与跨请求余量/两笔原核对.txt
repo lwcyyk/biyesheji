@@ -1,0 +1,76 @@
+import json,sys,tempfile,sqlite3
+from pathlib import Path
+from contextlib import closing
+sys.path.insert(0,str(Path('凭据管理系统_R153维护版/base').resolve()))
+import workbench
+from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+d=Path(__file__).resolve().parent
+def trial(missing,order,point,cap):
+ with tempfile.TemporaryDirectory(prefix='r429-') as tmp:
+  root=Path(tmp)/'lab'
+  l=Laboratory(root,operation_limit=cap)
+  def lines(f):return [json.loads(t) for t in (root/f).read_bytes().splitlines()]
+  def sql():return len(lines('authority/database_ops.jsonl'))
+  try:
+   l.start_all('after_release' if missing else 'after_effect')
+   u=l.client()
+   grant=u.call('grant',approval('A','g0',2))
+   def request(i):return request_for(grant['handle'],'A','g0',i)
+   if missing:
+    j=l.async_call('agentA','call',request('A2'))
+    l.wait_barrier('after_release')
+    l.restart_controller('after_effect')
+    assert j.result(timeout=8)['status']=='UNKNOWN'
+   else:
+    # First request uses the one-shot effect barrier before hold is enabled.
+    pass
+   old=l.async_call('agentA','call',request('A1'))
+   gate=l.wait_barrier('after_effect')
+   if not missing:
+    assert l.client('fixture','provider').call('hold',{'enabled':True})['status']=='CONFIGURED'
+    assert l.client('agentA').call('call',request('A2'))['status']=='UNKNOWN'
+   assert u.call('revoke',dict(revoke_op='withdraw',grant_id=grant['grant_id']))['status']=='LOCAL_REVOKE_COMMITTED'
+   z=u.call('status',{})
+   assert z['version']==6 and all(q['phase']=='DISPATCHED_UNKNOWN' for q in z['requests'])
+   assert z['approvals'][0]['spent']==2 and not z['approvals'][0]['active']
+   n=sql()
+   responses=[]
+   for k in range(3):
+    if k==point:
+     assert not old.done()
+     gate.with_suffix('.release').touch()
+     responses.append(['old1',old.result(timeout=8)['status']])
+    if k<2:
+     rid='A'+order[k]
+     responses.append([rid,u.call('deliver',dict(rid=rid))['status']])
+   used=sql()-n
+   final=u.call('status',{})
+   with closing(sqlite3.connect((root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as c:
+    rows=[[v,op,json.loads(p)] for v,op,p in c.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+   v,_,last=rows[-1]
+   state=last['state']
+   if final['status']=='RECOVERED':assert final==dict(status='RECOVERED',version=v,**state)
+   else:assert final['reason']=='DATABASE_OPERATION_BUDGET'
+   assert state['approvals']==z['approvals'] and set(state['obligations'])=={'A1','A2'}
+   provider=lines('provider/transport.jsonl')
+   effects=len(lines('provider/truth.jsonl'))
+   assert effects==2-int(missing)
+   calls=[e['status'] for e in provider if e.get('operation')=='lookup']
+   assert len(calls)==2
+   records=[[ver,ev['result']['rid'],ev['result']['status']] for ver,op,ev in rows if op=='record']
+   assert used==2+5*len(records)
+   result=dict(prefix=n,cap=cap,available=cap-n if cap else None,order=order,point=point,missing=missing,old_and_queries=responses,lookup=calls,records=records,effects=effects,spent=2,sql=used,readback=final['status'],phases={r['rid']:r['phase'] for r in state['requests']})
+  finally:l.close()
+ assert not root.exists()
+ return result
+for missing in [False,True]:
+ prefix=trial(missing,'12',1,None)['prefix']
+ print('prefix',missing,prefix,flush=True)
+ cases=[('12',1,13),('12',1,17),('12',1,18),('12',2,13),('21',1,13),('21',0,13)] if not missing else [('12',1,18)]
+ for order,point,amt in cases:
+  path=d/('absent.json' if missing else f'{order}_{point}_{amt}.json')
+  if path.exists():continue
+  r=trial(missing,order,point,prefix+amt)
+  assert r['available']==amt
+  with path.open('x') as f:json.dump(r,f,indent=2)
+  print(path.name,r['phases'],r['readback'],r['records'],flush=True)

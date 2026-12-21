@@ -1,0 +1,67 @@
+from pathlib import Path
+import sys,json,sqlite3,tempfile
+from contextlib import closing
+sys.path.insert(0,str(Path('凭据管理系统_R153维护版/base').resolve()))
+import workbench
+from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+d=Path(__file__).resolve().parent
+def trial(mode):
+ with tempfile.TemporaryDirectory(prefix='r428-') as tmp:
+  root=Path(tmp)/'lab'
+  lab=Laboratory(root)
+  def lines(file):return [json.loads(t) for t in (root/file).read_bytes().splitlines()]
+  def sql():return len(lines('authority/database_ops.jsonl'))
+  try:
+   lab.start_all('after_effect')
+   owner=lab.client()
+   grant=owner.call('grant',approval('A','g0',1))
+   assert grant['status']=='GRANTED'
+   original=lab.async_call('agentA','call',request_for(grant['handle'],'A','g0','A1'))
+   gate=lab.wait_barrier('after_effect')
+   ack=owner.call('revoke',dict(revoke_op='stopA',grant_id=grant['grant_id']))
+   assert ack['status']=='LOCAL_REVOKE_COMMITTED' and ack['commit_version']==4
+   before=owner.call('status',{})
+   req,=before['requests']
+   assert req['phase']=='DISPATCHED_UNKNOWN' and before['obligations']==['A1']
+   assert not before['approvals'][0]['active'] and before['approvals'][0]['spent']==1
+   n=sql()
+   def finish():
+    gate.with_suffix('.release').touch()
+    return original.result(timeout=10)['status']
+   if mode=='original_first':old=finish()
+   answers=[]
+   if mode=='parallel':
+    jobs=[lab.async_call('user','deliver',{'rid':'A1'}) for _ in range(2)]
+    answers=[q.result(timeout=8)['status'] for q in jobs]
+   else:
+    for _ in range({'none':0,'once':1,'serial':2,'original_first':2}[mode]):
+     answers.append(owner.call('deliver',{'rid':'A1'})['status'])
+   if mode!='original_first':
+    assert not original.done()
+    old=finish()
+   delta=sql()-n
+   after=owner.call('status',{})
+   assert before['approvals']==after['approvals'] and before['obligations']==after['obligations']
+   assert after['requests']==[dict(req,phase='QUARANTINED')]
+   def ops(role,op):return [r for r in lines(role+'/transport.jsonl') if r['event']=='request' and r['operation']==op]
+   look=ops('provider','lookup')
+   delivery=ops('controller','deliver')
+   intervals=sorted((r['monotonic_ns']-r['elapsed_ns'],r['monotonic_ns']) for r in delivery)
+   overlap=round((min(t[1] for t in intervals)-max(t[0] for t in intervals))/1e6,4) if len(intervals)==2 else None
+   with closing(sqlite3.connect((root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as conn:
+    history=[[v,op,json.loads(p)['result']['status']] for v,op,p in conn.execute('SELECT version,operation,projection FROM authority_events ORDER BY version')]
+   assert len(look)==len(delivery)==len(answers)
+   assert all(r['status']=='PROVIDER_RESULT' for r in look)
+   assert len(ops('provider','perform'))==len(lines('provider/truth.jsonl'))==1
+   assert history[4:]==[[5,'record','QUARANTINED']]+[[6+i,'record','RESULT_DUPLICATE'] for i in range(len(answers))]
+   assert delta==5+6*len(answers)
+   result=dict(mode=mode,old=old,answers=answers,history=history,spent=1,perform=1,effects=1,lookup=len(look),sql=delta,overlap_ms=overlap,final_phase=after['requests'][0]['phase'],open=len(after['obligations']),version=after['version'])
+  finally:lab.close()
+ assert not root.exists()
+ return result
+for mode in ['none','once','serial','parallel','original_first']:
+ dest=d/(mode+'.json')
+ if dest.exists():continue
+ r=trial(mode)
+ with dest.open('x') as f:json.dump(r,f,indent=2)
+ print(mode,r['old'],r['answers'],r['sql'],r['overlap_ms'],flush=True)

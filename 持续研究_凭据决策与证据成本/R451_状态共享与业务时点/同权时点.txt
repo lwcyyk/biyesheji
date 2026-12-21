@@ -1,0 +1,93 @@
+from pathlib import Path
+import json,tempfile,sys,secrets,time
+from unittest.mock import patch
+sys.path.insert(0,str(Path('凭据管理系统_R444维护版/base').resolve()))
+import maintenance as app
+d=Path(__file__).resolve().parent
+def trial(mode):
+ with tempfile.TemporaryDirectory(prefix='r451-') as tmp:
+  m=app.Manager(Path(tmp)/'local')
+  pw=secrets.token_urlsafe(25)
+  def act(action,i='',**kw):
+   z=m.state()
+   return m.api(dict(action=action,id=i,version=z.get('version'),session=z.get('session'),**kw))
+  try:
+   act('create',password=pw)
+   ids={}
+   for k in 'XY':
+    i=act('add',name=k,kind='密码',account='trial',site=k.lower()+'.example.test')['focus']
+    ids[k]=i
+    act('send',i)
+    act('grant',i,role='A',budget=1)
+   act('execute',ids['X'],role='A',op='stage')
+   lab=m.lab.main
+   root=lab.root
+   def sql():return len((root/'authority/database_ops.jsonl').read_bytes().splitlines())
+   def effect_count():return len((root/'provider/truth.jsonl').read_bytes().splitlines())
+   owner=m.lab.client()
+   cls=type(owner)
+   original=cls.call
+   samples={}
+   timeline=[]
+   t0=time.monotonic_ns()
+   def stamp(label):timeline.append([label,round((time.monotonic_ns()-t0)/1e6,4)])
+   def read(client,name):
+    a=sql()
+    stamp(name+'-begin')
+    z=original(client,'status',{})
+    stamp(name+'-end')
+    assert z['status']=='RECOVERED' and sql()==a+1
+    samples[name]=z
+    return z
+   def projection(z,k):
+    token=m.data['items'][ids[k]]['assign']['A']['token']
+    gid=m.runtime[token]['grant_id']
+    g,=[g for g in z['approvals'] if g['grant_id']==gid]
+    assert g['task']=='A'+token and g['account']==ids[k] and g['caller']=='agentA'
+    q=[q for q in z['requests'] if q['origin']['grant_id']==gid]
+    assert all(t['origin']['account']==ids[k] and t['origin']['task']==g['task'] for t in q)
+    return g,q
+   def observe(client,op,payload):
+    if op=='call':
+     stamp('Y-call')
+     z=original(client,op,payload)
+     assert z['status']=='RESULT_AVAILABLE'
+     stamp('Y-result')
+     if mode in ['stable','X','Y']:
+      read(owner,'audit')
+      if mode!='stable':
+       token=m.data['items'][ids[mode]]['assign']['A']['token']
+       ack=original(owner,'revoke',dict(grant_id=m.runtime[token]['grant_id'],revoke_op='withdraw'+mode))
+       assert ack['status']=='LOCAL_REVOKE_COMMITTED'
+       stamp('withdraw-'+mode)
+     return z
+    assert op=='status'
+    return read(client,'manager')
+   n=sql()
+   if mode=='before':read(owner,'audit')
+   with patch.object(cls,'call',observe):msg=act('execute',ids['Y'],role='A',op='stage')['message']
+   stamp('Y-return')
+   if mode=='after':read(owner,'audit')
+   delta=sql()-n
+   def describe(z,k):
+    g,q=projection(z,k)
+    return dict(active=g['active'],spent=g['spent'],phase=[v['phase'] for v in q])
+   a,b=samples['audit'],samples['manager']
+   assert describe(a,'X')['phase']==['RESULT_AVAILABLE']
+   assert effect_count()==2
+   row=dict(mode=mode,timeline=timeline,sql=delta,versions=[a['version'],b['version']],equal=a==b,actions=msg,effects=2)
+   for k in 'XY':
+    row[k]=dict(equal=projection(a,k)==projection(b,k),audit=describe(a,k),manager=describe(b,k))
+   assert app.opened(m.path.read_bytes(),m.key,m.salt)==m.data
+   act('lock')
+   act('open',password=pw)
+   row['versions_on_reopen']={k:len(m.data['items'][i]['versions']) for k,i in ids.items()}
+  finally:m.lock();m.guard.stream.close()
+ assert not Path(tmp).exists()
+ return row
+for mode in ['stable','X','Y','before','after']:
+ f=d/(mode+'.json')
+ if f.exists():continue
+ r=trial(mode)
+ with f.open('x',encoding='utf8') as fp:json.dump(r,fp,ensure_ascii=False,indent=2)
+ print(mode,r['sql'],r['versions'],r['equal'],r['Y']['equal'],r['versions_on_reopen'],flush=True)

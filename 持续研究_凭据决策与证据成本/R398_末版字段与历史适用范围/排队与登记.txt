@@ -1,0 +1,60 @@
+from pathlib import Path
+from contextlib import closing
+import tempfile,sys,hashlib,json,sqlite3
+b=Path('凭据管理系统_R153维护版')
+for k,h in json.loads((b/'manifest.json').read_bytes()).items():assert hashlib.sha256((b/k).read_bytes()).hexdigest()==h
+sys.path.insert(0,str((b/'base/core/src').resolve()))
+from auth_lifecycle.online_state.lab import Laboratory,approval,request_for
+from auth_lifecycle.online_state.storage import AuthorityStore
+from auth_lifecycle.online_state.dsat_authority_read import ReadScope,TrustedReadContext,read_dsat_authority_snapshot
+d=Path(__file__).parent
+for mode in ['complete','cancel','held']:
+ out=d/(mode+'.json')
+ assert not out.exists()
+ with tempfile.TemporaryDirectory(prefix='r398-') as t:
+  root=Path(t)/'lab'
+  lab=Laboratory(root)
+  refs=[]
+  def capture():
+   path=Path(t)/str(len(refs));path.mkdir()
+   with closing(sqlite3.connect((root/'authority/authority.db').as_uri()+'?mode=ro',uri=True)) as src,closing(sqlite3.connect(path/'authority.db')) as dst:src.backup(dst)
+   f=root/'provider/encrypted_results.jsonl'
+   refs.append((path,len(f.read_bytes().splitlines()) if f.exists() else 0))
+  try:
+   lab.start_all('after_admit')
+   user=lab.client()
+   grant=user.call('grant',approval('A','g0',1))
+   if mode=='held':assert lab.client('fixture','provider').call('hold',{'enabled':True})['status']=='CONFIGURED'
+   job=lab.async_call('agentA','call',request_for(grant['handle'],'A','g0','A1'))
+   mark=lab.wait_barrier('after_admit');capture()
+   if mode=='cancel':lab.restart_controller()
+   else:mark.with_suffix('.release').touch()
+   reply=job.result(timeout=12)
+   assert reply['status']==('RESULT_AVAILABLE' if mode=='complete' else 'UNKNOWN')
+   if mode!='cancel':capture()
+   assert user.call('revoke',dict(grant_id=grant['grant_id'],revoke_op='withdraw'))['status']=='LOCAL_REVOKE_COMMITTED'
+   capture()
+   if mode=='held':
+    assert user.call('deliver',dict(rid='A1'))['status']=='QUARANTINED'
+    capture()
+  finally:lab.close()
+  scope=ReadScope('account1','fake_rp',('A',),('agentA',),('g0',))
+  obs=[]
+  for folder,count in refs:
+   store=AuthorityStore(folder,root/'secure/authority.key')
+   try:
+    ctx=TrustedReadContext.from_host(store,scope,principal_ref='audit:owner',producer_ref='fixture',authority_locator_ref='lab',clock_epoch_ref='clock',source_kind='SYNTHETIC_ONLY')
+    z=read_dsat_authority_snapshot(store,scope,ctx).to_dict()
+    assert z['status']=='STAGING_READY_WITH_GAPS'
+    q,=z['requests']
+    obs.append((q,z['authority_revision'],count))
+   finally:store.connection.close()
+  latest=obs[-1][0]
+  data=[]
+  for q,version,count in obs:
+   assert all(q[k]==latest[k] for k in ['rid','origin','request_digest','operation'])
+   assert q['operation']=='use'
+   data.append(dict(version=version,phase=q['phase'],has_attempt=q['attempt_id'] is not None,release=q['release_version'],kind=q['material_kind'],present=q['material_present'],provider_rows=count))
+ assert not root.exists()
+ with out.open('x') as w:json.dump(data,w,indent=2)
+ print(mode,data,flush=True)

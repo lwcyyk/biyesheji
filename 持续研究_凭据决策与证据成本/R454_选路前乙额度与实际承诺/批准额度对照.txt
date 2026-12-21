@@ -1,0 +1,50 @@
+import sys,os,json,time,tempfile,sqlite3,inspect,hashlib
+from pathlib import Path
+from contextlib import closing
+d=Path(__file__).resolve().parent
+budget=int(sys.argv[1])
+assert budget in [2,3]
+dest=d/f'b{budget}.json'
+assert not dest.exists()
+root=Path.cwd()
+base=root/'凭据管理系统_R444维护版/base'
+manifest=json.loads((base.parent/'manifest.json').read_bytes())
+assert all(hashlib.sha256((base.parent/k).read_bytes()).hexdigest()==v for k,v in manifest.items())
+sys.path.insert(0,str(base))
+os.chdir(base)
+import sc_scenario as sc,sc_identity,local_inference
+sc_identity.DIST=root/'auth-lifecycle/.runtime/l1/dist'
+local_inference.DIR=root/'业务验收依赖/Qwen2.5-0.5B-Instruct'
+t=time.monotonic_ns()
+def ms():return round((time.monotonic_ns()-t)/1e6,3)
+marks=[]
+paths=[]
+def checkpoint(label,lab,h,r):
+ path=lab.main.root
+ db=path/'authority/authority.db'
+ with closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as c:
+  v,p=c.execute('SELECT version,projection FROM authority_events ORDER BY version DESC LIMIT 1').fetchone()
+  ops=[op for op, in c.execute('SELECT operation FROM authority_events ORDER BY version')]
+ state=json.loads(p)['state']
+ g,=[a for a in state['approvals'] if a['caller']=='agentB']
+ a,=[a for a in state['approvals'] if a['caller']=='agentA']
+ row=dict(label=label,ms=ms(),version=v,worker=lab.name,limit=g['limit'],spent=g['spent'],reserved=g['reserved'],active=g['active'],A_active=a['active'],notes=len(h.facts()),reader_obtained='reader' in r.sessions,revoke_count=ops.count('revoke'),updates=[e['status'] for e in h.events if e['route']=='/updates/UPD-17'],B_requests=sorted([[q['rid'],q['phase']] for q in state['requests'] if q['origin']['grant_id']==g['grant_id']]))
+ marks.append(row)
+ paths.extend([path,r.root])
+ print(label,v,row['spent'],row['updates'],flush=True)
+src=inspect.getsource(sc.run)
+anchor="('B',['read_update'],3)"
+assert src.count(anchor)==1
+src=src.replace(anchor,"('B',['read_update'],"+str(budget)+")")
+for anchor,label in [("            m.project(pw,'shared')","before_plan"),("            r.oidc('reader',h,current(login))","before_reader"),("            reader=store(","reader_return"),("            verify('selected_distinct_reader'","choice"),("            limits=[g for g in lab.view()","precheck"),("            before=time.perf_counter()","before_revoke")]:
+ assert src.count(anchor)==1
+ src=src.replace(anchor,"            checkpoint('"+label+"',lab,h,r)\n"+anchor)
+src=src.replace("            if h:h.close()", "            if marks:checkpoint('last',lab,h,r)\n            if h:h.close()")
+env=dict(vars(sc),checkpoint=checkpoint,marks=marks)
+exec(compile(src,'R454-original','exec'),env)
+r=env['run'](list(sc.APPROVALS),lambda s:print(s,flush=True),test_order=['publisher','reader'])
+assert r['cleaned'] and paths and all(not p.exists() for p in paths)
+assert 'planning' in r,(r.get('error'),r.get('failed_at'))
+summary=dict(budget=budget,marks=marks,status=r['status'],checks=r['checks'],cleaned=r['cleaned'],removed=True,branch=r['planning']['branch'],model_digest=r['planning']['source_digest'],cost=r['planning']['model_cost_only'],diag=r.get('pscd',{}).get('status'),handoff=r.get('handoff',{}).get('matched'),failure=[e['id'] for e in r['checks'] if not e['pass']])
+with dest.open('x',encoding='utf8') as o:json.dump(summary,o,indent=2,ensure_ascii=False)
+print(summary['status'],summary['failure'],flush=True)
